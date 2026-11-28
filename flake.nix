@@ -31,6 +31,9 @@
       treefmtEval = pkgs: treefmt-nix.lib.evalModule pkgs ./nix/treefmt.nix;
     in
     {
+      # The base policy, for consumers that put it next to their own policies.
+      lib.policies.base = ./configs/policies/base.yaml;
+
       packages = forAllSystems (
         pkgs:
         let
@@ -55,7 +58,7 @@
             ]
           );
 
-          agentsh = pkgs.buildGoModule {
+          agentsh = pkgs.buildGoModule (finalAttrs: {
             pname = "agentsh";
             inherit version;
 
@@ -183,6 +186,8 @@
                 --suffix PATH : "$out/bin:${runtimePath}"
             '';
 
+            passthru.policies.base = "${finalAttrs.finalPackage}/share/agentsh/configs/policies/base.yaml";
+
             meta = {
               description = "Policy-enforced execution gateway for AI agents";
               homepage = "https://github.com/canyonroad/agentsh";
@@ -190,7 +195,7 @@
               mainProgram = "agentsh";
               platforms = lib.platforms.linux;
             };
-          };
+          });
         in
         {
           default = agentsh;
@@ -317,12 +322,17 @@
           repositoryValidationChecks = import ./nix/checks/repository-validation.nix {
             inherit pkgs self;
           };
+          policyModuleChecks = import ./nix/checks/nixos-policies-module.nix {
+            inherit nixpkgs pkgs self;
+            package = moduleTestPackage;
+          };
         in
         coverageChecks
         // goAnalysisChecks
         // raceChecks
         // leakChecks
         // repositoryValidationChecks
+        // policyModuleChecks
         // rec {
           formatting = (treefmtEval pkgs).config.build.check self;
 
