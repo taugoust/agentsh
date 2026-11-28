@@ -183,16 +183,310 @@ func TestExtendsRecursiveAndDiamond(t *testing.T) {
 	}
 }
 
-func TestExtendsRejectsRedefiningBaseRuleName(t *testing.T) {
+const overrideBase = `version: 1
+name: base
+file_rules:
+  - name: base-keys
+    description: keys
+    project_overlay_boundary: true
+    paths: [/keys/**]
+    operations: [read, write]
+    decision: approve
+    message: ask first
+command_rules:
+  - name: base-a
+    commands: [a]
+    decision: allow
+  - name: base-sudo
+    commands: [sudo]
+    args_patterns: ['^-u']
+    decision: approve
+    message: ask first
+  - name: base-z
+    commands: [z]
+    decision: allow
+`
+
+func TestExtendsOverrideReplacesBaseRuleInPlace(t *testing.T) {
 	dir := writePolicies(t, map[string]string{
-		"base":  cmdPolicy("base", "", "shared"),
-		"child": cmdPolicy("child", "base", "shared"),
+		"base": overrideBase,
+		"child": `version: 1
+name: child
+extends: base
+command_rules:
+  - name: child-c
+    commands: [c]
+    decision: allow
+  - name: base-sudo
+    decision: deny
+`,
+	})
+	p := mustLoadExtends(t, dir, "child")
+	got := commandRuleNames(p.CommandRules)
+	if want := []string{"base-a", "base-sudo", "base-z", "child-c"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("command_rules = %v, want %v", got, want)
+	}
+	r := p.CommandRules[1]
+	if r.Decision != "deny" || r.Message != "ask first" ||
+		!reflect.DeepEqual(r.Commands, []string{"sudo"}) ||
+		!reflect.DeepEqual(r.ArgsPatterns, []string{"^-u"}) {
+		t.Fatalf("base-sudo = %+v, want deny with the base's commands, args and message", r)
+	}
+	if !reflect.DeepEqual(r.Context, DefaultContext()) {
+		t.Fatalf("base-sudo context = %+v, want the default", r.Context)
+	}
+
+	engine, err := NewEngine(p, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := engine.CheckCommand(
+		"sudo",
+		[]string{"-u", "root"},
+	); d.PolicyDecision != types.DecisionDeny ||
+		d.Rule != "base-sudo" {
+		t.Fatalf("sudo decision = %s by %q, want deny by base-sudo", d.PolicyDecision, d.Rule)
+	}
+}
+
+func TestExtendsOverrideSetFieldsWin(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"base": overrideBase,
+		"child": `version: 1
+name: child
+extends: base
+file_rules:
+  - name: base-keys
+    operations: [read]
+    decision: deny
+    message: ""
+command_rules:
+  - name: base-sudo
+    args_patterns: []
+`,
+	})
+	p := mustLoadExtends(t, dir, "child")
+	f := p.FileRules[0]
+	if f.Description != "keys" || !reflect.DeepEqual(f.Paths, []string{"/keys/**"}) ||
+		!reflect.DeepEqual(f.Operations, []string{"read"}) || f.Decision != "deny" ||
+		f.Message != "" {
+		t.Fatalf("base-keys = %+v", f)
+	}
+	if f.ProjectOverlayBoundary {
+		t.Fatal("base-keys kept the base's project_overlay_boundary")
+	}
+	c := p.CommandRules[1]
+	if len(c.ArgsPatterns) != 0 || c.Decision != "approve" {
+		t.Fatalf("base-sudo = %+v, want approve with no args_patterns", c)
+	}
+}
+
+func TestExtendsDisabledDropsBaseRule(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"base": overrideBase,
+		"child": `version: 1
+name: child
+extends: base
+command_rules:
+  - name: base-sudo
+    disabled: true
+  - name: base-z
+    disabled: false
+    decision: deny
+`,
+	})
+	p := mustLoadExtends(t, dir, "child")
+	got := commandRuleNames(p.CommandRules)
+	if want := []string{"base-a", "base-z"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("command_rules = %v, want %v", got, want)
+	}
+	if p.CommandRules[1].Decision != "deny" {
+		t.Fatalf("base-z decision = %q, want deny", p.CommandRules[1].Decision)
+	}
+}
+
+func TestExtendsDisabledInEveryRuleList(t *testing.T) {
+	disable := `
+file_rules: [{name: base-file, disabled: true}]
+network_rules: [{name: base-net, disabled: true}]
+command_rules: [{name: base-cmd, disabled: true}]
+unix_socket_rules: [{name: base-unix, disabled: true}]
+registry_rules: [{name: base-reg, disabled: true}]
+signal_rules: [{name: base-sig, disabled: true}]
+dns_redirects: [{name: base-dns, disabled: true}]
+connect_redirects: [{name: base-connect, disabled: true}]
+http_services: [{name: base-svc, disabled: true}]
+`
+	dir := writePolicies(t, map[string]string{
+		"base":  familyPolicy("base", "", "base", "10.0.0.1"),
+		"child": "version: 1\nname: child\nextends: base\n" + disable,
+	})
+	p := mustLoadExtends(t, dir, "child")
+	if n := len(p.FileRules) + len(p.NetworkRules) + len(p.CommandRules) +
+		len(p.UnixRules) + len(p.RegistryRules) + len(p.SignalRules) +
+		len(p.DnsRedirectRules) + len(p.ConnectRedirectRules) + len(p.HTTPServices); n != 0 {
+		t.Fatalf("%d rules left, want none: %+v", n, p)
+	}
+}
+
+func TestExtendsDisabledNeedsBaseRule(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"base": overrideBase,
+		"child": `version: 1
+name: child
+extends: base
+command_rules:
+  - name: base-sudoo
+    disabled: true
+`,
+		"alone": `version: 1
+name: alone
+file_rules:
+  - name: x
+    paths: [/x]
+    decision: deny
+    disabled: true
+`,
 	})
 	_, err := loadExtends(t, dir, "child")
 	wantErrContains(
 		t,
 		err,
-		`policy "child": command_rules rule "shared" is already defined by base policy "base"`,
+		`policy "child": command_rules rule "base-sudoo" is disabled but no base policy defines it`,
+	)
+	_, err = loadExtends(t, dir, "alone")
+	wantErrContains(t, err, `file_rules rule "x" is disabled but no base policy defines it`)
+}
+
+func TestExtendsOverrideAcrossLevels(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"base": overrideBase,
+		"mid": `version: 1
+name: mid
+extends: base
+command_rules:
+  - name: base-sudo
+    decision: deny
+  - name: mid-m
+    commands: [m]
+    decision: allow
+`,
+		"top": `version: 1
+name: top
+extends: mid
+command_rules:
+  - name: base-sudo
+    message: no
+  - name: mid-m
+    disabled: true
+  - name: base-a
+    disabled: true
+`,
+	})
+	p := mustLoadExtends(t, dir, "top")
+	got := commandRuleNames(p.CommandRules)
+	if want := []string{"base-sudo", "base-z"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("command_rules = %v, want %v", got, want)
+	}
+	r := p.CommandRules[0]
+	if r.Decision != "deny" || r.Message != "no" ||
+		!reflect.DeepEqual(r.Commands, []string{"sudo"}) {
+		t.Fatalf("base-sudo = %+v, want mid's deny with top's message", r)
+	}
+}
+
+func TestExtendsRejectsSameRuleNameInUnrelatedBases(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"a":     cmdPolicy("a", "", "shared"),
+		"b":     cmdPolicy("b", "", "shared"),
+		"child": cmdPolicy("child", "[a, b]", "c1"),
+	})
+	_, err := loadExtends(t, dir, "child")
+	wantErrContains(
+		t,
+		err,
+		`policy "b": command_rules rule "shared" is already defined by policy "a", `+
+			`which it doesn't extend`,
+	)
+}
+
+func TestExtendsOverrideResolvesMergeKeys(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"base": `version: 1
+name: base
+command_rules:
+  - &a {name: base-a, commands: [a], decision: approve, message: ask}
+  - <<: *a
+    name: base-b
+    commands: [b]
+`,
+		"child": `version: 1
+name: child
+extends: base
+command_rules:
+  - &deny {name: child-x, commands: [x], decision: deny}
+  - <<: *deny
+    name: base-b
+`,
+	})
+	p := mustLoadExtends(t, dir, "child")
+	got := commandRuleNames(p.CommandRules)
+	if want := []string{"base-a", "base-b", "child-x"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("command_rules = %v, want %v", got, want)
+	}
+	r := p.CommandRules[1]
+	if r.Decision != "deny" || r.Message != "ask" || !reflect.DeepEqual(r.Commands, []string{"x"}) {
+		t.Fatalf("base-b = %+v, want child's commands and decision with the base's message", r)
+	}
+}
+
+func TestExtendsOverlayAfterOverriddenBaseRules(t *testing.T) {
+	dir := writePolicies(t, map[string]string{
+		"base": `version: 1
+name: base
+file_rules:
+  - name: b1
+    paths: [/b1/**]
+    decision: allow
+  - name: b2
+    paths: [/b2/**]
+    decision: allow
+`,
+		"child": `version: 1
+name: child
+extends: base
+file_rules:
+  - name: b1
+    disabled: true
+  - name: b2
+    decision: deny
+  - name: default-deny-files
+    paths: ['**']
+    operations: ['*']
+    decision: deny
+`,
+	})
+	overlay := PolicyOverlay{
+		Name: "proj",
+		FileRules: []FileRule{
+			{Name: "overlay-file", Paths: []string{"/proj/**"}, Decision: "allow"},
+		},
+	}
+	merged, err := MergePolicyOverlays(mustLoadExtends(t, dir, "child"), []PolicyOverlay{overlay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fileRuleNames(merged.FileRules)
+	if want := []string{"b2", "overlay-file", "default-deny-files"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("file_rules = %v, want %v", got, want)
+	}
+
+	overlay.FileRules[0].Disabled = true
+	_, err = MergePolicyOverlays(mustLoadExtends(t, dir, "child"), []PolicyOverlay{overlay})
+	wantErrContains(
+		t,
+		err,
+		`file_rules rule "overlay-file" is disabled but no base policy defines it`,
 	)
 }
 

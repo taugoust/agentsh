@@ -1,8 +1,8 @@
 # Recommended base policy for agentsh.
 #
 # Other policies build on it with `extends: base`. It only has approve
-# rules: they are checked first and an extending policy can't change them,
-# so a deny here could never be relaxed.
+# rules. They are checked first, and an extending policy can change one by
+# reusing its name, for example to deny instead of ask.
 #
 # Approvals only prompt when approvals are enabled in the server config.
 # With approvals off, approve rules allow the operation and log it.
@@ -17,8 +17,8 @@
 #     session sets.
 #   - Persistence rules cover writes only. Shells, git, ssh and direnv read
 #     these files all the time.
-#   - Rule names start with `base-` so they don't clash with rules in
-#     extending policies.
+#   - Rule names start with `base-` so extending policies only override
+#     them on purpose.
 #   - With approvals on, Unix socket connections that need approval are
 #     refused, because socket checks can't wait for an answer.
 
