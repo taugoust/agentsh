@@ -6,8 +6,8 @@
 let
   inherit (pkgs) lib stdenv;
 
-  version = "unstable-2026-06-17";
-  vendorHash = "sha256-qbCd9R5kJksLYQJLPVa28JS8Sr0ZYIAmuqtAdyT66pw=";
+  # Taken from the package so they are set in one place.
+  inherit (self.packages.${stdenv.hostPlatform.system}.default) version vendorHash;
 
   # A check phase that runs a test script with the given arguments.
   runScript = script: args: ''
