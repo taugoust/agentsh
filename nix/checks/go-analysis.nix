@@ -2,11 +2,11 @@
   go-vulndb,
   pkgs,
   self,
+  helpers,
 }:
 let
   inherit (pkgs) lib stdenv;
-  version = "unstable-2026-06-17";
-  vendorHash = "sha256-qbCd9R5kJksLYQJLPVa28JS8Sr0ZYIAmuqtAdyT66pw=";
+  inherit (helpers) version vendorHash;
 
   linuxNativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [
     pkgs.gnumake
