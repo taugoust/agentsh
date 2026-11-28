@@ -43,11 +43,11 @@ let
       test "$(cat /nix-support/marker)" = broker-source
       test "$(cat ${qshellPathFixture}/etc/rpc)" = broker-source
       test -r /.host-etc/os-release
-      if test -e /.host-etc/shadow; then
+      if test -e /.host-etc/agentsh-release-gate-sensitive; then
         echo "source metadata policy was bypassed" >&2
         exit 1
       fi
-      if cat /.host-etc/shadow >/dev/null 2>&1; then
+      if cat /.host-etc/agentsh-release-gate-sensitive >/dev/null 2>&1; then
         echo "source file policy was bypassed" >&2
         exit 1
       fi
@@ -502,8 +502,11 @@ let
         decision = "deny";
       }
       {
-        name = "deny-release-gate-shadow-source";
-        paths = [ "/etc/shadow" ];
+        # A file of the gate's own. The policy under test may extend the base
+        # policy, whose approve rules for real sensitive files such as
+        # /etc/shadow come first and would turn this deny into an approval.
+        name = "deny-release-gate-sensitive-source";
+        paths = [ "/etc/agentsh-release-gate-sensitive" ];
         operations = [
           "open"
           "stat"
@@ -672,6 +675,11 @@ pkgs.testers.runNixOSTest {
       device = "bpffs";
       fsType = "bpf";
       options = [ "mode=0700" ];
+    };
+    # World-readable, so only the policy keeps the payload from reading it.
+    environment.etc."agentsh-release-gate-sensitive" = {
+      text = "release-gate-sensitive\n";
+      mode = "0644";
     };
     users.groups.agentsh-release-user.gid = 1234;
     users.users.agentsh-release-user = {
@@ -919,12 +927,19 @@ pkgs.testers.runNixOSTest {
             assert jail[invariant] is True, (invariant, preflight_raw)
         return session_id
 
+    # With include_events=all a response is over 1 MB, and the test driver
+    # can drop part of output that large. Keep it in the VM and bring back
+    # only the fields the checks read. jq fails on invalid JSON.
     def exec_bash(session, cwd, command):
         request = json.dumps({"command": command, "cwd": cwd, "include_events": "all"})
-        raw = machine.succeed(
-            "curl -sS -H 'content-type: application/json' -X POST "
+        response_file = "/tmp/agentsh-release-gate-exec-bash.json"
+        machine.succeed(
+            "curl -sS -o " + response_file + " -H 'content-type: application/json' -X POST "
             + "http://127.0.0.1:18080/api/v1/sessions/" + session
             + "/tools/exec_bash --data " + shlex.quote(request)
+        )
+        raw = machine.succeed(
+            "jq -c '{ok, error, result: (.result | {exit_code, stdout, stderr})}' " + response_file
         )
         response = json.loads(raw)
         assert response["ok"] is True, raw
