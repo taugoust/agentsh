@@ -919,12 +919,19 @@ pkgs.testers.runNixOSTest {
             assert jail[invariant] is True, (invariant, preflight_raw)
         return session_id
 
+    # With include_events=all a response is over 1 MB, and the test driver
+    # can drop part of output that large. Keep it in the VM and bring back
+    # only the fields the checks read. jq fails on invalid JSON.
     def exec_bash(session, cwd, command):
         request = json.dumps({"command": command, "cwd": cwd, "include_events": "all"})
-        raw = machine.succeed(
-            "curl -sS -H 'content-type: application/json' -X POST "
+        response_file = "/tmp/agentsh-release-gate-exec-bash.json"
+        machine.succeed(
+            "curl -sS -o " + response_file + " -H 'content-type: application/json' -X POST "
             + "http://127.0.0.1:18080/api/v1/sessions/" + session
             + "/tools/exec_bash --data " + shlex.quote(request)
+        )
+        raw = machine.succeed(
+            "jq -c '{ok, error, result: (.result | {exit_code, stdout, stderr})}' " + response_file
         )
         response = json.loads(raw)
         assert response["ok"] is True, raw
