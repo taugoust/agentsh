@@ -1,0 +1,83 @@
+{
+  pkgs,
+  helpers,
+}:
+let
+  inherit (pkgs) lib stdenv;
+
+  # The full native Go suite.
+  go-unit-tests = helpers.goTest {
+    pname = "agentsh-go-tests";
+    script = ./go-unit-tests.sh;
+
+    nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [
+      pkgs.diffutils
+      pkgs.gnumake
+      pkgs.llvm
+      pkgs.llvmPackages.clang-unwrapped
+      pkgs.pkg-config
+      pkgs.rsync
+    ];
+    buildInputs = lib.optionals stdenv.hostPlatform.isLinux [
+      pkgs.fuse
+      pkgs.libbpf
+      pkgs.libseccomp
+      pkgs.linuxHeaders
+    ];
+    env = {
+      CGO_ENABLED = if stdenv.hostPlatform.isLinux then "1" else "0";
+      CGO_CFLAGS = lib.optionalString stdenv.hostPlatform.isLinux "-I${pkgs.fuse.dev}/include";
+    };
+
+    preCheck = lib.optionalString stdenv.hostPlatform.isLinux helpers.buildEbpf;
+  };
+
+  # Runs only some of the tests in the go-unit-tests environment, so a
+  # failure in one area is quicker to find.
+  focused =
+    name:
+    {
+      script,
+      args ? [ ],
+      extraInputs ? [ ],
+    }:
+    go-unit-tests.overrideAttrs (old: {
+      pname = "agentsh-${name}";
+      nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ extraInputs;
+      checkPhase = helpers.runScript script args;
+    });
+in
+{
+  inherit go-unit-tests;
+
+  missing-read-probe-tests = helpers.onLinux "agentsh-missing-read-probe-tests" (
+    focused "missing-read-probe-tests" {
+      script = ./missing-read-probe-tests.sh;
+      args = [ pkgs.glibc.static ];
+      extraInputs = [ pkgs.binutils ];
+    }
+  );
+}
+// lib.mapAttrs focused {
+  permission-gate-tests = {
+    script = ./permission-gate-tests.sh;
+    args = [ "${pkgs.bun}/bin/bun" ];
+    extraInputs = [ pkgs.bun ];
+  };
+  git-draft-tests = {
+    script = ./git-draft-tests.sh;
+    args = [ "${pkgs.git}/bin/git" ];
+    extraInputs = [ pkgs.git ];
+  };
+  shadow-review-atomicity-tests.script = ./shadow-review-atomicity-tests.sh;
+  detached-control-transport-tests.script = ./detached-control-transport-tests.sh;
+  runtime-provider-tests.script = ./runtime-provider-tests.sh;
+  guest-control-protocol-tests.script = ./guest-control-protocol-tests.sh;
+  microvm-host-egress-tests.script = ./microvm-host-egress-tests.sh;
+  # Stable focused gates consumed by lifecycle integration branches.
+  detached-supervisor-recovery-tests.script = ./detached-supervisor-recovery-tests.sh;
+  detached-supervisor-expiry-tests.script = ./detached-supervisor-expiry-tests.sh;
+  nethelper-lifecycle-tests.script = ./nethelper-lifecycle-tests.sh;
+  nethelper-rebind-tests.script = ./nethelper-rebind-tests.sh;
+  child-execution-lane-tests.script = ./child-execution-lane-tests.sh;
+}

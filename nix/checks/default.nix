@@ -1,0 +1,60 @@
+# All flake checks. Most files here hold one check, the rest hold a few
+# related ones. Shared helpers are in lib.nix.
+{
+  pkgs,
+  nixpkgs,
+  self,
+  go-vulndb,
+  treefmt,
+}:
+let
+  helpers = import ./lib.nix { inherit pkgs self; };
+  inherit (helpers) onLinux;
+in
+pkgs.lib.mergeAttrsList [
+  (import ./go-unit-tests.nix { inherit pkgs helpers; })
+  (import ./go-coverage.nix { inherit pkgs self; })
+  (import ./go-analysis.nix { inherit go-vulndb pkgs self; })
+  (import ./race.nix { inherit pkgs self; })
+  (import ./leak.nix { inherit pkgs self; })
+  (import ./repository-validation.nix { inherit pkgs self; })
+  (import ./nixos-policies-module.nix {
+    inherit nixpkgs pkgs self;
+    package = helpers.modulePackage;
+  })
+  {
+    formatting = treefmt.config.build.check self;
+
+    linux-amd64-compile = import ./linux-amd64-compile.nix { inherit pkgs self helpers; };
+    approval-resolution-race-tests = import ./approval-resolution-race-tests.nix { inherit helpers; };
+    command-timeout-tests = import ./command-timeout-tests.nix { inherit pkgs helpers; };
+    workspace-runtime-tests = import ./workspace-runtime-tests.nix { inherit pkgs helpers; };
+    subagent-reliability-tests = import ./subagent-reliability-tests.nix { inherit pkgs helpers; };
+
+    approval-regression-tests = onLinux "agentsh-approval-regression-tests" (
+      import ./approval-regression-tests.nix { inherit pkgs helpers; }
+    );
+    workspace-volume-tests = onLinux "agentsh-workspace-volume-tests" (
+      import ./workspace-volume-tests.nix { inherit pkgs helpers; }
+    );
+    nixos-output-artifacts-module = onLinux "agentsh-nixos-output-artifacts-module-test" (
+      import ./nixos-output-artifacts-module.nix {
+        inherit
+          pkgs
+          nixpkgs
+          self
+          helpers
+          ;
+      }
+    );
+    unfiltered-seccomp-tests = onLinux "agentsh-unfiltered-seccomp-tests" (
+      import ./unfiltered-seccomp-tests.nix { inherit pkgs self; }
+    );
+    detached-supervisor-systemd-recovery = onLinux "agentsh-detached-supervisor-systemd-recovery" (
+      import ./detached-supervisor-systemd-recovery.nix { inherit pkgs self; }
+    );
+    detached-supervisor-systemd-expiry = onLinux "agentsh-detached-supervisor-systemd-expiry" (
+      import ./detached-supervisor-systemd-expiry.nix { inherit pkgs self; }
+    );
+  }
+]

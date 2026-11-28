@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+go test ./internal/nethelper -run 'Test(EphemeralInstanceController|ReleaseWaitsForInFlightRegistration|ReleaseTimeoutReopensLifecycleAdmission|ClientServerReleaseCancellationRecoversAdmission|FailedRegistrationCompensationRetainsAuthenticatedTombstone|SupervisorAuthorizerReaper|BootstrapResult|DefaultBootstrapRuntime)'
+go test ./internal/cli -run 'Test(EphemeralSystemdRunArgs|NethelperBootstrapRuntime|ValidateEphemeralNethelperRuntime)'
