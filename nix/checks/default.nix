@@ -13,10 +13,17 @@ let
 in
 pkgs.lib.mergeAttrsList [
   (import ./go-unit-tests.nix { inherit pkgs helpers; })
-  (import ./go-coverage.nix { inherit pkgs self; })
-  (import ./go-analysis.nix { inherit go-vulndb pkgs self; })
-  (import ./race.nix { inherit pkgs self; })
-  (import ./leak.nix { inherit pkgs self; })
+  (import ./go-coverage.nix { inherit pkgs self helpers; })
+  (import ./go-analysis.nix {
+    inherit
+      go-vulndb
+      pkgs
+      self
+      helpers
+      ;
+  })
+  (import ./race.nix { inherit pkgs self helpers; })
+  (import ./leak.nix { inherit pkgs self helpers; })
   (import ./repository-validation.nix { inherit pkgs self; })
   (import ./nixos-policies-module.nix {
     inherit nixpkgs pkgs self;
@@ -48,7 +55,7 @@ pkgs.lib.mergeAttrsList [
       }
     );
     unfiltered-seccomp-tests = onLinux "agentsh-unfiltered-seccomp-tests" (
-      import ./unfiltered-seccomp-tests.nix { inherit pkgs self; }
+      import ./unfiltered-seccomp-tests.nix { inherit pkgs self helpers; }
     );
     detached-supervisor-systemd-recovery = onLinux "agentsh-detached-supervisor-systemd-recovery" (
       import ./detached-supervisor-systemd-recovery.nix { inherit pkgs self; }

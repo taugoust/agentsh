@@ -1,6 +1,7 @@
 {
   pkgs,
   self,
+  helpers,
 }:
 let
   inherit (pkgs) lib stdenv;
@@ -8,9 +9,8 @@ in
 lib.optionalAttrs (stdenv.hostPlatform.system == "x86_64-linux") {
   lifecycle-leak-tests = pkgs.buildGoModule {
     pname = "agentsh-lifecycle-leak-tests";
-    version = "unstable-2026-06-17";
+    inherit (helpers) version vendorHash;
     src = self;
-    vendorHash = "sha256-qbCd9R5kJksLYQJLPVa28JS8Sr0ZYIAmuqtAdyT66pw=";
 
     nativeBuildInputs = [
       pkgs.diffutils
