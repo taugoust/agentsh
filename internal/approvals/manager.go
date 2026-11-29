@@ -31,6 +31,7 @@ type Request struct {
 	Rule      string         `json:"rule,omitempty"`
 	Message   string         `json:"message,omitempty"`
 	Fields    map[string]any `json:"fields,omitempty"`
+	Origin    *Origin        `json:"origin,omitempty"`
 }
 
 type Resolution struct {
@@ -82,6 +83,7 @@ type Manager struct {
 
 	requestObserver  func(context.Context, Request) error
 	terminalObserver func(context.Context, Request, Resolution) error
+	originResolver   OriginResolver
 
 	mu      sync.Mutex
 	pending map[string]*pending
@@ -821,6 +823,7 @@ func (m *Manager) requestApproval(
 	if req.SessionID != "" && req.CommandID != "" {
 		appendCommandRunScopeOption(&req)
 	}
+	m.prepareOrigin(ctx, &req)
 
 	now := time.Now().UTC()
 	if req.ID == "" {

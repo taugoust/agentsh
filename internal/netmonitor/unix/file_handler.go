@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/pkg/types"
 	sysunix "golang.org/x/sys/unix"
 )
@@ -608,7 +609,7 @@ func (h *FileHandler) Resolve(
 		}
 
 		resolved, err := h.approvalResolver.ResolveFileApproval(
-			ctx,
+			approvals.WithOriginPID(ctx, prepared.Request.PID),
 			obligation.Target,
 			obligation.Operation,
 			obligation.FilePolicyDecision,

@@ -279,6 +279,7 @@ func (a *App) spawnSubagentTool(w http.ResponseWriter, r *http.Request) {
 				ctx,
 				sessionID,
 				requestID,
+				req.Actor,
 			)
 			if delegationErr != nil {
 				for _, active := range delegations {

@@ -2347,9 +2347,23 @@ func (a *App) execInSessionCoreWithOptions(
 		req.WorkingDir,
 	)
 	commandMatchContext := policy.CommandMatchContext{}
+	originCwd := ""
 	if normalizedPolicyWorkingDirErr == nil {
 		commandMatchContext.WorkingDirectory = normalizedPolicyWorkingDir
+		originCwd = filepath.FromSlash(normalizedPolicyWorkingDir)
 	}
+	releaseOrigin := a.trackCommandOrigin(commandOrigin{
+		sessionID:  id,
+		commandID:  cmdID,
+		command:    req.Command,
+		args:       req.Args,
+		cwd:        originCwd,
+		actor:      req.Actor,
+		laneID:     opts.executionLaneID,
+		sensitive:  opts.sensitive,
+		processPID: runtimeState.CurrentProcessPID,
+	})
+	defer releaseOrigin()
 	pre := engine.CheckCommandWithExecveProvenanceContext(
 		req.Command,
 		req.Args,

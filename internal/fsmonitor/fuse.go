@@ -746,6 +746,9 @@ func (n *node) maybeApprove(
 	if n.hooks.Session != nil {
 		req.CommandID = n.hooks.Session.CurrentCommandID()
 	}
+	if caller, ok := fuse.FromContext(ctx); ok && caller.Pid > 0 {
+		req.Origin = &approvals.Origin{PID: int(caller.Pid)}
+	}
 	res, err := n.hooks.Approvals.RequestApproval(ctx, req)
 	if dec.Approval != nil {
 		dec.Approval.ID = req.ID

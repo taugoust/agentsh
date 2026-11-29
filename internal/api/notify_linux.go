@@ -230,6 +230,9 @@ func (a *approvalRequesterAdapter) RequestExecApproval(
 		Message:   req.Reason,
 		Fields:    fields,
 	}
+	if req.PID > 0 {
+		apr.Origin = &approvals.Origin{PID: req.PID}
+	}
 	res, err := a.mgr.RequestApproval(ctx, apr)
 	if err != nil {
 		return false, err

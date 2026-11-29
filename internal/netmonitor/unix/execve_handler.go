@@ -123,6 +123,8 @@ type ApprovalRequest struct {
 	Args           []string
 	Reason         string
 	Rule           string
+	// PID is the process calling execve, when known.
+	PID int
 }
 
 // ExecveEmitter interface for emitting execve events.
@@ -421,6 +423,7 @@ func (h *ExecveHandler) Handle(
 				Args:           ctx.Argv,
 				Reason:         "truncated args require approval",
 				Rule:           "truncated",
+				PID:            ctx.PID,
 			})
 			cancel()
 			if err != nil {
@@ -736,6 +739,7 @@ func (h *ExecveHandler) handlePolicyApprovalForCommand(
 		Args:           ctx.Argv,
 		Reason:         decision.Message,
 		Rule:           decision.Rule,
+		PID:            ctx.PID,
 	})
 	cancel()
 	if err != nil {

@@ -71,6 +71,16 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 	limits := engine.Limits()
 	timeoutResolution := a.resolveParsedCommandTimeout(parsedTimeout, limits.CommandTimeout)
 	s.SetCurrentCommandID(cmdID)
+	releaseOrigin := a.trackCommandOrigin(commandOrigin{
+		sessionID:  id,
+		commandID:  cmdID,
+		command:    req.Command,
+		args:       req.Args,
+		cwd:        originWorkingDir(s, req.WorkingDir),
+		actor:      req.Actor,
+		processPID: s.CurrentProcessPID,
+	})
+	defer releaseOrigin()
 
 	// Propagate W3C trace context for distributed tracing correlation
 	if tp := r.Header.Get("Traceparent"); tp != "" {
