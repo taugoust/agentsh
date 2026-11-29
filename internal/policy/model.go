@@ -109,6 +109,10 @@ type FileRule struct {
 	RedirectTo string `yaml:"redirect_to,omitempty"` // Target directory for redirected files
 	// Preserve directory structure under target
 	PreserveTree bool `yaml:"preserve_tree,omitempty"`
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 type NetworkRule struct {
@@ -124,6 +128,10 @@ type NetworkRule struct {
 	// ProjectOverlayBoundary inserts validated project-local network rules
 	// immediately before this trusted base-policy rule.
 	ProjectOverlayBoundary bool `yaml:"project_overlay_boundary,omitempty"`
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 type CommandRule struct {
@@ -156,6 +164,10 @@ type CommandRule struct {
 	EnvMaxBytes       int      `yaml:"env_max_bytes"`
 	EnvMaxKeys        int      `yaml:"env_max_keys"`
 	EnvBlockIteration *bool    `yaml:"env_block_iteration,omitempty"`
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 type CommandRedirect struct {
@@ -178,6 +190,7 @@ var commandRuleYAMLFields = map[string]struct{}{
 	"context":                  {},
 	"internal_provenance":      {},
 	"project_overlay_boundary": {},
+	"disabled":                 {},
 	"sandbox_composition":      {},
 	"env_allow":                {},
 	"env_deny":                 {},
@@ -236,6 +249,10 @@ type UnixSocketRule struct {
 	// ProjectOverlayBoundary inserts validated project-local Unix-socket rules
 	// immediately before this trusted base-policy rule.
 	ProjectOverlayBoundary bool `yaml:"project_overlay_boundary,omitempty"`
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 // RegistryRule controls Windows registry access (Windows-only).
@@ -250,6 +267,10 @@ type RegistryRule struct {
 	Priority    int      `yaml:"priority"`  // Higher = evaluated first
 	CacheTTL    duration `yaml:"cache_ttl"` // Per-rule cache TTL override
 	Notify      bool     `yaml:"notify"`    // Always notify on this rule
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 // SignalRule controls signal sending between processes.
@@ -269,6 +290,10 @@ type SignalRule struct {
 	// ProjectOverlayBoundary inserts validated project-local signal rules
 	// immediately before this trusted base-policy rule.
 	ProjectOverlayBoundary bool `yaml:"project_overlay_boundary,omitempty"`
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 // SignalTargetSpec defines the target of a signal rule.
@@ -286,6 +311,10 @@ type DnsRedirectRule struct {
 	ResolveTo  string `yaml:"resolve_to"`           // IP address to return
 	Visibility string `yaml:"visibility,omitempty"` // silent, audit_only, warn
 	OnFailure  string `yaml:"on_failure,omitempty"` // fail_closed, fail_open, retry_original
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 // ConnectRedirectRule redirects TCP connections for matching host:port.
@@ -302,6 +331,10 @@ type ConnectRedirectRule struct {
 	Visibility string `yaml:"visibility,omitempty"`
 	Message    string `yaml:"message,omitempty"`
 	OnFailure  string `yaml:"on_failure,omitempty"` // fail_closed, fail_open, retry_original
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 // ConnectRedirectTLSConfig controls TLS handling for connect redirects
@@ -593,6 +626,58 @@ type TransparentCommandsConfig struct {
 	Remove []string `yaml:"remove,omitempty"` // Remove from built-in defaults
 }
 
+// rejectDisabledRules reports a rule that is still marked disabled. Loading
+// drops disabled rules that override a base rule, so any left over have
+// nothing to disable.
+func rejectDisabledRules(p Policy) error {
+	check := func(family string, n int, disabled func(int) (string, bool)) error {
+		for i := range n {
+			if name, ok := disabled(i); ok {
+				return fmt.Errorf(
+					"%s rule %q is disabled but no base policy defines it",
+					family,
+					name,
+				)
+			}
+		}
+		return nil
+	}
+	for _, err := range []error{
+		check("file_rules", len(p.FileRules), func(i int) (string, bool) {
+			return p.FileRules[i].Name, p.FileRules[i].Disabled
+		}),
+		check("network_rules", len(p.NetworkRules), func(i int) (string, bool) {
+			return p.NetworkRules[i].Name, p.NetworkRules[i].Disabled
+		}),
+		check("command_rules", len(p.CommandRules), func(i int) (string, bool) {
+			return p.CommandRules[i].Name, p.CommandRules[i].Disabled
+		}),
+		check("unix_socket_rules", len(p.UnixRules), func(i int) (string, bool) {
+			return p.UnixRules[i].Name, p.UnixRules[i].Disabled
+		}),
+		check("registry_rules", len(p.RegistryRules), func(i int) (string, bool) {
+			return p.RegistryRules[i].Name, p.RegistryRules[i].Disabled
+		}),
+		check("signal_rules", len(p.SignalRules), func(i int) (string, bool) {
+			return p.SignalRules[i].Name, p.SignalRules[i].Disabled
+		}),
+		check("dns_redirects", len(p.DnsRedirectRules), func(i int) (string, bool) {
+			return p.DnsRedirectRules[i].Name, p.DnsRedirectRules[i].Disabled
+		}),
+		check("connect_redirects", len(p.ConnectRedirectRules), func(i int) (string, bool) {
+			return p.ConnectRedirectRules[i].Name, p.ConnectRedirectRules[i].Disabled
+		}),
+		check("http_services", len(p.HTTPServices), func(i int) (string, bool) {
+			return p.HTTPServices[i].Name, p.HTTPServices[i].Disabled
+		}),
+	} {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateProjectOverlayBoundaries(p Policy) error {
 	validate := func(family string, names []string) error {
 		if len(names) > 1 {
@@ -739,6 +824,10 @@ func (p Policy) Validate() error {
 	}
 
 	if err := validateProjectOverlayBoundaries(p); err != nil {
+		return err
+	}
+
+	if err := rejectDisabledRules(p); err != nil {
 		return err
 	}
 

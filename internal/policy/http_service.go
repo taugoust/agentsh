@@ -34,6 +34,10 @@ type HTTPService struct {
 	Inject *HTTPServiceInject `yaml:"inject,omitempty"`
 	// nil = default based on Secret presence
 	ScrubResponse *bool `yaml:"scrub_response,omitempty"`
+
+	// Disabled drops the base rule with this name. Only valid in a policy
+	// that extends one.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 // HTTPServiceSecret defines how to fetch and fake a credential.

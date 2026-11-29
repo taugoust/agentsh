@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -61,7 +62,12 @@ func LoadFile(path string, read ReadFunc) (*Policy, error) {
 	}
 	p := top.policy
 	if len(p.Extends) > 0 {
-		r := &extendsResolver{dir: filepath.Dir(path), read: read, done: map[string]bool{}}
+		r := &extendsResolver{
+			dir:    filepath.Dir(path),
+			read:   read,
+			done:   map[string]bool{},
+			layers: map[string]*policyLayer{},
+		}
 		top.name = policyNameFromPath(path)
 		if err := r.visit(
 			top,
@@ -84,6 +90,10 @@ type policyLayer struct {
 	name   string
 	policy *Policy
 	keys   map[string]bool // top-level YAML keys present in the file
+	// rules holds each rule list as flattened YAML mappings, so overrides can
+	// tell which fields a rule sets.
+	rules map[string][]*yaml.Node
+	bases map[*policyLayer]bool // every policy this one extends, directly or not
 }
 
 // set reports whether the file sets the top-level section key.
@@ -103,13 +113,36 @@ func parsePolicyLayer(b []byte) (*policyLayer, error) {
 		return nil, fmt.Errorf("parse policy: %w", err)
 	}
 	keys := map[string]bool{}
+	rules := map[string][]*yaml.Node{}
 	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
 		m := doc.Content[0]
 		for i := 0; i+1 < len(m.Content); i += 2 {
-			keys[m.Content[i].Value] = true
+			key, v := m.Content[i].Value, m.Content[i+1]
+			keys[key] = true
+			if !slices.Contains(ruleFamilies, key) {
+				continue
+			}
+			for v.Kind == yaml.AliasNode {
+				v = v.Alias
+			}
+			if v.Kind != yaml.SequenceNode {
+				continue
+			}
+			for _, item := range v.Content {
+				flat, err := flatMapping(item)
+				if err != nil {
+					return nil, fmt.Errorf("parse policy: %s: %w", key, err)
+				}
+				rules[key] = append(rules[key], flat)
+			}
 		}
 	}
-	return &policyLayer{policy: &p, keys: keys}, nil
+	return &policyLayer{
+		policy: &p,
+		keys:   keys,
+		rules:  rules,
+		bases:  map[*policyLayer]bool{},
+	}, nil
 }
 
 func policyNameFromPath(path string) string {
@@ -128,10 +161,11 @@ type extendsFrame struct{ name, path string }
 // comes before the policies that extend it, bases keep their listed order, and a
 // base that appears twice is only kept the first time.
 type extendsResolver struct {
-	dir   string
-	read  ReadFunc
-	done  map[string]bool // resolved paths already in order
-	order []*policyLayer
+	dir    string
+	read   ReadFunc
+	done   map[string]bool // resolved paths already in order
+	layers map[string]*policyLayer
+	order  []*policyLayer
 }
 
 func (r *extendsResolver) visit(layer *policyLayer, stack []extendsFrame) error {
@@ -156,6 +190,7 @@ func (r *extendsResolver) visit(layer *policyLayer, stack []extendsFrame) error 
 			}
 		}
 		if r.done[path] {
+			layer.addBase(r.layers[path])
 			continue
 		}
 		if len(stack) > maxExtendsDepth {
@@ -176,126 +211,64 @@ func (r *extendsResolver) visit(layer *policyLayer, stack []extendsFrame) error 
 		); err != nil {
 			return err
 		}
+		layer.addBase(base)
 	}
-	r.done[stack[len(stack)-1].path] = true
+	path := stack[len(stack)-1].path
+	r.done[path] = true
+	r.layers[path] = layer
 	r.order = append(r.order, layer)
 	return nil
 }
 
+func (l *policyLayer) addBase(base *policyLayer) {
+	l.bases[base] = true
+	for b := range base.bases {
+		l.bases[b] = true
+	}
+}
+
+// ruleFamilies are the rule lists that are merged by rule name.
+var ruleFamilies = []string{
+	"file_rules",
+	"network_rules",
+	"command_rules",
+	"unix_socket_rules",
+	"registry_rules",
+	"signal_rules",
+	"dns_redirects",
+	"connect_redirects",
+	"http_services",
+}
+
 // mergeLayers merges the ordered layers. The last one is the policy itself.
-// Rule lists are joined in order and a rule name may only be used by one layer.
-// A section set by a later layer replaces an earlier one. Map keys must be
-// unique across layers.
+// Rule lists are joined in order. A rule with the same name as one from a base
+// replaces it in place and inherits the fields it doesn't set, and
+// `disabled: true` removes it. A section set by a later layer replaces an
+// earlier one. Map keys must be unique across layers.
 func mergeLayers(layers []*policyLayer) (*Policy, error) {
 	out := &Policy{}
 	names := map[string]map[string]string{}
+	rules := map[string][]namedRule{}
+	added := map[string]int{}
 	for i, l := range layers {
 		p := l.policy
-		if i == len(layers)-1 {
-			out.inherited = inheritedRuleCounts{
-				file:    len(out.FileRules),
-				network: len(out.NetworkRules),
-				command: len(out.CommandRules),
-				unix:    len(out.UnixRules),
-				signal:  len(out.SignalRules),
+		final := i == len(layers)-1
+
+		for _, family := range ruleFamilies {
+			var err error
+			if rules[family], added[family], err = mergeRuleList(
+				family,
+				rules[family],
+				l,
+				final,
+			); err != nil {
+				return nil, err
 			}
-		} else {
-			p = withoutOverlayBoundaries(p)
 		}
 
 		var err error
 		out.Metadata = append(out.Metadata, p.Metadata...)
 		out.PackageRules = append(out.PackageRules, p.PackageRules...)
-		if out.FileRules, err = mergeRules(
-			names,
-			"file_rules",
-			l.name,
-			out.FileRules,
-			p.FileRules,
-			func(r FileRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.NetworkRules, err = mergeRules(
-			names,
-			"network_rules",
-			l.name,
-			out.NetworkRules,
-			p.NetworkRules,
-			func(r NetworkRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.CommandRules, err = mergeRules(
-			names,
-			"command_rules",
-			l.name,
-			out.CommandRules,
-			p.CommandRules,
-			func(r CommandRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.UnixRules, err = mergeRules(
-			names,
-			"unix_socket_rules",
-			l.name,
-			out.UnixRules,
-			p.UnixRules,
-			func(r UnixSocketRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.RegistryRules, err = mergeRules(
-			names,
-			"registry_rules",
-			l.name,
-			out.RegistryRules,
-			p.RegistryRules,
-			func(r RegistryRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.SignalRules, err = mergeRules(
-			names,
-			"signal_rules",
-			l.name,
-			out.SignalRules,
-			p.SignalRules,
-			func(r SignalRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.DnsRedirectRules, err = mergeRules(
-			names,
-			"dns_redirects",
-			l.name,
-			out.DnsRedirectRules,
-			p.DnsRedirectRules,
-			func(r DnsRedirectRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.ConnectRedirectRules, err = mergeRules(
-			names,
-			"connect_redirects",
-			l.name,
-			out.ConnectRedirectRules,
-			p.ConnectRedirectRules,
-			func(r ConnectRedirectRule) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
-		if out.HTTPServices, err = mergeRules(
-			names,
-			"http_services",
-			l.name,
-			out.HTTPServices,
-			p.HTTPServices,
-			func(r HTTPService) string { return r.Name },
-		); err != nil {
-			return nil, err
-		}
 
 		if out.EnvInject, err = mergeMap(
 			names,
@@ -351,6 +324,40 @@ func mergeLayers(layers []*policyLayer) (*Policy, error) {
 		)
 		replace(l, "policies", &out.Policies, p.Policies)
 	}
+
+	decoders := map[string]any{
+		"file_rules":        &out.FileRules,
+		"network_rules":     &out.NetworkRules,
+		"command_rules":     &out.CommandRules,
+		"unix_socket_rules": &out.UnixRules,
+		"registry_rules":    &out.RegistryRules,
+		"signal_rules":      &out.SignalRules,
+		"dns_redirects":     &out.DnsRedirectRules,
+		"connect_redirects": &out.ConnectRedirectRules,
+		"http_services":     &out.HTTPServices,
+	}
+	for _, family := range ruleFamilies {
+		list := rules[family]
+		if len(list) == 0 {
+			continue
+		}
+		seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		for _, r := range list {
+			seq.Content = append(seq.Content, r.node)
+		}
+		if err := seq.Decode(decoders[family]); err != nil {
+			return nil, fmt.Errorf("policy %q: %s: %w", layers[len(layers)-1].name, family, err)
+		}
+	}
+	inherited := func(family string) int { return len(rules[family]) - added[family] }
+	out.inherited = inheritedRuleCounts{
+		file:    inherited("file_rules"),
+		network: inherited("network_rules"),
+		command: inherited("command_rules"),
+		unix:    inherited("unix_socket_rules"),
+		signal:  inherited("signal_rules"),
+	}
+
 	top := layers[len(layers)-1].policy
 	out.Version = top.Version
 	out.Name = top.Name
@@ -365,34 +372,159 @@ func replace[T any](l *policyLayer, key string, dst *T, src T) {
 	}
 }
 
-func mergeRules[T any](
-	names map[string]map[string]string,
-	family, owner string,
-	dst, src []T,
-	name func(T) string,
-) ([]T, error) {
-	defined := names[family]
-	if defined == nil {
-		defined = map[string]string{}
-		names[family] = defined
-	}
-	for _, r := range src {
-		n := name(r)
-		if n == "" {
-			continue
+// namedRule is a rule in a merged rule list, kept as YAML so that an override
+// can tell which fields it sets.
+type namedRule struct {
+	name  string
+	owner *policyLayer
+	node  *yaml.Node
+}
+
+// mergeRuleList adds the family's rules from layer l to list. It also returns
+// how many rules it appended at the end, as opposed to replacing a base rule.
+func mergeRuleList(
+	family string,
+	list []namedRule,
+	l *policyLayer,
+	final bool,
+) ([]namedRule, int, error) {
+	appended := 0
+	for _, node := range l.rules[family] {
+		if !final {
+			// A base's boundary only counts when the base is selected directly.
+			node = withoutKeys(node, "project_overlay_boundary")
 		}
-		if prev, ok := defined[n]; ok && prev != owner {
-			return nil, fmt.Errorf(
-				"policy %q: %s rule %q is already defined by base policy %q",
-				owner,
+		name := mappingScalar(node, "name")
+		disabled := false
+		if v := mappingValue(node, "disabled"); v != nil {
+			if err := v.Decode(&disabled); err != nil {
+				return nil, 0, fmt.Errorf(
+					"policy %q: %s rule %q: disabled: %w",
+					l.name,
+					family,
+					name,
+					err,
+				)
+			}
+			node = withoutKeys(node, "disabled")
+		}
+
+		i := -1
+		if name != "" {
+			i = slices.IndexFunc(list, func(r namedRule) bool { return r.name == name })
+		}
+		if i >= 0 && list[i].owner != l && !l.bases[list[i].owner] {
+			return nil, 0, fmt.Errorf(
+				"policy %q: %s rule %q is already defined by policy %q, which it doesn't extend",
+				l.name,
 				family,
-				n,
-				prev,
+				name,
+				list[i].owner.name,
 			)
 		}
-		defined[n] = owner
+		if i < 0 || list[i].owner == l {
+			if disabled {
+				return nil, 0, fmt.Errorf(
+					"policy %q: %s rule %q is disabled but no base policy defines it",
+					l.name,
+					family,
+					name,
+				)
+			}
+			list = append(list, namedRule{name: name, owner: l, node: node})
+			appended++
+			continue
+		}
+		if disabled {
+			list = slices.Delete(list, i, i+1)
+			continue
+		}
+		list[i] = namedRule{name: name, owner: l, node: overrideMapping(list[i].node, node)}
 	}
-	return append(dst, src...), nil
+	return list, appended, nil
+}
+
+// overrideMapping returns base with the keys of override replacing its own.
+func overrideMapping(base, override *yaml.Node) *yaml.Node {
+	out := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	for i := 0; i+1 < len(base.Content); i += 2 {
+		if mappingValue(override, base.Content[i].Value) == nil {
+			out.Content = append(out.Content, base.Content[i], base.Content[i+1])
+		}
+	}
+	out.Content = append(out.Content, override.Content...)
+	return out
+}
+
+// flatMapping resolves aliases and `<<` merge keys in a mapping node, so each
+// key it sets appears once. Explicit keys win over merged ones, and earlier
+// merged mappings win over later ones.
+func flatMapping(n *yaml.Node) (*yaml.Node, error) {
+	for n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	if n.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("line %d: rule must be a mapping", n.Line)
+	}
+	out := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Line: n.Line, Column: n.Column}
+	var merges []*yaml.Node
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		if k.Kind == yaml.ScalarNode && k.Value == "<<" && k.ShortTag() == "!!merge" {
+			for v.Kind == yaml.AliasNode {
+				v = v.Alias
+			}
+			if v.Kind == yaml.SequenceNode {
+				merges = append(merges, v.Content...)
+			} else {
+				merges = append(merges, v)
+			}
+			continue
+		}
+		out.Content = append(out.Content, k, v)
+	}
+	for _, m := range merges {
+		flat, err := flatMapping(m)
+		if err != nil {
+			return nil, err
+		}
+		for i := 0; i+1 < len(flat.Content); i += 2 {
+			if mappingValue(out, flat.Content[i].Value) == nil {
+				out.Content = append(out.Content, flat.Content[i], flat.Content[i+1])
+			}
+		}
+	}
+	return out, nil
+}
+
+func mappingValue(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func mappingScalar(m *yaml.Node, key string) string {
+	v := mappingValue(m, key)
+	for v != nil && v.Kind == yaml.AliasNode {
+		v = v.Alias
+	}
+	if v == nil || v.Kind != yaml.ScalarNode {
+		return ""
+	}
+	return v.Value
+}
+
+func withoutKeys(m *yaml.Node, keys ...string) *yaml.Node {
+	out := &yaml.Node{Kind: m.Kind, Tag: m.Tag, Line: m.Line, Column: m.Column}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if !slices.Contains(keys, m.Content[i].Value) {
+			out.Content = append(out.Content, m.Content[i], m.Content[i+1])
+		}
+	}
+	return out
 }
 
 func mergeMap[V any](
@@ -425,29 +557,6 @@ func mergeMap[V any](
 		dst[k] = v
 	}
 	return dst, nil
-}
-
-// withoutOverlayBoundaries returns a copy of a base policy with
-// project_overlay_boundary cleared. A base's boundary only counts when the base
-// is selected directly.
-func withoutOverlayBoundaries(p *Policy) *Policy {
-	c := clonePolicyForOverlay(p)
-	for i := range c.FileRules {
-		c.FileRules[i].ProjectOverlayBoundary = false
-	}
-	for i := range c.NetworkRules {
-		c.NetworkRules[i].ProjectOverlayBoundary = false
-	}
-	for i := range c.CommandRules {
-		c.CommandRules[i].ProjectOverlayBoundary = false
-	}
-	for i := range c.UnixRules {
-		c.UnixRules[i].ProjectOverlayBoundary = false
-	}
-	for i := range c.SignalRules {
-		c.SignalRules[i].ProjectOverlayBoundary = false
-	}
-	return c
 }
 
 // LoadFromFile loads the policy at path and its bases without extra checks.

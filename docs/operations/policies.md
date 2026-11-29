@@ -188,10 +188,24 @@ In each rule list, the base rules come first and the policy's own rules
 follow. With several bases, they go in the order listed. A base that shows up
 twice in the chain is only included once.
 
-The first matching rule wins, so a policy can't override its base. If the base
-denies `rm`, an `allow` for `rm` in the policy has no effect. Reusing a rule
-name from the base is an error. For the same reason, a base meant to be
-extended should leave out catch-all denies like `default-deny-*` or
+A rule with the same name as a base rule replaces it in the base rule's
+position. Fields it doesn't set come from the base rule, so this turns the
+base's privilege escalation prompt into a deny:
+
+```yaml
+command_rules:
+  - name: base-privilege-escalation
+    decision: deny
+```
+
+Set `disabled: true` to drop a base rule instead. Disabling a name that no
+base defines is an error, and so is using one rule name in two bases that
+don't extend each other. This works in every rule list that has names.
+
+Rules with new names go after the base rules, and the first matching rule
+wins. If the base denies `rm`, an `allow-rm` rule in the policy has no
+effect, so override the base rule instead. For the same reason, a base meant
+to be extended should leave out catch-all denies like `default-deny-*` or
 `paths: ["**"]`, because rules after them would not be reached. Put those
 in the policy you select.
 
@@ -237,9 +251,9 @@ It only has approve rules. It asks for approval before:
   `systemctl` verbs, `loginctl enable-linger`, `direnv allow`, and
   connections to the systemd manager's private sockets.
 
-Its rules are named `base-*` and are checked first, so an extending policy
-can't turn them into allows or denies. That is why the base has no deny
-rules: nobody could relax them. Approve keeps the user in the loop instead.
+Its rules are named `base-*` and are checked first. An extending policy can
+override any of them by name, for example to deny instead of ask in a
+profile that runs with nobody to answer.
 
 Approvals are on by default. A request nobody answers is denied after
 `approvals.timeout` (5m by default). With the default `local_tty` mode, a
