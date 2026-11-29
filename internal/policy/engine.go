@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"text/template"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/shellparse"
@@ -83,6 +85,10 @@ type Engine struct {
 
 	// Signal policy engine
 	signalEngine signalEngineType
+
+	// Pre-parsed rule message templates keyed by raw message. A nil value
+	// marks a message that failed to parse.
+	messageTemplates map[string]*template.Template
 
 	// Optional threat feed store for domain checking
 	threatStore  ThreatChecker
@@ -183,6 +189,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 		for _, op := range r.Operations {
 			cr.ops[strings.ToLower(op)] = struct{}{}
 		}
+		e.registerMessage(r.Message)
 		for _, pat := range r.Paths {
 			g, err := glob.Compile(pat, '/')
 			if err != nil {
@@ -201,6 +208,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 		for _, port := range r.Ports {
 			cr.ports[port] = struct{}{}
 		}
+		e.registerMessage(r.Message)
 		for _, pat := range r.Domains {
 			// Domain patterns in the sample policy include "*" which gobwas/glob can handle.
 			g, err := glob.Compile(strings.ToLower(pat), '.')
@@ -242,6 +250,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 			basenames: map[string]struct{}{},
 			fullPaths: map[string]struct{}{},
 		}
+		e.registerMessage(r.Message)
 		for _, c := range r.Commands {
 			c = strings.TrimSpace(c)
 			if c == "" {
@@ -330,6 +339,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 
 	for _, r := range p.UnixRules {
 		cr := compiledUnixRule{rule: r, ops: map[string]struct{}{}}
+		e.registerMessage(r.Message)
 		for _, op := range r.Operations {
 			cr.ops[strings.ToLower(op)] = struct{}{}
 		}
@@ -353,6 +363,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 			ops:      map[string]struct{}{},
 			priority: r.Priority,
 		}
+		e.registerMessage(r.Message)
 		for _, op := range r.Operations {
 			cr.ops[strings.ToLower(op)] = struct{}{}
 		}
@@ -384,6 +395,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 
 	// Compile connect redirect rules
 	for _, r := range p.ConnectRedirectRules {
+		e.registerMessage(r.Message)
 		pattern, _ := regexp.Compile(r.Match) // Already validated
 		e.connectRedirectRules = append(e.connectRedirectRules, compiledConnectRedirectRule{
 			rule:    r,
@@ -421,6 +433,11 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 	}
 	e.httpServices = byName
 	e.httpServiceHosts = byHost
+	for _, svc := range p.HTTPServices {
+		for _, r := range svc.Rules {
+			e.registerMessage(r.Message)
+		}
+	}
 
 	return e, nil
 }
@@ -668,7 +685,15 @@ func (e *Engine) CheckNetworkIP(domain string, ip net.IP, port int) Decision {
 			}
 		}
 
-		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, nil)
+		remoteAddr := domain
+		if remoteAddr == "" && ip != nil {
+			remoteAddr = ip.String()
+		}
+		msg := e.renderMessage(
+			r.rule.Message,
+			messageData{RemoteAddr: remoteAddr, RemotePort: port},
+		)
+		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 		if threatResult != nil {
 			dec.ThreatFeed = threatResult.FeedName
 			dec.ThreatMatch = threatResult.MatchedDomain
@@ -1058,7 +1083,12 @@ func (e *Engine) matchCommandRules(
 			}
 		}
 
-		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, r.rule.RedirectTo)
+		msg := r.rule.Message
+		if strings.Contains(msg, "{{") {
+			argv := append([]string{command}, args...)
+			msg = e.renderMessage(msg, commandMessageData(command, argv, provenance))
+		}
+		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, r.rule.RedirectTo)
 		dec.EnvPolicy = MergeEnvPolicy(e.policy.EnvPolicy, r.rule)
 		dec.SandboxComposition = r.rule.SandboxComposition
 		return dec, true
@@ -1124,7 +1154,11 @@ func (e *Engine) CheckFile(p string, operation string) Decision {
 		}
 		for _, g := range r.globs {
 			if g.Match(p) {
-				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, nil)
+				msg := e.renderMessage(
+					r.rule.Message,
+					messageData{Path: p, Operation: operation},
+				)
+				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 
 				// Handle file redirect if configured
 				if r.redirectTo != "" && dec.PolicyDecision == types.DecisionRedirect {
@@ -1133,7 +1167,7 @@ func (e *Engine) CheckFile(p string, operation string) Decision {
 						operation,
 						r.redirectTo,
 						r.preserveTree,
-						r.rule.Message,
+						msg,
 					)
 				}
 
@@ -1184,7 +1218,11 @@ func (e *Engine) CheckUnixSocket(path string, operation string) Decision {
 		}
 		for _, g := range r.paths {
 			if g.Match(path) {
-				return e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, nil)
+				msg := e.renderMessage(
+					r.rule.Message,
+					messageData{Path: path, Operation: operation},
+				)
+				return e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 			}
 		}
 	}
@@ -1205,7 +1243,11 @@ func (e *Engine) CheckRegistry(path string, operation string) Decision {
 		}
 		for _, g := range r.globs {
 			if g.Match(path) || g.Match(pathUpper) {
-				return e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, nil)
+				msg := e.renderMessage(
+					r.rule.Message,
+					messageData{Path: path, Operation: operation},
+				)
+				return e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 			}
 		}
 	}
@@ -1389,7 +1431,11 @@ func (e *Engine) CheckNetworkCtx(ctx context.Context, domain string, port int) D
 		}
 
 		// If rule has no selectors, it matches (e.g., approve unknown https by port only).
-		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, nil)
+		msg := e.renderMessage(
+			r.rule.Message,
+			messageData{RemoteAddr: domain, RemotePort: port},
+		)
+		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 		if threatResult != nil {
 			dec.ThreatFeed = threatResult.FeedName
 			dec.ThreatMatch = threatResult.MatchedDomain
@@ -1578,6 +1624,11 @@ func (e *Engine) EvaluateConnectRedirect(hostPort string) *ConnectRedirectResult
 	} else {
 		hostPort = strings.TrimSuffix(strings.ToLower(hostPort), ".")
 	}
+	msgData := messageData{RemoteAddr: hostPort}
+	if host, port, err := net.SplitHostPort(hostPort); err == nil {
+		msgData.RemoteAddr = host
+		msgData.RemotePort, _ = strconv.Atoi(port)
+	}
 	for _, r := range e.connectRedirectRules {
 		if r.pattern.MatchString(hostPort) {
 			visibility := r.rule.Visibility
@@ -1604,7 +1655,7 @@ func (e *Engine) EvaluateConnectRedirect(hostPort string) *ConnectRedirectResult
 				TLSMode:        tlsMode,
 				SNI:            sni,
 				Visibility:     visibility,
-				Message:        r.rule.Message,
+				Message:        e.renderMessage(r.rule.Message, msgData),
 				OnFailure:      onFailure,
 			}
 		}
@@ -1693,7 +1744,15 @@ func (e *Engine) CheckExecveWithAliasesProvenance(
 			}
 		}
 
-		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, r.rule.RedirectTo)
+		msg := r.rule.Message
+		if strings.Contains(msg, "{{") {
+			msgArgv := argv
+			if len(msgArgv) == 0 {
+				msgArgv = []string{filename}
+			}
+			msg = e.renderMessage(msg, commandMessageData(filename, msgArgv, provenance))
+		}
+		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, r.rule.RedirectTo)
 		dec.EnvPolicy = MergeEnvPolicy(e.policy.EnvPolicy, r.rule)
 		return dec
 	}

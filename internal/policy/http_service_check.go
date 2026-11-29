@@ -54,7 +54,12 @@ func (e *Engine) CheckHTTPService(service, method, reqPath string) Decision {
 		if !pathMatchesHTTPRule(r, matchPath) {
 			continue
 		}
-		return e.wrapDecision(r.rule.Decision, r.rule.Name, r.rule.Message, nil)
+		msgData := messageData{Path: reqPath, Operation: m}
+		if cs.upstream != nil {
+			msgData.RemoteAddr = cs.upstream.Hostname()
+		}
+		msg := e.renderMessage(r.rule.Message, msgData)
+		return e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 	}
 
 	if cs.defaultDecision == "allow" {
