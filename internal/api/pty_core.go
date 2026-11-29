@@ -71,6 +71,19 @@ func (a *App) startPTY(
 		)
 	}
 	sess.SetCurrentCommandID(cmdID)
+	releaseOrigin := a.trackCommandOrigin(commandOrigin{
+		sessionID:  sessionID,
+		commandID:  cmdID,
+		command:    req.Command,
+		args:       req.Args,
+		cwd:        originWorkingDir(sess, strings.TrimSpace(req.WorkingDir)),
+		processPID: sess.CurrentProcessPID,
+	})
+	releaseLease := unlock
+	unlock = func() {
+		releaseOrigin()
+		releaseLease()
+	}
 
 	engine := a.policyEngineFor(sess)
 	pre := engine.CheckCommandWithExecve(

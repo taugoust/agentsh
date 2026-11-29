@@ -512,7 +512,7 @@ func (a *App) editFileTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code, err := a.enforceToolFilePolicy(
-		r.Context(),
+		toolOriginContext(r.Context(), s, req.Cwd),
 		s,
 		"write",
 		rp.Real,
@@ -659,7 +659,7 @@ func (a *App) prepareWriteFileTool(
 		policyOperation = "create"
 	}
 	if code, err := a.enforceToolFilePolicy(
-		ctx,
+		toolOriginContext(ctx, s, req.Cwd),
 		s,
 		policyOperation,
 		rp.Real,
@@ -731,7 +731,8 @@ func (a *App) resolveToolFileRequest(
 			return nil, resolvedToolPath{}, http.StatusBadRequest, err
 		}
 	}
-	if code, err := a.enforceToolFilePolicy(ctx, s, operation, rp.Real, actor); err != nil {
+	policyCtx := toolOriginContext(ctx, s, reqCwd)
+	if code, err := a.enforceToolFilePolicy(policyCtx, s, operation, rp.Real, actor); err != nil {
 		return nil, resolvedToolPath{}, code, err
 	}
 	return s, rp, http.StatusOK, nil

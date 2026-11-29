@@ -520,6 +520,16 @@ func (s *grpcServer) ExecStream(in *structpb.Struct, stream grpc.ServerStream) e
 		)
 	}
 	sess.SetCurrentCommandID(cmdID)
+	releaseOrigin := s.app.trackCommandOrigin(commandOrigin{
+		sessionID:  req.SessionID,
+		commandID:  cmdID,
+		command:    execReq.Command,
+		args:       execReq.Args,
+		cwd:        originWorkingDir(sess, execReq.WorkingDir),
+		actor:      execReq.Actor,
+		processPID: sess.CurrentProcessPID,
+	})
+	defer releaseOrigin()
 
 	// Propagate W3C trace context for distributed tracing correlation
 	if md, ok := metadata.FromIncomingContext(stream.Context()); ok {

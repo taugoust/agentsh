@@ -115,6 +115,7 @@ func (a *App) requestDraftLandingApproval(w http.ResponseWriter, r *http.Request
 			"paths":         req.Paths,
 			"subagent_id":   claim.laneID,
 		},
+		Origin: &approvals.Origin{SubagentID: claim.laneID, PID: claim.peerPID},
 	}
 	resolution, err := a.approvals.RequestApproval(ctx, request)
 	if err != nil {

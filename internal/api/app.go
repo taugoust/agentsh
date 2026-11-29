@@ -101,8 +101,9 @@ type App struct {
 	apiKeyAuth *auth.APIKeyAuth
 	oidcAuth   *auth.OIDCAuth
 
-	approvals     *approvals.Manager
-	sessionEvents *sessionEventStore
+	approvals      *approvals.Manager
+	commandOrigins commandOriginRegistry
+	sessionEvents  *sessionEventStore
 
 	detachedRouteMu     sync.Mutex
 	detachedRoutes      map[string]detachedSupervisor
@@ -325,6 +326,10 @@ func NewApp(
 		slog.Info("seccomp: wait_killable decision",
 			"value", decision,
 			"source", source)
+	}
+
+	if approvalsMgr != nil {
+		approvalsMgr.SetOriginResolver(app.resolveApprovalOrigin)
 	}
 
 	app.initPtraceTracer()

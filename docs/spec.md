@@ -1493,6 +1493,14 @@ POST   /api/v1/approvals/{id}        Approve/deny request
 Notes:
 - These endpoints require `auth.type=api_key` and an `approver`/`admin` role.
 - When auth is disabled (`auth.type=none` or `development.disable_auth=true`), the approvals API is disabled to prevent agent self-approval.
+- Each pending approval may carry an optional `origin` object that says who triggered it. AgentSH fills it on a best-effort basis, so any field can be missing:
+  - `command_id`, `command`, `args`: the command the agent asked AgentSH to run.
+  - `cwd`: working directory of the triggering process, or of the command when the process is unknown.
+  - `pid`: the triggering process, when the monitor knows it (execve, seccomp file monitor, FUSE).
+  - `processes`: that process and its ancestors up to the command's root process, at most 8 entries. Each entry has `pid`, `ppid`, `comm`, `exe` and `args`. Without a triggering pid, this lists only the command's root process.
+  - `actor`, `subagent_id`, `tool_call_id`: the caller identity sent with the exec or tool request. `subagent_id` prefers the server-side child capability lane.
+- Argument lists in `origin` are capped at 32 entries, 256 bytes per entry and 2048 bytes in total. Arguments of sensitive commands are redacted. Environment variables and file contents are not included.
+- `fields.actor` and `fields.cwd` mirror `origin.actor` and `origin.cwd` when the request did not already set them.
 
 ### 11.3 REST API Examples
 

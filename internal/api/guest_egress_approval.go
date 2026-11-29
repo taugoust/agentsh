@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -21,6 +22,7 @@ type guestEgressApprovalDelegation struct {
 	requestID      string
 	commandID      string
 	draftSessionID string
+	actor          map[string]any
 	lifecycle      context.Context
 	cancel         context.CancelCauseFunc
 }
@@ -41,6 +43,7 @@ type guestEgressApprovalRequest struct {
 func (a *App) mintGuestEgressApprovalDelegation(
 	parent context.Context,
 	sessionID, requestID string,
+	actor map[string]any,
 ) (*guestEgressApprovalHandle, error) {
 	if a == nil || parent == nil || a.approvals == nil || !validSubagentRequestID(requestID) {
 		return nil, fmt.Errorf("guest egress approval delegation is unavailable")
@@ -56,6 +59,7 @@ func (a *App) mintGuestEgressApprovalDelegation(
 	record := &guestEgressApprovalDelegation{
 		digest: digest, sessionID: sessionID, requestID: requestID,
 		commandID: requestID + "/egress/" + hex.EncodeToString(digest[:8]),
+		actor:     maps.Clone(actor),
 		lifecycle: lifecycle, cancel: cancel,
 	}
 	a.guestEgressApprovalMu.Lock()
@@ -210,6 +214,7 @@ func (a *App) requestGuestEgressApproval(w http.ResponseWriter, r *http.Request)
 			"guest_kind":       req.Kind,
 			"subagent_request": delegation.requestID,
 		},
+		Origin: &approvals.Origin{Actor: delegation.actor},
 	}
 	resolution, err := a.approvals.RequestApprovalScoped(ctx, request, scope)
 	if err != nil {

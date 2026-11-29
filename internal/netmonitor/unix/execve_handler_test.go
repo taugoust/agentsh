@@ -805,6 +805,7 @@ func TestExecveHandler_TruncatedApproval_Approved(t *testing.T) {
 	require.True(t, approver.called)
 	assert.Equal(t, "/usr/bin/something", approver.gotReq.Command)
 	assert.Equal(t, []string{"something", "arg1"}, approver.gotReq.Args)
+	assert.Equal(t, 1001, approver.gotReq.PID)
 	// Approved — falls through to policy check → ActionContinue
 	assert.True(t, result.Allow)
 	assert.Equal(t, ActionContinue, result.Action)
