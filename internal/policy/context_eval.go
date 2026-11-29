@@ -63,6 +63,9 @@ func NewContextEngine(
 
 	// Compile process contexts
 	for name, ctx := range p.ProcessContexts {
+		for _, rc := range ctx.ChainRules {
+			base.registerMessage(rc.Message)
+		}
 		compiled, err := compileContext(&ctx)
 		if err != nil {
 			return nil, fmt.Errorf("compile context %q: %w", name, err)
@@ -268,6 +271,18 @@ func (ce *ContextEngine) CheckCommandWithContext(
 			matchedRules, finalAction = pctx.chainEvaluator.EvaluateWithContinue(taint, execCtx)
 		}
 
+		// Chain rule messages see the same data as command rule messages.
+		chainMessage := func(rule *ancestry.ChainRule) string {
+			if !strings.Contains(rule.Message, "{{") {
+				return rule.Message
+			}
+			argv := append([]string{command}, args...)
+			return ce.renderMessage(
+				rule.Message,
+				commandMessageData(command, argv, CommandProvenanceNone),
+			)
+		}
+
 		// Handle final action
 		switch finalAction {
 		case ancestry.ActionAllowNormalPolicy:
@@ -279,18 +294,18 @@ func (ce *ContextEngine) CheckCommandWithContext(
 				PolicyDecision:    types.DecisionDeny,
 				EffectiveDecision: types.DecisionDeny,
 				Rule:              "chain:" + lastRule.Name,
-				Message:           lastRule.Message,
+				Message:           chainMessage(lastRule),
 			}
 		case ancestry.ActionApprove:
 			lastRule := matchedRules[len(matchedRules)-1]
-			return ce.wrapDecision("approve", "chain:"+lastRule.Name, lastRule.Message, nil)
+			return ce.wrapDecision("approve", "chain:"+lastRule.Name, chainMessage(lastRule), nil)
 		case ancestry.ActionAllow:
 			lastRule := matchedRules[len(matchedRules)-1]
 			return Decision{
 				PolicyDecision:    types.DecisionAllow,
 				EffectiveDecision: types.DecisionAllow,
 				Rule:              "chain:" + lastRule.Name,
-				Message:           lastRule.Message,
+				Message:           chainMessage(lastRule),
 			}
 		case ancestry.ActionApplyContextPolicy:
 			// Continue to context policy evaluation below
