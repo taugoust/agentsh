@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -1287,9 +1286,11 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 }
 
 // nethelperCleanupDeferredError reports a command registration whose helper
-// was retired by a rebind and is gone. Its pinned kernel gate persists and the
-// helper's orphan reaper removes the pins once the command cgroup is empty, so
-// the cleanup is deferred rather than failed.
+// was retired by a rebind and is gone. Its pinned kernel gate persists and
+// keeps the command cgroup fail-closed. The gone helper cannot remove the
+// pins; each lease has its own pin root, which only the stale-lease reaper of
+// a later helper bootstrap removes once the command cgroup is gone. The
+// cleanup is therefore deferred rather than failed.
 type nethelperCleanupDeferredError struct {
 	cause      error
 	generation uint64
@@ -1297,7 +1298,8 @@ type nethelperCleanupDeferredError struct {
 }
 
 func (e *nethelperCleanupDeferredError) Error() string {
-	return "nethelper cleanup deferred to the orphan reaper of retired helper: " +
+	return "nethelper cleanup of a retired, gone helper deferred to the next helper " +
+		"bootstrap's stale-lease pin reaper: " +
 		e.cause.Error()
 }
 
@@ -1317,10 +1319,7 @@ func (a *App) deferNethelperCleanup(
 	if !ok {
 		return nil
 	}
-	gone := !helperPathFileLive(retired.SocketPath, true) ||
-		errors.Is(cleanupErr, syscall.ECONNREFUSED) ||
-		errors.Is(cleanupErr, syscall.ENOENT)
-	if !gone {
+	if !nethelperGone(retired.SocketPath, cleanupErr) {
 		return nil
 	}
 	return &nethelperCleanupDeferredError{

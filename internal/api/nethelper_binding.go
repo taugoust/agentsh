@@ -237,6 +237,65 @@ func (s *nethelperBindingState) unretire(binding nethelperBinding) {
 	s.retired = kept
 }
 
+type nethelperBindingKey struct {
+	generation uint64
+	leaseID    string
+}
+
+// dropRetiredExcept forgets retired bindings that no tracked attachment
+// references any more, clearing their credential.
+func (s *nethelperBindingState) dropRetiredExcept(inUse map[nethelperBindingKey]bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.retired[:0]
+	for _, retired := range s.retired {
+		if inUse[nethelperBindingKey{retired.Generation, retired.LeaseID}] {
+			kept = append(kept, retired)
+			continue
+		}
+		retired.Credential = ""
+	}
+	for i := len(kept); i < len(s.retired); i++ {
+		s.retired[i] = nethelperBinding{}
+	}
+	s.retired = kept
+}
+
+// retiredBindingCount returns how many retired bindings are remembered.
+func (s *nethelperBindingState) retiredBindingCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.retired)
+}
+
+// pruneRetiredNethelperBindings forgets retired bindings once no session
+// tracks an attachment registered on them, so their cleanup client and
+// credential are not retained for the supervisor's lifetime.
+func (a *App) pruneRetiredNethelperBindings() {
+	if a == nil || a.nethelperBinding == nil || a.sessions == nil ||
+		a.nethelperBinding.retiredBindingCount() == 0 {
+		return
+	}
+	inUse := make(map[nethelperBindingKey]bool)
+	for _, sess := range a.sessions.List() {
+		for _, attachment := range sess.NetworkAttachments() {
+			if attachment.HelperBindingGeneration != 0 {
+				inUse[nethelperBindingKey{
+					attachment.HelperBindingGeneration,
+					attachment.HelperLeaseID,
+				}] = true
+			}
+		}
+	}
+	a.nethelperBinding.dropRetiredExcept(inUse)
+}
+
 // retiredBinding returns the retired binding with generation and leaseID. A
 // binding that is current again is never reported as retired.
 func (s *nethelperBindingState) retiredBinding(

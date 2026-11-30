@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -105,10 +108,12 @@ type exclusiveOpsHarness struct {
 	backend    *gatedNethelperBackend
 	stopOld    func()
 
-	mu             sync.Mutex
-	oldStatusErr   error
-	oldStatusCount func() int
-	onOldStatus    func()
+	mu                   sync.Mutex
+	oldStatusErr         error
+	oldStatusCount       func() int
+	onOldStatus          func()
+	onCandidateStatus    func()
+	candidateStatusCount func() int
 }
 
 // newExclusiveOpsHarness runs a strict session whose old helper binding is a
@@ -165,7 +170,20 @@ func newExclusiveOpsHarness(t *testing.T) *exclusiveOpsHarness {
 		binding nethelperBinding,
 	) (nethelper.InstanceStatusResponse, error) {
 		if binding.LeaseID != oldBinding.LeaseID {
-			return candidateStatus(ctx, binding)
+			h.mu.Lock()
+			hook := h.onCandidateStatus
+			h.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
+			h.mu.Lock()
+			count := h.candidateStatusCount
+			h.mu.Unlock()
+			resp, err := candidateStatus(ctx, binding)
+			if count != nil {
+				resp.ActiveRegistrationCount = count()
+			}
+			return resp, err
 		}
 		h.mu.Lock()
 		statusErr, count, hook := h.oldStatusErr, h.oldStatusCount, h.onOldStatus
@@ -220,11 +238,17 @@ func (h *exclusiveOpsHarness) networkHook(t *testing.T, commandID string) postSt
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = proxy.Close() })
+	// The jail is built now, for the binding that is current now.
+	extra := &extraProcConfig{
+		jailBindingGeneration: h.app.nethelperBindingSnapshot().Generation,
+		jailBindingKnown:      true,
+	}
 	hook := h.app.cgroupHookWithProxyEndpoints(
 		h.sess.ID,
 		commandID,
 		policy.Limits{},
 		&networkProxyEndpoints{ProxyURL: proxy.URL()},
+		extra,
 	)
 	if hook == nil {
 		t.Fatal("strict cgroup hook is unavailable")
@@ -376,9 +400,15 @@ func TestBackgroundExclusiveOps_RebindCommitsOnExactOldHelperCount(t *testing.T)
 		t.Fatalf("readiness after rebind = %+v", report)
 	}
 
+	if got := h.app.nethelperBinding.retiredBindingCount(); got != 1 {
+		t.Fatalf("retired bindings while a command runs on the old helper = %d", got)
+	}
 	// The running command's cleanup reaches its registering (old) helper.
 	if err := cleanup(); err != nil {
 		t.Fatal(err)
+	}
+	if got := h.app.nethelperBinding.retiredBindingCount(); got != 0 {
+		t.Fatalf("retired binding kept after its last command ended: %d", got)
 	}
 	if cleaned := h.backend.cleaned(); len(cleaned) != 1 || cleaned[0] != "cmd-bg" {
 		t.Fatalf("old helper cleanups = %v, want [cmd-bg]", cleaned)
@@ -408,6 +438,25 @@ func TestBackgroundExclusiveOps_RebindRefusesOldHelperMismatchOrUncertainty(t *t
 			},
 		},
 		{
+			name: "status error without evidence the helper is gone",
+			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				// The socket is still live; a timeout or authentication error
+				// is not proof that the helper and its registrations are gone.
+				h.oldStatusErr = fmt.Errorf("old helper status timed out")
+			},
+		},
+		{
+			name: "failed setup without a binding generation",
+			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				h.app.recordNetworkEnforcementFailure(
+					h.sess.ID,
+					"cmd-failed-setup",
+					fmt.Errorf("register cgroup with nethelper: connection reset"),
+				)
+				// Counts alone match: one tracked command, one registration.
+			},
+		},
+		{
 			name: "dead helper with an unpinned attachment",
 			setup: func(t *testing.T, h *exclusiveOpsHarness) {
 				report := provenActiveCommandReport(time.Now().UTC(), "cmd-unpinned")
@@ -415,7 +464,7 @@ func TestBackgroundExclusiveOps_RebindRefusesOldHelperMismatchOrUncertainty(t *t
 				report.Attachment.HelperBindingGeneration = h.oldBinding.Generation
 				report.Attachment.HelperLeaseID = h.oldBinding.LeaseID
 				h.sess.SetNetworkEnforcement(report)
-				h.oldStatusErr = fmt.Errorf("old helper is unreachable")
+				h.oldStatusErr = fmt.Errorf("dial old helper: %w", syscall.ECONNREFUSED)
 			},
 		},
 	}
@@ -484,7 +533,9 @@ func TestBackgroundExclusiveOps_RebindDeadHelperPinnedCommitsAndDefersCleanup(t 
 	if attachment := h.sess.NetworkAttachment("cmd-bg"); attachment == nil || !attachment.Pinned {
 		t.Fatalf("strict attachment is not pinned: %+v", attachment)
 	}
-	h.oldStatusErr = fmt.Errorf("old helper is unreachable")
+	// The old helper is gone: its socket was removed and status cannot reach it.
+	h.stopOld()
+	h.oldStatusErr = fmt.Errorf("dial old helper: %w", syscall.ECONNREFUSED)
 	rr := h.rebind()
 	if rr.Code != http.StatusOK {
 		t.Fatalf("recovery rebind status = %d body = %s", rr.Code, rr.Body.String())
@@ -492,7 +543,6 @@ func TestBackgroundExclusiveOps_RebindDeadHelperPinnedCommitsAndDefersCleanup(t 
 
 	events := h.app.broker.Subscribe(h.sess.ID, 64)
 	defer h.app.broker.Unsubscribe(h.sess.ID, events)
-	h.stopOld()
 	if err := cleanup(); err != nil {
 		t.Fatalf("cleanup on a gone retired helper = %v, want deferred", err)
 	}
@@ -510,6 +560,13 @@ func TestBackgroundExclusiveOps_RebindDeadHelperPinnedCommitsAndDefersCleanup(t 
 				t.Fatalf("deferred cleanup was reported as failed: %+v", ev)
 			}
 			if ev.Type == "network_enforcement_cleanup_deferred" && ev.CommandID == "cmd-bg" {
+				if ev.Fields["cleanup_deferred_to"] !=
+					"next-nethelper-bootstrap-stale-lease-reaper" {
+					t.Fatalf("deferred cleanup names the wrong reaper: %+v", ev.Fields)
+				}
+				if got := h.app.nethelperBinding.retiredBindingCount(); got != 0 {
+					t.Fatalf("retired binding kept after its last command ended: %d", got)
+				}
 				return
 			}
 		case <-deadline:
@@ -584,4 +641,254 @@ func TestBackgroundExclusiveOps_RebindRacingStartingCommand(t *testing.T) {
 			t.Fatal("a command registered on an unproven binding during rebind")
 		}
 	})
+}
+
+// A tracked command that ends after the rebind invalidated readiness but
+// before the candidate preflight must not promote readiness back to ready.
+func TestBackgroundExclusiveOps_CommandEndingMidRebindKeepsReadinessInvalid(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.background(t, "cmd-bg")
+	cleanup, err := h.startNetwork(t, "cmd-bg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readyMidRebind bool
+	var lateErr error
+	h.onCandidateStatus = func() {
+		h.mu.Lock()
+		h.onCandidateStatus = nil
+		h.mu.Unlock()
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup mid-rebind: %v", err)
+		}
+		readiness, _ := h.sess.NetworkReadiness()
+		readyMidRebind = networkEnforcementReadyForCommand(h.sess.NetworkEnforcement()) ||
+			readiness == nil || readiness.Readiness == types.NetworkEnforcementStatusReady
+		_, lateErr = h.startNetwork(t, "cmd-late")
+	}
+	if rr := h.rebind(); rr.Code != http.StatusOK {
+		t.Fatalf("rebind status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	if readyMidRebind {
+		t.Fatal("a command ending mid-rebind restored ready readiness")
+	}
+	requireNotReadyRefusal(t, lateErr, "strict command after a command ended mid-rebind")
+	if h.backend.wasRegistered("cmd-late") {
+		t.Fatal("a command registered on the old helper mid-rebind")
+	}
+	if report := h.sess.NetworkEnforcement(); !networkEnforcementReadyForCommand(report) {
+		t.Fatalf("committed rebind is not ready: %+v", report)
+	}
+}
+
+// The rebind, not its candidate preflight, commits readiness, and only after
+// the candidate's post-preflight lifecycle check. The disposable probe is
+// replaced at the lowest layer so the real invalidate, finish and commit run.
+func TestBackgroundExclusiveOps_RebindCommitsAfterCandidateLifecycleCheck(t *testing.T) {
+	for _, lifecycleOK := range []bool{true, false} {
+		name := "lifecycle confirmed"
+		if !lifecycleOK {
+			name = "lifecycle shows a registration"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newExclusiveOpsHarness(t)
+			h.app.nethelperRebindPreflightForTest = nil
+			var probed atomic.Bool
+			h.app.networkPreflightProbeForTest = func(
+				context.Context,
+				string,
+			) (*types.NetworkPreflightEvidence, string, bool) {
+				probed.Store(true)
+				return provenRebindReport(time.Now().UTC()).Preflight, "test probe passed", true
+			}
+			var gapErr error
+			var readyInGap bool
+			h.onCandidateStatus = func() {
+				if !probed.Load() {
+					return
+				}
+				h.mu.Lock()
+				h.onCandidateStatus = nil
+				if !lifecycleOK {
+					h.candidateStatusCount = func() int { return 1 }
+				}
+				h.mu.Unlock()
+				readyInGap = networkEnforcementReadyForCommand(h.sess.NetworkEnforcement())
+				_, gapErr = h.startNetwork(t, "cmd-gap")
+			}
+			rr := h.rebind()
+			if !probed.Load() {
+				t.Fatal("the candidate preflight did not run")
+			}
+			if readyInGap {
+				t.Fatal("candidate readiness was committed before its lifecycle check")
+			}
+			requireNotReadyRefusal(t, gapErr, "strict command before the rebind commit")
+			if h.sess.NetworkAttachment("cmd-gap") != nil {
+				t.Fatal("a command registered before the rebind committed")
+			}
+			binding := h.app.nethelperBindingSnapshot()
+			report := h.sess.NetworkEnforcement()
+			if lifecycleOK {
+				if rr.Code != http.StatusOK || binding.LeaseID != h.candidate.LeaseID ||
+					!networkEnforcementReadyForCommand(report) {
+					t.Fatalf("status = %d binding = %+v report = %+v", rr.Code, binding, report)
+				}
+				return
+			}
+			if rr.Code != http.StatusBadGateway || binding.LeaseID != h.oldBinding.LeaseID ||
+				networkEnforcementReadyForCommand(report) {
+				t.Fatalf("status = %d binding = %+v report = %+v", rr.Code, binding, report)
+			}
+		})
+	}
+}
+
+// A command whose jail was built before a rebind hides the old binding's
+// controls only; it must not register on the new binding.
+func TestBackgroundExclusiveOps_JailBuiltForReplacedBindingIsRefused(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	straddling := h.networkHook(t, "cmd-straddle")
+	if rr := h.rebind(); rr.Code != http.StatusOK {
+		t.Fatalf("rebind status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	_, err := straddling(4242)
+	requireNotReadyRefusal(t, err, "command whose jail predates the rebind")
+	if !strings.Contains(err.Error(), "different nethelper binding") {
+		t.Fatalf("refusal = %v, want a binding mismatch", err)
+	}
+	if h.backend.wasRegistered("cmd-straddle") || h.sess.NetworkAttachment("cmd-straddle") != nil {
+		t.Fatal("a command registered on a binding its jail does not hide")
+	}
+	if shouldRecordNetworkEnforcementFailure(err) {
+		t.Fatal("a binding mismatch refusal would be recorded as a sticky failure")
+	}
+}
+
+// useSessionProxy gives the session a live loopback proxy and a proven
+// readiness report naming it, so the core exec path's own readiness check
+// passes and a strict command reaches its network hook.
+func (h *exclusiveOpsHarness) useSessionProxy(t *testing.T) *types.NetworkEnforcement {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	endpoint := listener.Addr().String()
+	h.sess.SetProxy("http://"+endpoint, nil)
+	report := provenRebindReport(time.Now().UTC())
+	report.ProxyEndpointID = endpoint
+	report.Preflight.ProxyEndpointID = endpoint
+	report.Normalize()
+	h.sess.ReplaceNetworkReadiness(report)
+	return report
+}
+
+// A strict command refused at its network hook because a preflight or rebind
+// changed readiness or the binding after the command's own readiness check
+// leaves nothing behind. Run through the full exec path, the refusal must not
+// leave a sticky failure once the operation has committed.
+func TestBackgroundExclusiveOps_CoreRefusalDuringReadinessSwapIsNotSticky(t *testing.T) {
+	if _, err := exec.LookPath("agentsh-unixwrap"); err != nil {
+		if os.Getenv("AGENTSH_TEST_REQUIRE_UNIXWRAP") != "" {
+			t.Fatalf("agentsh-unixwrap is required: %v", err)
+		}
+		t.Skip("strict core execution needs agentsh-unixwrap on PATH")
+	}
+	cases := []struct {
+		name   string
+		swap   func(h *exclusiveOpsHarness)
+		detail string
+	}{
+		{
+			name: "preflight invalidates readiness",
+			swap: func(h *exclusiveOpsHarness) {
+				inProgress := provenRebindReport(time.Now().UTC())
+				inProgress.Readiness = types.NetworkEnforcementStatusDegraded
+				inProgress.Status = types.NetworkEnforcementStatusDegraded
+				inProgress.Preflight = &types.NetworkPreflightEvidence{
+					Status:    types.NetworkEnforcementStatusDegraded,
+					CheckedAt: time.Now().UTC(),
+				}
+				inProgress.Normalize()
+				h.app.invalidateNetworkReadiness(h.sess, inProgress)
+			},
+			detail: "readiness is not proven",
+		},
+		{
+			name: "rebind replaces the binding",
+			swap: func(h *exclusiveOpsHarness) {
+				next := h.oldBinding
+				next.Generation++
+				h.app.nethelperSwapMu.Lock()
+				h.app.nethelperBinding.retire(h.oldBinding)
+				h.app.nethelperBinding.replace(next)
+				h.app.nethelperSwapMu.Unlock()
+			},
+			detail: "different nethelper binding",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newExclusiveOpsHarness(t)
+			proven := h.useSessionProxy(t)
+			var entered atomic.Bool
+			h.app.networkHookEnteredForTest = func(_, commandID string) {
+				if entered.CompareAndSwap(false, true) {
+					tc.swap(h)
+				}
+			}
+			marker := filepath.Join(t.TempDir(), "ran")
+			resp, _, err := h.app.execInSessionCore(
+				context.Background(),
+				h.sess.ID,
+				types.ExecRequest{
+					Command: "sh",
+					Args:    []string{"-c", `touch "$1"`, "sh", marker},
+					Timeout: "10s",
+				},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !entered.Load() {
+				t.Fatalf("the command never reached its network hook: %+v", resp.Result)
+			}
+			if resp.Result.Outcome == nil || resp.Result.Outcome.CommandStarted {
+				t.Fatalf("refused command outcome = %+v", resp.Result.Outcome)
+			}
+			if resp.Result.Error == nil ||
+				!strings.Contains(resp.Result.Error.Message, tc.detail) {
+				t.Fatalf("refusal error = %+v, want %q", resp.Result.Error, tc.detail)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("refused command ran: %v", err)
+			}
+			if h.backend.wasRegistered(resp.CommandID) {
+				t.Fatal("refused command registered with the helper")
+			}
+
+			// The preflight or rebind commits proven readiness.
+			h.app.nethelperSwapMu.Lock()
+			h.sess.ReplaceNetworkReadiness(proven)
+			h.app.nethelperSwapMu.Unlock()
+			for _, attachment := range h.sess.NetworkAttachments() {
+				t.Fatalf("refusal left a command entry behind: %+v", attachment)
+			}
+			if report := h.sess.NetworkEnforcement(); report.Status ==
+				types.NetworkEnforcementStatusFailed || !networkEnforcementReadyForCommand(report) {
+				t.Fatalf("session after the committed operation = %+v", report)
+			}
+		})
+	}
 }

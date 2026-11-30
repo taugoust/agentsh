@@ -274,8 +274,10 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		SandboxComposition:        runtimeState.CurrentSandboxComposition(),
 		FileLookupWorkerPath:      fileLookupWorkerPath,
 	})
+	var jailBindingGeneration uint64
 	if jailRequired {
 		binding := a.nethelperBindingSnapshot()
+		jailBindingGeneration = binding.Generation
 		seccompCfg.CommandJail = buildCommandJailConfig(
 			a.cfg,
 			s,
@@ -357,8 +359,10 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			jailRequired,
 			runtimeState.CurrentSandboxComposition(),
 		),
-		commandState: runtimeState,
-		blockList:    a.buildBlockListConfigFor(sessionID),
+		jailBindingGeneration: jailBindingGeneration,
+		jailBindingKnown:      jailRequired,
+		commandState:          runtimeState,
+		blockList:             a.buildBlockListConfigFor(sessionID),
 	}
 
 	// Create execve handler if enabled (Linux-specific, will be nil on other platforms)
@@ -2988,6 +2992,7 @@ func (a *App) execInSessionCoreWithOptions(
 					cmdID,
 					reserveLineagePIDs(limits, extraCfg),
 					commandProxyEndpoints,
+					extraCfg,
 				),
 				extraCfg,
 				a.ptraceTracer,

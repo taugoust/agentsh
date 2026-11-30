@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -105,7 +106,15 @@ type App struct {
 	) (nethelperBinding, error)
 	nethelperRebindPreflightForTest    func(context.Context, string) *types.NetworkEnforcement
 	networkPreflightInvalidatedForTest func(sessionID string)
-	commandBoundarySetupErrorForTest   error
+	// networkPreflightProbeForTest replaces the platform-dependent disposable
+	// probe after readiness was invalidated; the real finish/commit runs.
+	networkPreflightProbeForTest func(
+		context.Context,
+		string,
+	) (*types.NetworkPreflightEvidence, string, bool)
+	// networkHookEnteredForTest runs when a strict network hook starts.
+	networkHookEnteredForTest        func(sessionID, commandID string)
+	commandBoundarySetupErrorForTest error
 
 	apiKeyAuth *auth.APIKeyAuth
 	oidcAuth   *auth.OIDCAuth
@@ -1634,15 +1643,39 @@ func (a *App) execInSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, resp)
 }
 
-func (a *App) cgroupHook(sessionID string, cmdID string, limits policy.Limits) postStartHook {
-	return a.cgroupHookWithProxyEndpoints(sessionID, cmdID, limits, nil)
+func (a *App) cgroupHook(
+	sessionID string,
+	cmdID string,
+	limits policy.Limits,
+	extra *extraProcConfig,
+) postStartHook {
+	return a.cgroupHookWithProxyEndpoints(sessionID, cmdID, limits, nil, extra)
 }
 
+// errNetworkNotReadyForCommand marks a strict command refused by the network
+// readiness gate before any cgroup or helper resource was created. Such a
+// refusal leaves nothing behind, so it is never recorded as a sticky failure:
+// a preflight or rebind that invalidated readiness meanwhile must not leave
+// the session reporting failed after it succeeds.
+var errNetworkNotReadyForCommand = errors.New("strict network enforcement is not ready")
+
+func networkNotReadyRefusal(detail string) error {
+	return markPreExecEnforcementError(
+		"E_NETWORK_ENFORCEMENT_NOT_READY",
+		fmt.Errorf("%w: %s", errNetworkNotReadyForCommand, detail),
+	)
+}
+
+// cgroupHookWithProxyEndpoints returns the post-start hook that places a
+// command in its cgroup and attaches network enforcement. extra is the
+// command's process configuration; for strict commands it carries the helper
+// binding generation the command jail was built for.
 func (a *App) cgroupHookWithProxyEndpoints(
 	sessionID string,
 	cmdID string,
 	limits policy.Limits,
 	proxyEndpoints *networkProxyEndpoints,
+	extra *extraProcConfig,
 ) postStartHook {
 	if proxyEndpoints != nil {
 		snapshot := *proxyEndpoints
@@ -1663,6 +1696,9 @@ func (a *App) cgroupHookWithProxyEndpoints(
 		return nil
 	}
 	return func(pid int) (func() error, error) {
+		if a.networkHookEnteredForTest != nil {
+			a.networkHookEnteredForTest(sessionID, cmdID)
+		}
 		if commandJailRequired(a.cfg) && !isNetworkPreflightProbeCommand(cmdID) {
 			// Hold the swap lock shared across the readiness check, helper
 			// registration and attachment recording. A preflight or rebind
@@ -1679,12 +1715,20 @@ func (a *App) cgroupHookWithProxyEndpoints(
 					fmt.Errorf("strict session is unavailable during pre-exec enforcement"),
 				)
 			}
+			// The jail hides the helper control paths of the binding current
+			// when it was built. A rebind since then (for example from a
+			// persistent to an ephemeral helper) would leave the new lease's
+			// credential visible to this command, so it must not register on
+			// the new binding.
+			if extra == nil || !extra.jailBindingKnown ||
+				extra.jailBindingGeneration != a.nethelperBindingSnapshot().Generation {
+				return nil, networkNotReadyRefusal(
+					"the command jail was built for a different nethelper binding",
+				)
+			}
 			report := sess.NetworkEnforcement()
 			if !networkEnforcementReadyForCommand(report) {
-				return nil, markPreExecEnforcementError(
-					"E_NETWORK_ENFORCEMENT_NOT_READY",
-					fmt.Errorf("strict network enforcement is not ready"),
-				)
+				return nil, networkNotReadyRefusal("session readiness is not proven")
 			}
 		}
 		em := storeEmitter{store: a.store, broker: a.broker}

@@ -746,6 +746,7 @@ func (s *grpcServer) ExecStream(in *structpb.Struct, stream grpc.ServerStream) e
 					req.SessionID,
 					cmdID,
 					reserveLineagePIDs(limits, extraCfg),
+					extraCfg,
 				),
 				extraCfg,
 				s.app.ptraceTracer,

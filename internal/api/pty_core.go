@@ -237,7 +237,12 @@ func (a *App) startPTY(
 			)
 		}
 
-		hook := a.cgroupHook(sessionID, cmdID, reserveLineagePIDs(limits, extraCfg))
+		hook := a.cgroupHook(
+			sessionID,
+			cmdID,
+			reserveLineagePIDs(limits, extraCfg),
+			extraCfg,
+		)
 		if barrierErr := validatePreExecBarrierPath(hook, nil, extraCfg); barrierErr != nil {
 			a.recordNetworkEnforcementFailure(sessionID, cmdID, barrierErr)
 			defer unlock()
