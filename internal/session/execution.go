@@ -75,13 +75,20 @@ func (e *ExecutionQueueError) Unwrap() error {
 // historical contract and wait for every shared and background lease to drain.
 // Callers may set IgnoreBackground only when the session's enforcement
 // backends attribute shared leases through their own CommandRuntime.
+//
+// BlockNewBackground is an exclusive mode for session-wide operations such as
+// network preflight and nethelper rebind. It is exclusive against foreground
+// and child lanes and never waits for running background lanes, but no new
+// background lease is admitted while it is held, so the operation sees a set
+// of background commands that can only shrink.
 type ExecutionAdmission struct {
-	CommandID        string
-	LaneID           string
-	Shared           bool
-	SharedLimit      int
-	Background       bool
-	IgnoreBackground bool
+	CommandID          string
+	LaneID             string
+	Shared             bool
+	SharedLimit        int
+	Background         bool
+	IgnoreBackground   bool
+	BlockNewBackground bool
 }
 
 // CommandRuntimeState is the command-local state consumed by execution
@@ -339,13 +346,15 @@ func (s *Session) canAdmitExecutionLocked(req ExecutionAdmission) bool {
 		if s.execExclusiveActive || s.execSharedActive != 0 {
 			return false
 		}
-		return req.IgnoreBackground || s.execBackgroundActive == 0
+		return req.IgnoreBackground || req.BlockNewBackground || s.execBackgroundActive == 0
 	}
 	if req.Background {
-		// Only exclusive work that must observe a fully quiescent session
-		// blocks background admission; foreground exclusive commands that
-		// overlap background lanes and child lanes do not.
-		if (s.execExclusiveActive && s.execExclusiveDrains) || s.execDrainWaiters != 0 ||
+		// Only exclusive work that must observe a quiescent or shrinking set
+		// of background lanes blocks background admission; foreground
+		// exclusive commands that overlap background lanes and child lanes
+		// do not.
+		if (s.execExclusiveActive && s.execExclusiveBlocksBackground) ||
+			s.execDrainWaiters != 0 ||
 			s.execBackgroundActive >= req.SharedLimit {
 			return false
 		}
@@ -379,6 +388,9 @@ func (s *Session) AcquireExecution(
 	} else if req.Background {
 		return nil, fmt.Errorf("background execution requires a shared lane")
 	}
+	if req.BlockNewBackground && (req.Shared || req.IgnoreBackground) {
+		return nil, fmt.Errorf("blocking new background admission must be plain exclusive")
+	}
 
 	s.execAdmissionMu.Lock()
 	if s.execActiveLanes == nil {
@@ -389,7 +401,7 @@ func (s *Session) AcquireExecution(
 	}
 	exclusiveWaiting := !req.Shared
 	sharedWaiting := req.Shared
-	drainWaiting := exclusiveWaiting && !req.IgnoreBackground
+	drainWaiting := exclusiveWaiting && !req.IgnoreBackground && !req.BlockNewBackground
 	if drainWaiting {
 		s.execDrainWaiters++
 	}
@@ -478,7 +490,7 @@ func (s *Session) AcquireExecution(
 				s.execActiveLanes[req.LaneID] = struct{}{}
 			default:
 				s.execExclusiveActive = true
-				s.execExclusiveDrains = !req.IgnoreBackground
+				s.execExclusiveBlocksBackground = !req.IgnoreBackground
 			}
 			s.execActiveCount++
 			if req.CommandID != "" {
@@ -526,7 +538,7 @@ func (s *Session) releaseExecution(lease *ExecutionLease) {
 		}
 	} else {
 		s.execExclusiveActive = false
-		s.execExclusiveDrains = false
+		s.execExclusiveBlocksBackground = false
 	}
 	if lease.state != nil {
 		commandID := lease.state.CurrentCommandID()
@@ -772,6 +784,31 @@ func (s *Session) ReopenBackgroundAdmission() {
 	s.execAdmissionMu.Lock()
 	s.execBackgroundClosed = false
 	s.execAdmissionMu.Unlock()
+}
+
+// BusyIgnoringBackground reports whether an exclusive lease, a shared child
+// lane, or workspace writer activity is active. Background lanes are ignored:
+// session-wide operations that run alongside them use this instead of
+// Session.State, which background leases also mark busy.
+func (s *Session) BusyIgnoringBackground() bool {
+	if s == nil {
+		return false
+	}
+	s.execAdmissionMu.Lock()
+	defer s.execAdmissionMu.Unlock()
+	return s.execExclusiveActive || s.execSharedActive != 0 || s.workspaceActivities != 0
+}
+
+// CommandActive reports whether commandID holds an admitted execution lease.
+// Exclusive leases acquired without a command ID are not tracked.
+func (s *Session) CommandActive(commandID string) bool {
+	if s == nil || commandID == "" {
+		return false
+	}
+	s.execAdmissionMu.Lock()
+	defer s.execAdmissionMu.Unlock()
+	_, active := s.execActiveCommands[commandID]
+	return active
 }
 
 // ActiveBackgroundExecutionCount returns the number of admitted background

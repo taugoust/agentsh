@@ -90,8 +90,8 @@ func TestExecutionLanes_BackgroundDrainingExclusiveWaitsAndBlocksAdmission(t *te
 	sess := newExecutionTestSession(t)
 	background := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 2))
 
-	// The historical exclusive contract (network preflight, nethelper rebind,
-	// legacy paths) still waits for background lanes to drain.
+	// The historical exclusive contract (legacy exclusive paths) still waits
+	// for background lanes to drain.
 	drain := acquireAsync(sess, ExecutionAdmission{CommandID: "cmd-drain"})
 	waitForExecutionWaiters(t, sess, 1, 0)
 	requireNotAdmitted(t, drain, "draining exclusive")
@@ -276,4 +276,113 @@ func TestExecutionLanes_ClosedBackgroundAdmissionFailsFast(t *testing.T) {
 
 	sess.ReopenBackgroundAdmission()
 	acquireExecutionForTest(t, sess, backgroundAdmission("cmd-again", "d", 1)).Release()
+}
+
+// Network preflight and nethelper rebind admission runs alongside existing
+// background lanes and keeps new background lanes out while it is held.
+func TestExecutionLanes_BlockNewBackgroundRunsAlongsideBackground(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	background := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 2))
+	defer background.Release()
+
+	blocking := acquireAsync(sess, ExecutionAdmission{BlockNewBackground: true})
+	lease := requireAdmitted(t, blocking, "blocking exclusive alongside background")
+	if lease.Shared() {
+		t.Fatal("blocking lease must be exclusive")
+	}
+
+	queued := acquireAsync(sess, backgroundAdmission("cmd-bg2", "b", 2))
+	requireNotAdmitted(t, queued, "new background lane while blocking exclusive is held")
+	// Releasing the existing background lane does not admit the queued one.
+	background.Release()
+	requireNotAdmitted(t, queued, "new background lane after old lane ended")
+	lease.Release()
+	requireAdmitted(t, queued, "new background lane after blocking exclusive").Release()
+}
+
+func TestExecutionLanes_BlockNewBackgroundIsExclusiveAgainstForegroundAndChildren(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	child := acquireExecutionForTest(t, sess, ExecutionAdmission{
+		CommandID: "cmd-child", LaneID: "child-a", Shared: true, SharedLimit: 2,
+	})
+	background := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 2))
+	defer background.Release()
+
+	blocking := acquireAsync(sess, ExecutionAdmission{BlockNewBackground: true})
+	waitForExecutionWaiters(t, sess, 1, 0)
+	requireNotAdmitted(t, blocking, "blocking exclusive behind a child lane")
+	// A waiting blocking request stops new child lanes, but not background
+	// lanes: it does not wait for them, so it cannot be starved by them.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := sess.AcquireExecution(ctx, ExecutionAdmission{
+		CommandID: "cmd-child2", LaneID: "child-b", Shared: true, SharedLimit: 2,
+	})
+	var queueErr *ExecutionQueueError
+	if !errors.As(err, &queueErr) || queueErr.Failure != ExecutionQueueDeadline {
+		t.Fatalf("child admission behind a blocking exclusive waiter = %v", err)
+	}
+	acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg-wait", "w", 2)).Release()
+
+	child.Release()
+	lease := requireAdmitted(t, blocking, "blocking exclusive after child lane")
+	foreground := acquireAsync(sess, ExecutionAdmission{IgnoreBackground: true})
+	requireNotAdmitted(t, foreground, "foreground exclusive during blocking exclusive")
+	lease.Release()
+	requireAdmitted(t, foreground, "foreground exclusive after blocking exclusive").Release()
+
+	if _, err := sess.AcquireExecution(context.Background(), ExecutionAdmission{
+		BlockNewBackground: true, IgnoreBackground: true,
+	}); err == nil {
+		t.Fatal("blocking admission combined with IgnoreBackground was accepted")
+	}
+}
+
+// PTY sessions use IgnoreBackground like foreground exec_bash: they neither
+// wait for nor block background lanes.
+func TestExecutionLanes_IgnoreBackgroundDoesNotBlockBackground(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	background := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 2))
+	defer background.Release()
+	unlock, err := sess.LockExecIgnoringBackground(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg2", "b", 2)).Release()
+}
+
+func TestExecutionLanes_BusyIgnoringBackground(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	background := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 2))
+	if sess.BusyIgnoringBackground() {
+		t.Fatal("a background lane alone made the session busy")
+	}
+	if !sess.CommandActive("cmd-bg") || sess.CommandActive("cmd-none") {
+		t.Fatal("CommandActive does not track the background lease")
+	}
+	child := acquireExecutionForTest(t, sess, ExecutionAdmission{
+		CommandID: "cmd-child", LaneID: "child-a", Shared: true, SharedLimit: 2,
+	})
+	if !sess.BusyIgnoringBackground() {
+		t.Fatal("a child lane did not make the session busy")
+	}
+	child.Release()
+	writer, err := sess.BeginWorkspaceActivity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.BusyIgnoringBackground() {
+		t.Fatal("workspace activity did not make the session busy")
+	}
+	writer.Release()
+	unlock, err := sess.LockExecBlockingNewBackground(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.BusyIgnoringBackground() {
+		t.Fatal("an exclusive lease did not make the session busy")
+	}
+	unlock()
+	background.Release()
 }

@@ -103,13 +103,15 @@ type Session struct {
 	workspaceFinalization WorkspaceFinalizationState
 
 	// Background leases are shared leases accounted separately from child
-	// lanes. execExclusiveDrains records whether the active exclusive lease
-	// required background lanes to drain; execDrainWaiters counts queued
-	// exclusive requests with that requirement. Guarded by execAdmissionMu.
-	execBackgroundActive int
-	execExclusiveDrains  bool
-	execDrainWaiters     int
-	execBackgroundClosed bool
+	// lanes. execExclusiveBlocksBackground records whether the active
+	// exclusive lease blocks new background admission (it either drained
+	// background lanes or uses BlockNewBackground); execDrainWaiters counts
+	// queued exclusive requests that wait for background lanes to drain.
+	// Guarded by execAdmissionMu.
+	execBackgroundActive          int
+	execExclusiveBlocksBackground bool
+	execDrainWaiters              int
+	execBackgroundClosed          bool
 
 	// direnvEnv is server-owned sensitive state. It is merged into child
 	// commands but never copied into types.Session snapshots.
@@ -708,6 +710,29 @@ func (s *Session) LockExec() func() {
 // minted capability has been authenticated.
 func (s *Session) LockExecContext(ctx context.Context) (func(), error) {
 	lease, err := s.AcquireExecution(ctx, ExecutionAdmission{})
+	if err != nil {
+		return nil, err
+	}
+	return lease.Release, nil
+}
+
+// LockExecBlockingNewBackground acquires exclusive admission for session-wide
+// operations (network preflight, nethelper rebind). It waits for foreground
+// and child lanes, never for running background lanes, and blocks new
+// background admission until released.
+func (s *Session) LockExecBlockingNewBackground(ctx context.Context) (func(), error) {
+	lease, err := s.AcquireExecution(ctx, ExecutionAdmission{BlockNewBackground: true})
+	if err != nil {
+		return nil, err
+	}
+	return lease.Release, nil
+}
+
+// LockExecIgnoringBackground acquires exclusive admission that runs alongside
+// background lanes, like foreground exec_bash. Callers must only use it when
+// shared execution is supported for the session.
+func (s *Session) LockExecIgnoringBackground(ctx context.Context) (func(), error) {
+	lease, err := s.AcquireExecution(ctx, ExecutionAdmission{IgnoreBackground: true})
 	if err != nil {
 		return nil, err
 	}
