@@ -58,6 +58,8 @@ func TestDetachedControlRouterRefusesNonUnixRequests(t *testing.T) {
 		{http.MethodPost, "/api/v1/sessions/s/exec", `{"command":"true"}`},
 		{http.MethodPost, "/api/v1/sessions/s/tools/exec_bash", `{"command":"true"}`},
 		{http.MethodPost, "/api/v1/sessions/s/tools/spawn_subagent", `{}`},
+		{http.MethodPost, "/api/v1/sessions/s/tools/request_approval", `{}`},
+		{http.MethodPost, "/api/v1/detached/control/exchange", `{}`},
 		{http.MethodGet, "/api/v1/detached/status", ""},
 		{http.MethodGet, "/api/v1/approvals", ""},
 		{http.MethodGet, "/no-such-route", ""},
