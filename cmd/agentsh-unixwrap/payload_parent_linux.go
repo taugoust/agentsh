@@ -135,16 +135,7 @@ func waitPayloadAndServeBroker(
 		return 127, errors.New("invalid payload pid")
 	}
 	signals := make(chan os.Signal, 16)
-	signal.Notify(
-		signals,
-		syscall.SIGHUP,
-		syscall.SIGINT,
-		syscall.SIGQUIT,
-		syscall.SIGTERM,
-		syscall.SIGUSR1,
-		syscall.SIGUSR2,
-		syscall.SIGWINCH,
-	)
+	signal.Notify(signals, relayedSignals...)
 	defer signal.Stop(signals)
 
 	for {
@@ -152,9 +143,7 @@ func waitPayloadAndServeBroker(
 			select {
 			case received := <-signals:
 				if received != nil {
-					if value, ok := received.(syscall.Signal); ok {
-						_ = unix.Kill(payloadPID, value)
-					}
+					relaySignal(payloadPID, received)
 				}
 			default:
 				goto signalsDrained

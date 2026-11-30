@@ -197,16 +197,7 @@ func runCommandJailStage(
 	// the final child still inherits Landlock and seccomp from this locked
 	// thread.
 	sigCh := make(chan os.Signal, 8)
-	signal.Notify(
-		sigCh,
-		syscall.SIGHUP,
-		syscall.SIGINT,
-		syscall.SIGQUIT,
-		syscall.SIGTERM,
-		syscall.SIGUSR1,
-		syscall.SIGUSR2,
-		syscall.SIGWINCH,
-	)
+	signal.Notify(sigCh, relayedSignals...)
 	defer signal.Stop(sigCh)
 
 	var compositionSetup *compositionSetupState
@@ -311,16 +302,7 @@ func runCommandJailStage(
 	stopForwarding := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
-			select {
-			case sig := <-sigCh:
-				if sig != nil {
-					_ = child.Signal(sig)
-				}
-			case <-stopForwarding:
-				return
-			}
-		}
+		relaySignals(sigCh, child.Pid, stopForwarding)
 	}()
 
 	state, waitErr := child.Wait()
