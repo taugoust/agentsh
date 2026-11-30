@@ -61,6 +61,9 @@ pkgs.lib.mergeAttrsList [
       import ./detached-supervisor-systemd-recovery.nix { inherit pkgs self; }
     );
     nix-daemon-vm = onLinux "agentsh-nix-daemon-vm" (import ./nix-daemon-vm.nix { inherit pkgs self; });
+    nix-daemon-leased-vm = onLinux "agentsh-nix-daemon-leased-vm" (
+      import ./nix-daemon-leased-vm.nix { inherit pkgs self; }
+    );
     detached-supervisor-systemd-expiry = onLinux "agentsh-detached-supervisor-systemd-expiry" (
       import ./detached-supervisor-systemd-expiry.nix { inherit pkgs self; }
     );

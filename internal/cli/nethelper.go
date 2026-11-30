@@ -32,6 +32,7 @@ func newNethelperCmd() *cobra.Command {
 	cmd.AddCommand(newNethelperReleaseCmd())
 	cmd.AddCommand(newNethelperCleanupPinsCmd())
 	cmd.AddCommand(newNethelperNixDaemonExecCmd())
+	cmd.AddCommand(newNethelperNixDaemonPrepareCmd())
 	cmd.AddCommand(newNethelperNixDaemonCleanupCmd())
 	return cmd
 }
@@ -108,6 +109,7 @@ func newNethelperCapabilitiesCmd() *cobra.Command {
 				"bootstrap_schema_version": nethelper.BootstrapSchemaVersion,
 				"bootstrap_runtime":        true,
 				"composition_runtime":      "lease-scoped-root-v1",
+				"nix_daemon":               "lease-scoped-host-v1",
 				"bootstrap_default_runtime_seconds": int64(
 					nethelper.DefaultBootstrapRuntime / time.Second,
 				),
@@ -241,15 +243,23 @@ func newNethelperServeCmd() *cobra.Command {
 				EnforceTargetUID: true,
 			}
 			nixDaemonPath = strings.TrimSpace(nixDaemonPath)
+			// A leased helper's daemons are bound to its lease unit. The
+			// persistent helper's daemons are part of its service.
+			helperUnit := nethelper.HelperServiceUnit()
+			if ephemeralLease != "" {
+				helperUnit = ephemeralUnit
+			}
+			// Daemon cgroups must be empty before their stale pins can go. A
+			// daemon that did not stop keeps its populated cgroup, so the reaper
+			// below keeps its pinned gate.
+			var sweepErr error
 			if nixDaemonPath != "" {
-				// Daemon cgroups must be empty before their stale pins can go.
-				if err := sweepNethelperNixDaemons(
+				sweepErr = sweepNethelperNixDaemons(
 					ctx,
 					cmd.ErrOrStderr(),
 					uint32(expectedUID),
-				); err != nil {
-					return err
-				}
+					helperUnit,
+				)
 			}
 			reaped, err := nethelper.CleanupPinnedResources(nethelper.PinCleanupOptions{
 				PinRoot:          backendOpts.PinRoot,
@@ -275,23 +285,23 @@ func newNethelperServeCmd() *cobra.Command {
 			kernelBackend := nethelper.NewKernelBackendWithOptions(backendOpts)
 			server := nethelper.NewServer(kernelBackend, authorizer)
 			if nixDaemonPath != "" {
-				manager, err := newNethelperNixDaemonManager(
-					nixDaemonPath,
-					nixDaemonSocketDir,
-					uint32(expectedUID),
-					authorizer,
-					kernelBackend,
-				)
-				if err != nil {
-					// Network enforcement keeps working. Supervisors are refused a
-					// daemon, and their sessions point NIX_REMOTE at a socket that
-					// does not exist.
-					fmt.Fprintf(
-						cmd.ErrOrStderr(),
-						"agentsh nethelper: per-session nix daemons disabled: %v\n",
-						err,
-					)
-				} else {
+				if manager := enableNethelperNixDaemons(
+					cmd.ErrOrStderr(),
+					sweepErr,
+					func() (*nethelper.NixDaemonManager, error) {
+						return newNethelperNixDaemonManager(
+							nethelperNixDaemonOptions{
+								Path:         nixDaemonPath,
+								SocketDir:    nixDaemonSocketDir,
+								UID:          uint32(expectedUID),
+								HelperUnit:   helperUnit,
+								BindToHelper: ephemeralLease != "",
+							},
+							authorizer,
+							kernelBackend,
+						)
+					},
+				); manager != nil {
 					server.NixDaemons = manager
 				}
 			}
@@ -398,7 +408,8 @@ func newNethelperServeCmd() *cobra.Command {
 			"Bootstrap hard expiry (RFC3339)")
 	cmd.Flags().
 		StringVar(&nixDaemonPath, "nix-daemon", "",
-			"Immutable nix-daemon executable for per-session daemons (empty disables them)")
+			"Immutable nix-daemon executable for per-session daemons, \"host\" for the "+
+				"host's root-managed nix-daemon (empty disables them)")
 	cmd.Flags().
 		StringVar(&nixDaemonSocketDir, "nix-daemon-socket-dir", nethelper.DefaultNixDaemonSocketDir,
 			"Root-owned directory for per-session nix daemon sockets")

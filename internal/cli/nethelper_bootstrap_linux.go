@@ -3,10 +3,12 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,6 +123,12 @@ func bootstrapEphemeralNethelperWithSoftLease(
 	launcher, err := immutableAgentSHLauncher()
 	if err != nil {
 		return result, err
+	}
+	// Session nix daemons of dead leases must stop before their pins are
+	// reaped. Daemons of other live leases are kept. A daemon that does not
+	// stop keeps its populated cgroup, so the reaper keeps its pinned gate.
+	if err := sweepNethelperNixDaemons(context.Background(), os.Stderr, uid, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "agentsh nethelper: %v\n", err)
 	}
 	if _, err := reapStaleEphemeralLeases(uid, leaseID); err != nil {
 		return result, fmt.Errorf("reap stale temporary nethelper leases: %w", err)
@@ -597,6 +605,9 @@ func ephemeralSystemdRunArgsWithSoftLease(
 		"--ephemeral-unit", paths.UnitName,
 		"--ephemeral-created-at", startedAt.Format(time.RFC3339),
 		"--ephemeral-hard-expiry", startedAt.Add(runtimeLimit).Format(time.RFC3339),
+		// The helper resolves the host's own nix-daemon from root-managed
+		// profiles. Without one it serves without session daemons.
+		"--nix-daemon", nethelper.HostNixDaemon,
 	)
 	if softLease > 0 {
 		args = append(args, "--ephemeral-soft-lease", softLease.String())
@@ -665,6 +676,7 @@ func reapStaleEphemeralLeases(uid uint32, currentLease string) (int, error) {
 			EnforceTargetUID: true,
 			OwnerUID:         0,
 		})
+		removeEmptyPinDirs(pinCleanupRoot)
 		_ = os.Remove(paths.PinRoot)
 		_ = os.Remove(paths.PinLeaseDir)
 		if _, err := os.Lstat(paths.PinLeaseDir); err == nil {
@@ -743,12 +755,30 @@ func reapStaleEphemeralPinLeases(uid uint32, currentLease string) (int, error) {
 			EnforceTargetUID: true,
 			OwnerUID:         0,
 		})
+		removeEmptyPinDirs(pinCleanupRoot)
 		_ = os.Remove(paths.PinRoot)
 		if err := os.Remove(paths.PinLeaseDir); err == nil || os.IsNotExist(err) {
 			reaped++
 		}
 	}
 	return reaped, nil
+}
+
+// removeEmptyPinDirs removes the empty directories that registrations of a
+// dead lease leave below its pin root, deepest first, so the lease directory
+// can go. It never removes a pin: os.Remove refuses non-empty directories,
+// files are skipped and symlinks are not followed.
+func removeEmptyPinDirs(root string) {
+	var dirs []string
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() && path != root {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i])
+	}
 }
 
 func transientNethelperUnitActive(unit string) bool {
