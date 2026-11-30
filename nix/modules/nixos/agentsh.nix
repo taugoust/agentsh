@@ -1065,9 +1065,10 @@ in
           cfg.sandbox.composition.bubblewrap.enable
           && cfg.sandbox.composition.bubblewrap.scratchRoot != "auto"
         ) "d ${cfg.sandbox.composition.bubblewrap.scratchRoot} 1733 root root -"
-        # systemd creates per-session sockets below this directory. Leftovers of
-        # a crash are removed at boot.
-        ++ lib.optional cfg.sandbox.nixDaemon.enable "D ${cfg.sandbox.nixDaemon.socketDir} 0755 root root -";
+        # systemd creates per-session sockets below this directory and the
+        # helper removes them on stop. Plain "d" so a switch does not remove
+        # the sockets of running sessions.
+        ++ lib.optional cfg.sandbox.nixDaemon.enable "d ${cfg.sandbox.nixDaemon.socketDir} 0755 root root -";
 
       services = {
         agentsh = {
