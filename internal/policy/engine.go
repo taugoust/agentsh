@@ -170,6 +170,10 @@ type Decision struct {
 	ThreatMatch        string
 	ThreatAction       string // "deny" or "audit" — set when a threat feed matched
 	SandboxComposition string
+	// ApprovalTimeout is the matched rule's approval timeout. It is set only
+	// for approve decisions whose rule configures a positive timeout. Zero
+	// means the approval manager default applies.
+	ApprovalTimeout time.Duration
 }
 
 func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine, error) {
@@ -694,6 +698,7 @@ func (e *Engine) CheckNetworkIP(domain string, ip net.IP, port int) Decision {
 			messageData{RemoteAddr: remoteAddr, RemotePort: port},
 		)
 		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+		dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
 		if threatResult != nil {
 			dec.ThreatFeed = threatResult.FeedName
 			dec.ThreatMatch = threatResult.MatchedDomain
@@ -1089,6 +1094,7 @@ func (e *Engine) matchCommandRules(
 			msg = e.renderMessage(msg, commandMessageData(command, argv, provenance))
 		}
 		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, r.rule.RedirectTo)
+		dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
 		dec.EnvPolicy = MergeEnvPolicy(e.policy.EnvPolicy, r.rule)
 		dec.SandboxComposition = r.rule.SandboxComposition
 		return dec, true
@@ -1159,6 +1165,7 @@ func (e *Engine) CheckFile(p string, operation string) Decision {
 					messageData{Path: p, Operation: operation},
 				)
 				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+				dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
 
 				// Handle file redirect if configured
 				if r.redirectTo != "" && dec.PolicyDecision == types.DecisionRedirect {
@@ -1222,7 +1229,8 @@ func (e *Engine) CheckUnixSocket(path string, operation string) Decision {
 					r.rule.Message,
 					messageData{Path: path, Operation: operation},
 				)
-				return e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+				return withApprovalTimeout(dec, r.rule.Timeout.Duration)
 			}
 		}
 	}
@@ -1247,7 +1255,8 @@ func (e *Engine) CheckRegistry(path string, operation string) Decision {
 					r.rule.Message,
 					messageData{Path: path, Operation: operation},
 				)
-				return e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+				return withApprovalTimeout(dec, r.rule.Timeout.Duration)
 			}
 		}
 	}
@@ -1436,6 +1445,7 @@ func (e *Engine) CheckNetworkCtx(ctx context.Context, domain string, port int) D
 			messageData{RemoteAddr: domain, RemotePort: port},
 		)
 		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
+		dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
 		if threatResult != nil {
 			dec.ThreatFeed = threatResult.FeedName
 			dec.ThreatMatch = threatResult.MatchedDomain
@@ -1538,6 +1548,16 @@ func (e *Engine) wrapDecision(
 			Message:           "invalid decision in policy",
 		}
 	}
+}
+
+// withApprovalTimeout records a matched rule's approval timeout on an approve
+// decision. Other decisions and non-positive timeouts are returned unchanged.
+func withApprovalTimeout(dec Decision, timeout time.Duration) Decision {
+	if dec.PolicyDecision != types.DecisionApprove || timeout <= 0 {
+		return dec
+	}
+	dec.ApprovalTimeout = timeout
+	return dec
 }
 
 func toRedirectInfo(r *CommandRedirect, msg string) *types.RedirectInfo {
@@ -1753,6 +1773,7 @@ func (e *Engine) CheckExecveWithAliasesProvenance(
 			msg = e.renderMessage(msg, commandMessageData(filename, msgArgv, provenance))
 		}
 		dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, r.rule.RedirectTo)
+		dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
 		dec.EnvPolicy = MergeEnvPolicy(e.policy.EnvPolicy, r.rule)
 		return dec
 	}

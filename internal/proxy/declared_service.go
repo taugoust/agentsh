@@ -245,6 +245,7 @@ func (p *Proxy) serveDeclaredService(
 				Target:    target,
 				Rule:      dec.Rule,
 				Message:   dec.Message,
+				Timeout:   dec.ApprovalTimeout,
 			}
 			res, err := appr.RequestApproval(r.Context(), req)
 			if dec.Approval != nil {

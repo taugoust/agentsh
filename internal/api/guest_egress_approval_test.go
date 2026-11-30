@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
 )
@@ -23,11 +24,28 @@ func TestValidateGuestEgressApprovalRequest(t *testing.T) {
 		{DraftSessionID: valid.DraftSessionID, Kind: "command", Target: valid.Target},
 		{DraftSessionID: valid.DraftSessionID, Kind: valid.Kind, Target: "unknown.example"},
 		{DraftSessionID: valid.DraftSessionID, Kind: valid.Kind, Target: " unknown.example:443"},
+		{
+			DraftSessionID: valid.DraftSessionID,
+			Kind:           valid.Kind,
+			Target:         valid.Target,
+			TimeoutMS:      -1,
+		},
+		{
+			DraftSessionID: valid.DraftSessionID,
+			Kind:           valid.Kind,
+			Target:         valid.Target,
+			TimeoutMS:      maxGuestEgressApprovalTimeout.Milliseconds() + 1,
+		},
 	}
 	for _, request := range cases {
 		if _, err := validateGuestEgressApprovalRequest(request); err == nil {
 			t.Fatalf("invalid request accepted: %+v", request)
 		}
+	}
+	withTimeout := valid
+	withTimeout.TimeoutMS = (5 * time.Minute).Milliseconds()
+	if _, err := validateGuestEgressApprovalRequest(withTimeout); err != nil {
+		t.Fatalf("request with rule timeout rejected: %v", err)
 	}
 }
 

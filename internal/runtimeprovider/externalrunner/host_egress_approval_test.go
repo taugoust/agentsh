@@ -65,7 +65,12 @@ func TestRemoteHostEgressApprovalUsesBoundUnixSupervisor(t *testing.T) {
 	}
 	resolution, err := manager.RequestApproval(
 		context.Background(),
-		approvals.Request{Kind: "network", Target: "unknown.example:443", Rule: "unknown-egress"},
+		approvals.Request{
+			Kind:    "network",
+			Target:  "unknown.example:443",
+			Rule:    "unknown-egress",
+			Timeout: 2 * time.Minute,
+		},
 	)
 	if err != nil || !resolution.Approved || resolution.Scope != approvals.ScopeSession {
 		t.Fatalf("resolution = %+v, err = %v", resolution, err)
@@ -74,7 +79,8 @@ func TestRemoteHostEgressApprovalUsesBoundUnixSupervisor(t *testing.T) {
 	case request := <-requestSeen:
 		if request.DraftSessionID != "session-22222222-2222-2222-2222-222222222222" ||
 			request.Target != "unknown.example:443" ||
-			request.Kind != "network" {
+			request.Kind != "network" ||
+			request.TimeoutMS != (2*time.Minute).Milliseconds() {
 			t.Fatalf("unexpected remote request: %+v", request)
 		}
 	case <-time.After(time.Second):

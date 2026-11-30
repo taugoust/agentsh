@@ -1549,6 +1549,7 @@ func (p *Proxy) maybeApprove(
 		Rule:      dec.Rule,
 		Message:   dec.Message,
 		Fields:    fields,
+		Timeout:   dec.ApprovalTimeout,
 	}
 	res, err := p.approvals.RequestApproval(ctx, req)
 	if dec.Approval != nil {

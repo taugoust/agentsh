@@ -69,6 +69,7 @@ func (a *App) applyCommandApproval(
 		Rule:      pre.Rule,
 		Message:   pre.Message,
 		Fields:    fields,
+		Timeout:   pre.ApprovalTimeout,
 	}
 	res, err := a.approvals.RequestApproval(ctx, apr)
 	if pre.Approval != nil {

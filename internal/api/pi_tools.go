@@ -897,6 +897,7 @@ func (a *App) enforceToolFilePolicy(
 			Rule:      dec.Rule,
 			Message:   dec.Message,
 			Fields:    fields,
+			Timeout:   dec.ApprovalTimeout,
 		})
 		if err != nil {
 			return http.StatusForbidden, fmt.Errorf("approval failed: %w", err)

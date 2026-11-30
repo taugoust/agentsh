@@ -85,6 +85,9 @@ type remoteHostEgressApprovalRequest struct {
 	Target         string `json:"target"`
 	Rule           string `json:"rule"`
 	Message        string `json:"message,omitempty"`
+	// TimeoutMS carries the matched rule's approval timeout. Zero lets the
+	// host apply its own approvals.timeout.
+	TimeoutMS int64 `json:"timeout_ms,omitempty"`
 }
 
 func newHostEgressApprovalManager(
@@ -109,6 +112,7 @@ func newHostEgressApprovalManager(
 				Target:         req.Target,
 				Rule:           req.Rule,
 				Message:        req.Message,
+				TimeoutMS:      req.Timeout.Milliseconds(),
 			},
 		)
 		if err != nil {

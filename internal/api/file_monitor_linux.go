@@ -48,6 +48,7 @@ func (w *filePolicyEngineWrapper) CheckFile(
 		Rule:              dec.Rule,
 		Message:           dec.Message,
 		CacheOutcome:      unixmon.FileApprovalCacheNotApplicable,
+		ApprovalTimeout:   dec.ApprovalTimeout,
 	}
 	if dec.PolicyDecision != types.DecisionApprove ||
 		dec.EffectiveDecision != types.DecisionApprove {
@@ -127,6 +128,7 @@ func (w *filePolicyEngineWrapper) ResolveFileApproval(
 		Rule:      prepared.Rule,
 		Message:   prepared.Message,
 		Fields:    fields,
+		Timeout:   prepared.ApprovalTimeout,
 	}, scope)
 	if err != nil || !res.Approved {
 		out.EffectiveDecision = string(types.DecisionDeny)
