@@ -56,6 +56,9 @@ import (
 type Server struct {
 	httpServer *http.Server
 	httpLn     net.Listener
+	// unixOnly is set for detached control-only supervisors, which serve the
+	// API only on the private Unix socket and never open httpLn.
+	unixOnly bool
 
 	unixServer *http.Server
 	unixLn     net.Listener
@@ -911,12 +914,24 @@ func New(cfg *config.Config) (*Server, error) {
 		kmsProvider:      kmsProvider,
 	}
 
-	ln, err := listenHTTP(cfg)
-	if err != nil {
-		_ = store.Close()
-		return nil, err
+	if cfg.Development.DetachedControlOnly {
+		// A detached supervisor runs with auth disabled and acts with the
+		// authority of the session's parent. Any TCP listener would hand that
+		// authority to every local process, so its only API transport is the
+		// private, owner-only Unix socket set up below.
+		if cfg.Server.GRPC.Enabled {
+			_ = store.Close()
+			return nil, fmt.Errorf("detached control-only supervisor must not enable grpc")
+		}
+		srv.unixOnly = true
+	} else {
+		ln, err := listenHTTP(cfg)
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+		srv.httpLn = ln
 	}
-	srv.httpLn = ln
 
 	if cfg.Server.GRPC.Enabled {
 		grpcLn, grpcErr := listenGRPC(cfg)
@@ -1015,6 +1030,11 @@ func New(cfg *config.Config) (*Server, error) {
 		}
 	}
 unixDone:
+
+	if srv.unixOnly && srv.unixLn == nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("detached control-only supervisor requires its unix socket listener")
+	}
 
 	if cfg.Development.PProf.Enabled {
 		addr := cfg.Development.PProf.Addr
@@ -1184,13 +1204,20 @@ func (s *Server) Run(ctx context.Context) error {
 	if httpServer == nil {
 		return errors.New("server http server is nil")
 	}
-	if httpLn == nil {
-		return errors.New("server http listener is nil")
-	}
 	pprofServer := s.pprofServer
 	pprofLn := s.pprofLn
 	unixServer := s.unixServer
 	unixLn := s.unixLn
+	if s.unixOnly {
+		if httpLn != nil {
+			return errors.New("detached control-only server must not have a tcp listener")
+		}
+		if unixServer == nil || unixLn == nil {
+			return errors.New("server unix listener is nil")
+		}
+	} else if httpLn == nil {
+		return errors.New("server http listener is nil")
+	}
 	grpcServer := s.grpcServer
 	grpcLn := s.grpcLn
 	app := s.app
@@ -1255,11 +1282,16 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	errCh := make(chan error, 3)
-	go func() {
-		if err := httpServer.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-	}()
+	if httpLn != nil {
+		go func() {
+			if err := httpServer.Serve(
+				httpLn,
+			); err != nil &&
+				!errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
 	if unixServer != nil && unixLn != nil {
 		go func() {
 			if err := unixServer.Serve(

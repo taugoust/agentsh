@@ -498,9 +498,27 @@ func isUnixSocketRequest(r *http.Request) bool {
 	return v
 }
 
+// requireUnixSocketTransport refuses every request that did not arrive over
+// the private Unix socket. Detached supervisors run without API auth and act
+// as the session's parent, so no other transport may reach any route.
+func requireUnixSocketTransport(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isUnixSocketRequest(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "detached supervisor API is served only on its unix socket",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (a *App) Router() http.Handler {
 	r := chi.NewRouter()
 
+	if a.cfg.Development.DetachedControlOnly {
+		r.Use(requireUnixSocketTransport)
+	}
 	r.Use(a.authMiddleware)
 
 	if a.cfg.Metrics.Enabled && a.cfg.Metrics.Path != "" && a.metrics != nil {

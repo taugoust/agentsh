@@ -139,6 +139,19 @@ pkgs.testers.runNixOSTest {
       assert machine.succeed(alice("systemctl --user show -p Restart --value " + shlex.quote(unit))).strip() == "on-failure"
       assert machine.succeed(alice("systemctl --user show -p OOMPolicy --value " + shlex.quote(unit))).strip() == "continue"
 
+      def assert_no_tcp_listeners(owner_pid):
+          # The supervisor runs without API auth, so its only transport is the
+          # owner-only Unix socket. No TCP listener may expose it to other
+          # local users or sandboxed commands.
+          listeners = machine.succeed("ss -Hltnp")
+          marker = "pid=" + str(owner_pid) + ","
+          owned = [line for line in listeners.splitlines() if marker in line]
+          assert owned == [], owned
+
+      assert_no_tcp_listeners(int(machine.succeed(
+          "jq -r .owner_pid " + shlex.quote(state_dir + "/metadata.json")
+      ).strip()))
+
       def api(method, path, body=None):
           command = (
               "${curlExe} --fail-with-body --silent --show-error "
@@ -213,6 +226,7 @@ pkgs.testers.runNixOSTest {
       assert recovered["incarnation_id"] != first_incarnation, recovered
       assert int(recovered["owner_pid"]) != first_owner_pid, recovered
       assert recovered["created_at"] == first_created_at, recovered
+      assert_no_tcp_listeners(int(recovered["owner_pid"]))
       machine.wait_until_succeeds(
           "jq -e --arg iid " + shlex.quote(recovered["incarnation_id"]) +
           " '.identity.incarnation_id == $iid and .state == \"ready\"' " +
