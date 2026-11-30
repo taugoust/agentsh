@@ -113,11 +113,25 @@ type nethelperBinding struct {
 	SoftLease              time.Duration
 	RenewalRequired        bool
 	Generation             uint64
-	RenewalGeneration      uint64
-	ActiveRegistrations    int
-	LastStatus             string
-	LastReason             string
-	LastCheckedAt          time.Time
+	// Epoch identifies this binding instance and never repeats, unlike
+	// Generation, which a rolled-back rebind hands out again.
+	Epoch               uint64
+	RenewalGeneration   uint64
+	ActiveRegistrations int
+	LastStatus          string
+	LastReason          string
+	LastCheckedAt       time.Time
+}
+
+// nethelperBindingIdentity names one binding instance: its never-repeating
+// epoch and its lease.
+type nethelperBindingIdentity struct {
+	Epoch   uint64
+	LeaseID string
+}
+
+func (b nethelperBinding) identity() nethelperBindingIdentity {
+	return nethelperBindingIdentity{Epoch: b.Epoch, LeaseID: b.LeaseID}
 }
 
 func (b nethelperBinding) clone() nethelperBinding {
@@ -142,6 +156,8 @@ type nethelperBindingState struct {
 	// client; the record lets cleanup tell a retired, gone helper apart from
 	// a failure on the current one.
 	retired []nethelperBinding
+	// lastEpoch is the last binding epoch handed out.
+	lastEpoch uint64
 }
 
 func newNethelperBindingState(
@@ -187,7 +203,8 @@ func newNethelperBindingState(
 	if binding.SocketPath != "" {
 		binding.Generation = 1
 	}
-	return &nethelperBindingState{binding: binding}
+	binding.Epoch = 1
+	return &nethelperBindingState{binding: binding, lastEpoch: 1}
 }
 
 func (s *nethelperBindingState) snapshot() nethelperBinding {
@@ -199,10 +216,36 @@ func (s *nethelperBindingState) snapshot() nethelperBinding {
 	return s.binding.clone()
 }
 
+// replace installs binding as a new binding instance with a fresh epoch.
 func (s *nethelperBindingState) replace(binding nethelperBinding) {
 	s.mu.Lock()
+	s.lastEpoch++
+	binding.Epoch = s.lastEpoch
 	s.binding = binding.clone()
 	s.mu.Unlock()
+}
+
+// restore reinstalls a binding snapshot taken from this state, keeping its
+// epoch, when a staged rebind is rolled back. Jails built for that binding
+// before the rebind remain valid for it.
+func (s *nethelperBindingState) restore(binding nethelperBinding) {
+	s.mu.Lock()
+	if binding.Epoch == 0 || binding.Epoch > s.lastEpoch {
+		s.lastEpoch++
+		binding.Epoch = s.lastEpoch
+	}
+	s.binding = binding.clone()
+	s.mu.Unlock()
+}
+
+// identity returns the current binding instance identity.
+func (s *nethelperBindingState) identity() nethelperBindingIdentity {
+	if s == nil {
+		return nethelperBindingIdentity{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.binding.identity()
 }
 
 // retire records binding as replaced. It is a no-op for a binding without a
@@ -251,9 +294,10 @@ func (s *nethelperBindingState) dropRetiredExcept(inUse map[nethelperBindingKey]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	kept := s.retired[:0]
-	for _, retired := range s.retired {
+	for i := range s.retired {
+		retired := &s.retired[i]
 		if inUse[nethelperBindingKey{retired.Generation, retired.LeaseID}] {
-			kept = append(kept, retired)
+			kept = append(kept, *retired)
 			continue
 		}
 		retired.Credential = ""
@@ -282,6 +326,10 @@ func (a *App) pruneRetiredNethelperBindings() {
 		a.nethelperBinding.retiredBindingCount() == 0 {
 		return
 	}
+	// Hold the swap lock shared so no rebind retires a binding between
+	// building the in-use set and dropping what it does not contain.
+	a.nethelperSwapMu.RLock()
+	defer a.nethelperSwapMu.RUnlock()
 	inUse := make(map[nethelperBindingKey]bool)
 	for _, sess := range a.sessions.List() {
 		for _, attachment := range sess.NetworkAttachments() {

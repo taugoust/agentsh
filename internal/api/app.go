@@ -1666,6 +1666,49 @@ func networkNotReadyRefusal(detail string) error {
 	)
 }
 
+// enterStrictNetworkSetup is the gate every strict command passes before it
+// registers with the nethelper. It holds the swap lock shared until release
+// is called, across the readiness check, helper registration and attachment
+// recording: a preflight or rebind that invalidates readiness waits for setups
+// already past the gate to finish and be tracked on their binding, and setups
+// arriving later see the invalidated readiness and fail closed.
+//
+// jail is the binding instance the command jail was built for. The jail hides
+// that binding's helper control paths; a rebind since then (for example from a
+// persistent to an ephemeral helper) would leave the new lease's credential
+// visible to the command, so it must not register on the new binding. A nil
+// jail means no jail identity was recorded and is refused.
+func (a *App) enterStrictNetworkSetup(
+	sessionID string,
+	jail *nethelperBindingIdentity,
+) (func(), error) {
+	a.nethelperSwapMu.RLock()
+	release := a.nethelperSwapMu.RUnlock
+	var sess *session.Session
+	ok := false
+	if a.sessions != nil {
+		sess, ok = a.sessions.Get(sessionID)
+	}
+	if !ok {
+		release()
+		return nil, markPreExecEnforcementError(
+			"E_NETWORK_ENFORCEMENT_NOT_READY",
+			fmt.Errorf("strict session is unavailable during pre-exec enforcement"),
+		)
+	}
+	if jail == nil || *jail != a.nethelperBinding.identity() {
+		release()
+		return nil, networkNotReadyRefusal(
+			"the command jail was built for a different nethelper binding",
+		)
+	}
+	if !networkEnforcementReadyForCommand(sess.NetworkEnforcement()) {
+		release()
+		return nil, networkNotReadyRefusal("session readiness is not proven")
+	}
+	return release, nil
+}
+
 // cgroupHookWithProxyEndpoints returns the post-start hook that places a
 // command in its cgroup and attaches network enforcement. extra is the
 // command's process configuration; for strict commands it carries the helper
@@ -1700,36 +1743,17 @@ func (a *App) cgroupHookWithProxyEndpoints(
 			a.networkHookEnteredForTest(sessionID, cmdID)
 		}
 		if commandJailRequired(a.cfg) && !isNetworkPreflightProbeCommand(cmdID) {
-			// Hold the swap lock shared across the readiness check, helper
-			// registration and attachment recording. A preflight or rebind
-			// that invalidates readiness waits for this setup to finish and be
-			// tracked on its binding; setups that start afterwards see the
-			// invalidated readiness and fail closed. The disposable preflight
-			// probe skips the lock because the preflight runs it itself.
-			a.nethelperSwapMu.RLock()
-			defer a.nethelperSwapMu.RUnlock()
-			sess, ok := a.sessions.Get(sessionID)
-			if !ok {
-				return nil, markPreExecEnforcementError(
-					"E_NETWORK_ENFORCEMENT_NOT_READY",
-					fmt.Errorf("strict session is unavailable during pre-exec enforcement"),
-				)
+			// The disposable preflight probe skips the gate because the
+			// preflight runs it itself.
+			var jail *nethelperBindingIdentity
+			if extra != nil && extra.jailBindingKnown {
+				jail = &extra.jailBinding
 			}
-			// The jail hides the helper control paths of the binding current
-			// when it was built. A rebind since then (for example from a
-			// persistent to an ephemeral helper) would leave the new lease's
-			// credential visible to this command, so it must not register on
-			// the new binding.
-			if extra == nil || !extra.jailBindingKnown ||
-				extra.jailBindingGeneration != a.nethelperBindingSnapshot().Generation {
-				return nil, networkNotReadyRefusal(
-					"the command jail was built for a different nethelper binding",
-				)
+			release, err := a.enterStrictNetworkSetup(sessionID, jail)
+			if err != nil {
+				return nil, err
 			}
-			report := sess.NetworkEnforcement()
-			if !networkEnforcementReadyForCommand(report) {
-				return nil, networkNotReadyRefusal("session readiness is not proven")
-			}
+			defer release()
 		}
 		em := storeEmitter{store: a.store, broker: a.broker}
 		cleanup, err := applyCgroupV2WithProxyEndpoints(

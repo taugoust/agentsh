@@ -1305,8 +1305,9 @@ func (e *nethelperCleanupDeferredError) Error() string {
 
 func (e *nethelperCleanupDeferredError) Unwrap() error { return e.cause }
 
-// deferNethelperCleanup returns a deferral when a failed cleanup targeted a
-// retired helper that is no longer reachable and the registration is pinned.
+// deferNethelperCleanup returns a deferral when the cleanup RPC to a retired
+// helper failed because the helper is gone (connection refused or no socket)
+// and the registration is pinned. Any other cleanup error stays a failure.
 func (a *App) deferNethelperCleanup(
 	binding nethelperBinding,
 	pinned bool,
@@ -1319,7 +1320,7 @@ func (a *App) deferNethelperCleanup(
 	if !ok {
 		return nil
 	}
-	if !nethelperGone(retired.SocketPath, cleanupErr) {
+	if !nethelperGone(cleanupErr) {
 		return nil
 	}
 	return &nethelperCleanupDeferredError{

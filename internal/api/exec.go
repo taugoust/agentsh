@@ -47,12 +47,12 @@ type extraProcConfig struct {
 	notifyPolicy           *policy.Engine     // Policy engine for notify handler
 	notifyApprovals        *approvals.Manager // Approval manager for notify handler
 	notifySession          *session.Session   // Session for notify handler context
-	// jailBindingGeneration is the nethelper binding generation whose control
-	// paths the command jail hides; jailBindingKnown is set when a jail was
-	// built. A strict network hook refuses a command whose jail was built for
-	// a binding that a rebind has since replaced.
-	jailBindingGeneration uint64
-	jailBindingKnown      bool
+	// jailBinding is the nethelper binding instance whose control paths the
+	// command jail hides; jailBindingKnown is set when a jail was built. A
+	// strict network hook refuses a command whose jail was built for a
+	// binding that a rebind has since replaced.
+	jailBinding      nethelperBindingIdentity
+	jailBindingKnown bool
 	// Per-command attribution; Session on exclusive paths
 	commandState  session.CommandRuntimeState
 	execveHandler any // Execve handler (*unixmon.ExecveHandler on Linux, nil otherwise)

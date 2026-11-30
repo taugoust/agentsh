@@ -73,6 +73,10 @@ func (h *wrapNotifyHandoff) close() {
 
 type wrapExecLockContextKey struct{}
 type wrapSeccompConfigContextKey struct{}
+
+// wrapJailBindingContextKey carries the nethelper binding instance the wrap
+// command jail was built for, from wrap-init to the notify handoff.
+type wrapJailBindingContextKey struct{}
 type wrapLineageContextKey struct{}
 
 type wrapLineageContext struct {
@@ -638,8 +642,11 @@ func (a *App) wrapInitCore(
 		SandboxComposition:        selectedComposition,
 		FileLookupWorkerPath:      fileLookupWorkerForWrapper(wrapperPath),
 	})
+	var jailBinding *nethelperBindingIdentity
 	if toolJailRequired {
 		binding := a.nethelperBindingSnapshot()
+		identity := binding.identity()
+		jailBinding = &identity
 		seccompCfg.CommandJail = buildCommandJailConfig(
 			a.cfg,
 			s,
@@ -711,6 +718,13 @@ func (a *App) wrapInitCore(
 	shimMode := req.Mode == "shim"
 	startListener := func() {
 		handoffContext := context.WithValue(ctx, wrapSeccompConfigContextKey{}, seccompCfg)
+		if jailBinding != nil {
+			handoffContext = context.WithValue(
+				handoffContext,
+				wrapJailBindingContextKey{},
+				*jailBinding,
+			)
+		}
 		a.acceptNotifyFD(
 			handoffContext,
 			listener,
@@ -1633,6 +1647,20 @@ func defaultWrapCgroupSetupForNotify(
 		if lim.PidsMax <= maxInt-2 {
 			lim.PidsMax += 2
 		}
+	}
+	if commandJailRequired(a.cfg) {
+		// Wrap registers through the same strict gate as exec: proven
+		// readiness, a jail built for the current binding instance, and the
+		// shared swap lock held until the registration is recorded.
+		var jail *nethelperBindingIdentity
+		if bound, ok := ctx.Value(wrapJailBindingContextKey{}).(nethelperBindingIdentity); ok {
+			jail = &bound
+		}
+		release, err := a.enterStrictNetworkSetup(sessionID, jail)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	cmdID := "wrap-" + uuid.NewString()
 	if s != nil {

@@ -698,7 +698,7 @@ func (e *networkSetupRefusalError) markCleanupComplete() {
 }
 
 func shouldRecordNetworkEnforcementFailure(err error) bool {
-	if errors.Is(err, errNetworkNotReadyForCommand) {
+	if onlyNetworkNotReadyRefusal(err) {
 		// Refused by the readiness gate before any resource existed.
 		return false
 	}
@@ -714,6 +714,38 @@ func shouldRecordNetworkEnforcementFailure(err error) bool {
 		return false
 	}
 	return isNetworkPreExecFailure(err)
+}
+
+// onlyNetworkNotReadyRefusal reports whether err is a readiness-gate refusal
+// and nothing else. Command-jail finalization joins wrapper reap, handler and
+// cleanup failures onto the setup error; any such joined failure must still be
+// recorded, so a multi-error matches only if it wraps the refusal alone.
+func onlyNetworkNotReadyRefusal(err error) bool {
+	for err != nil {
+		if err == errNetworkNotReadyForCommand {
+			return true
+		}
+		switch unwrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			var only error
+			count := 0
+			for _, child := range unwrapped.Unwrap() {
+				if child != nil {
+					only = child
+					count++
+				}
+			}
+			if count != 1 {
+				return false
+			}
+			err = only
+		case interface{ Unwrap() error }:
+			err = unwrapped.Unwrap()
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (a *App) recordNetworkEnforcementFailure(sessionID, commandID string, err error) {
@@ -1976,28 +2008,28 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 	// registers on either helper mid-swap. Setups already past the readiness
 	// check finish first and are tracked with their binding generation, so
 	// the tracked set read below can only shrink.
-	previous := sess.NetworkEnforcement()
-	priorReadiness, _ := sess.NetworkReadiness()
-	invalidated, _ := sess.NetworkReadiness()
-	if invalidated == nil {
-		invalidated = &types.NetworkEnforcement{}
-	}
-	invalidated.Readiness = types.NetworkEnforcementStatusDegraded
-	invalidated.Status = types.NetworkEnforcementStatusDegraded
-	// Like a plain preflight, carry no proven preflight: nothing derived from
-	// the invalidated report may promote readiness back to ready.
-	invalidated.Preflight = &types.NetworkPreflightEvidence{
-		Status:    types.NetworkEnforcementStatusDegraded,
-		CheckedAt: time.Now().UTC(),
-		Detail:    "nethelper rebind is in progress",
-	}
-	invalidated.Attachment = nil
-	invalidated.Attachments = nil
-	invalidated.Detail = "nethelper rebind is in progress"
-	invalidated.Warning = "previous readiness is invalid until the rebind commits"
-	invalidated.Normalize()
+	// Forget attachments of commands that are no longer running, as a plain
+	// preflight does, so stale evidence of ended commands cannot refuse the
+	// rebind; running commands stay tracked. The session-level report is
+	// unchanged by pruning, so a failed preflight still refuses below.
 	a.nethelperSwapMu.Lock()
-	invalidatedEpoch := sess.ReplaceNetworkReadiness(invalidated)
+	sess.PruneInactiveNetworkAttachments()
+	previous := sess.NetworkEnforcement()
+	var priorReadiness *types.NetworkEnforcement
+	var invalidatedEpoch uint64
+	for {
+		// Compare-and-set against the readiness read here, so a concurrent
+		// refresh cannot make the restore below reinstate a stale report.
+		prior, priorEpoch := sess.NetworkReadiness()
+		epoch, replaced := sess.ReplaceNetworkReadinessIfEpoch(
+			rebindInvalidatedReadiness(prior),
+			priorEpoch,
+		)
+		if replaced {
+			priorReadiness, invalidatedEpoch = prior, epoch
+			break
+		}
+	}
 	tracked := sess.NetworkAttachments()
 	a.nethelperSwapMu.Unlock()
 	staged := false
@@ -2181,7 +2213,7 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 	a.nethelperSwapMu.Unlock()
 	rollback := func() {
 		a.nethelperSwapMu.Lock()
-		a.nethelperBinding.replace(oldBinding)
+		a.nethelperBinding.restore(oldBinding)
 		a.nethelperBinding.unretire(oldBinding)
 		a.nethelperSwapMu.Unlock()
 	}
@@ -2224,7 +2256,7 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 		if report != nil {
 			sess.ReplaceNetworkReadiness(report, preflightCommandID(report))
 		}
-		a.nethelperBinding.replace(oldBinding)
+		a.nethelperBinding.restore(oldBinding)
 		a.nethelperBinding.unretire(oldBinding)
 		a.nethelperSwapMu.Unlock()
 		a.recordNetworkEnforcementFailure(
@@ -2309,6 +2341,30 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
+// rebindInvalidatedReadiness is the session readiness while a rebind is in
+// progress. Like a plain preflight it carries no proven preflight: nothing
+// derived from it may promote readiness back to ready.
+func rebindInvalidatedReadiness(prior *types.NetworkEnforcement) *types.NetworkEnforcement {
+	invalidated := &types.NetworkEnforcement{}
+	if prior != nil {
+		copied := *prior
+		invalidated = &copied
+	}
+	invalidated.Readiness = types.NetworkEnforcementStatusDegraded
+	invalidated.Status = types.NetworkEnforcementStatusDegraded
+	invalidated.Preflight = &types.NetworkPreflightEvidence{
+		Status:    types.NetworkEnforcementStatusDegraded,
+		CheckedAt: time.Now().UTC(),
+		Detail:    "nethelper rebind is in progress",
+	}
+	invalidated.Attachment = nil
+	invalidated.Attachments = nil
+	invalidated.Detail = "nethelper rebind is in progress"
+	invalidated.Warning = "previous readiness is invalid until the rebind commits"
+	invalidated.Normalize()
+	return invalidated
+}
+
 func preflightCommandID(report *types.NetworkEnforcement) string {
 	if report == nil || report.Preflight == nil {
 		return ""
@@ -2327,11 +2383,13 @@ func preflightCommandID(report *types.NetworkEnforcement) string {
 // exposes only a count, not registration identities, so failed setups that
 // may have left an untracked registration are refused outright. Session nix
 // daemon gates are registered on the kernel backend directly and are not part
-// of the authenticated registration count. An old helper whose socket is gone
-// or refuses connections is acceptable only when every tracked attachment on
-// it is strict-pinned: the kernel gates persist without the helper, and the
-// stale-lease reaper of the next helper bootstrap removes the pins once the
-// command cgroups are gone. Any other status error is uncertain.
+// of the authenticated registration count. An old helper whose status RPC
+// found no socket or was refused is acceptable only when every tracked
+// attachment on it is strict-pinned: the kernel gates persist without the
+// helper, and the stale-lease reaper of the next helper bootstrap removes the
+// pins once the command cgroups are gone. Any other status error, including a
+// missing socket reported some other way, is uncertain. Attachments of ended
+// commands were pruned before tracked was read.
 func (a *App) checkOldHelperRegistrations(
 	ctx context.Context,
 	oldBinding nethelperBinding,
@@ -2379,7 +2437,7 @@ func (a *App) checkOldHelperRegistrations(
 	if len(onOld) == 0 {
 		return ""
 	}
-	if !nethelperGone(oldBinding.SocketPath, statusErr) {
+	if !nethelperGone(statusErr) {
 		return "old helper registration state is uncertain"
 	}
 	for _, attachment := range onOld {
@@ -2391,12 +2449,11 @@ func (a *App) checkOldHelperRegistrations(
 }
 
 // nethelperGone reports positive evidence that a helper is no longer serving:
-// its socket is gone, or connecting to it was refused or found no socket.
-// Other failures, such as timeouts or authentication errors, are not proof.
-func nethelperGone(socketPath string, err error) bool {
-	return !helperPathFileLive(socketPath, true) ||
-		errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.ENOENT)
+// the RPC itself failed because connecting was refused or found no socket.
+// A missing socket alone is not enough, since err may be an unrelated helper
+// response; timeouts and authentication errors are not proof either.
+func nethelperGone(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
 }
 
 func (a *App) policyTestRuntimeEnforcement(sessionID, op string) map[string]any {

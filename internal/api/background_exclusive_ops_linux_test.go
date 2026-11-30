@@ -240,8 +240,8 @@ func (h *exclusiveOpsHarness) networkHook(t *testing.T, commandID string) postSt
 	t.Cleanup(func() { _ = proxy.Close() })
 	// The jail is built now, for the binding that is current now.
 	extra := &extraProcConfig{
-		jailBindingGeneration: h.app.nethelperBindingSnapshot().Generation,
-		jailBindingKnown:      true,
+		jailBinding:      h.app.nethelperBinding.identity(),
+		jailBindingKnown: true,
 	}
 	hook := h.app.cgroupHookWithProxyEndpoints(
 		h.sess.ID,
@@ -446,8 +446,10 @@ func TestBackgroundExclusiveOps_RebindRefusesOldHelperMismatchOrUncertainty(t *t
 			},
 		},
 		{
-			name: "failed setup without a binding generation",
+			name: "running command with a failed setup without a binding generation",
 			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				// The command still holds its lane, so the entry is not pruned.
+				h.background(t, "cmd-failed-setup")
 				h.app.recordNetworkEnforcementFailure(
 					h.sess.ID,
 					"cmd-failed-setup",
@@ -457,8 +459,16 @@ func TestBackgroundExclusiveOps_RebindRefusesOldHelperMismatchOrUncertainty(t *t
 			},
 		},
 		{
+			name: "missing socket but the status error is not a connection failure",
+			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				h.stopOld()
+				h.oldStatusErr = fmt.Errorf("unexpected status response")
+			},
+		},
+		{
 			name: "dead helper with an unpinned attachment",
 			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				h.background(t, "cmd-unpinned")
 				report := provenActiveCommandReport(time.Now().UTC(), "cmd-unpinned")
 				report.Attachment.Pinned = false
 				report.Attachment.HelperBindingGeneration = h.oldBinding.Generation
@@ -597,6 +607,7 @@ func TestBackgroundExclusiveOps_RebindRacingStartingCommand(t *testing.T) {
 	t.Run("setup in flight completes on the old binding and is tracked", func(t *testing.T) {
 		h := newExclusiveOpsHarness(t)
 		h.backend.gate("cmd-race")
+		h.background(t, "cmd-race")
 		hook := h.networkHook(t, "cmd-race")
 		setupDone := make(chan error, 1)
 		var cleanup func() error
@@ -890,5 +901,245 @@ func TestBackgroundExclusiveOps_CoreRefusalDuringReadinessSwapIsNotSticky(t *tes
 				t.Fatalf("session after the committed operation = %+v", report)
 			}
 		})
+	}
+}
+
+func (b *gatedNethelperBackend) registrationCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.registered)
+}
+
+// agentsh wrap registers its wrapper cgroup through its own setup path. It
+// must pass the same strict network gate as exec: no registration while a
+// preflight or rebind has invalidated readiness.
+func TestBackgroundExclusiveOps_WrapSetupHonoursReadinessGate(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.useSessionProxy(t)
+	inProgress := provenRebindReport(time.Now().UTC())
+	inProgress.Readiness = types.NetworkEnforcementStatusDegraded
+	inProgress.Status = types.NetworkEnforcementStatusDegraded
+	inProgress.Normalize()
+	h.app.invalidateNetworkReadiness(h.sess, inProgress)
+
+	cleanup, err := defaultWrapCgroupSetupForNotify(
+		context.Background(),
+		h.app,
+		h.sess,
+		h.sess.ID,
+		4242,
+	)
+	if cleanup != nil {
+		_ = cleanup()
+	}
+	requireNotReadyRefusal(t, err, "wrap setup while readiness is invalidated")
+	if got := h.backend.registrationCount(); got != 0 {
+		t.Fatalf("wrap registered %d cgroups with the helper while not ready", got)
+	}
+
+	// With proven readiness, wrap still needs a jail built for the current
+	// binding instance.
+	h.useSessionProxy(t)
+	current := h.app.nethelperBinding.identity()
+	stale := current
+	stale.Epoch++
+	for name, ctx := range map[string]context.Context{
+		"no jail identity": context.Background(),
+		"stale jail identity": context.WithValue(
+			context.Background(), wrapJailBindingContextKey{}, stale,
+		),
+	} {
+		cleanup, err := defaultWrapCgroupSetupForNotify(ctx, h.app, h.sess, h.sess.ID, 4242)
+		if cleanup != nil {
+			_ = cleanup()
+		}
+		requireNotReadyRefusal(t, err, "wrap setup with "+name)
+	}
+	if got := h.backend.registrationCount(); got != 0 {
+		t.Fatalf("wrap registered without a current jail identity: %d", got)
+	}
+	ctx := context.WithValue(context.Background(), wrapJailBindingContextKey{}, current)
+	cleanup, err = defaultWrapCgroupSetupForNotify(ctx, h.app, h.sess, h.sess.ID, 4242)
+	if err != nil {
+		t.Fatalf("wrap setup through the gate: %v", err)
+	}
+	if got := h.backend.registrationCount(); got != 1 {
+		t.Fatalf("wrap registrations through the gate = %d, want 1", got)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Generations repeat after a rolled-back rebind; binding epochs do not. A
+// jail built while a staged candidate was current must not be accepted once
+// another staging with the same generation and lease commits, while a jail
+// built for the restored old binding stays valid.
+func TestBackgroundExclusiveOps_JailIdentitySurvivesRollbackButNotRestaging(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	preRebind := h.networkHook(t, "cmd-pre")
+	var staged postStartHook
+	h.app.nethelperRebindPreflightForTest = func(
+		context.Context,
+		string,
+	) *types.NetworkEnforcement {
+		staged = h.networkHook(t, "cmd-staged")
+		return &types.NetworkEnforcement{
+			Requested: types.NetworkEnforcementRequestStrict,
+			Status:    types.NetworkEnforcementStatusFailed,
+			Readiness: types.NetworkEnforcementStatusFailed,
+			Preflight: &types.NetworkPreflightEvidence{HelperCleanupProven: true},
+		}
+	}
+	if rr := h.rebind(); rr.Code != http.StatusBadGateway {
+		t.Fatalf("failing rebind status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	if binding := h.app.nethelperBindingSnapshot(); binding.Generation != h.oldBinding.Generation {
+		t.Fatalf("binding after rollback = %+v", binding)
+	}
+
+	// Recover readiness; the jail built before the rebind is still valid.
+	h.sess.ReplaceNetworkReadiness(provenRebindReport(time.Now().UTC()))
+	h.background(t, "cmd-pre")
+	cleanupPre, err := preRebind(4242)
+	if err != nil {
+		t.Fatalf("jail built for the restored binding was refused: %v", err)
+	}
+
+	// Stage the same candidate again, with the same generation and lease.
+	h.app.nethelperRebindPreflightForTest = func(
+		context.Context,
+		string,
+	) *types.NetworkEnforcement {
+		return provenRebindReport(time.Now().UTC())
+	}
+	if rr := h.rebind(); rr.Code != http.StatusOK {
+		t.Fatalf("second rebind status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	if binding := h.app.nethelperBindingSnapshot(); binding.Generation !=
+		h.oldBinding.Generation+1 || binding.LeaseID != h.candidate.LeaseID {
+		t.Fatalf("binding after the second rebind = %+v", binding)
+	}
+	_, err = staged(4242)
+	requireNotReadyRefusal(t, err, "jail built for an earlier staging of the same candidate")
+	if !strings.Contains(err.Error(), "different nethelper binding") {
+		t.Fatalf("refusal = %v, want a binding mismatch", err)
+	}
+	if err := cleanupPre(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A failed entry left by a command that has ended is pruned before the
+// rebind inspects attachments, as a plain preflight prunes it.
+func TestBackgroundExclusiveOps_RebindPrunesEndedCommandFailures(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.app.recordNetworkEnforcementFailure(
+		h.sess.ID,
+		"cmd-ended",
+		fmt.Errorf("register cgroup with nethelper: connection reset"),
+	)
+	if rr := h.rebind(); rr.Code != http.StatusOK {
+		t.Fatalf("rebind with an ended command's failure: status = %d body = %s",
+			rr.Code, rr.Body.String())
+	}
+	if h.sess.NetworkAttachment("cmd-ended") != nil {
+		t.Fatal("the ended command's failure was not pruned")
+	}
+}
+
+// Only a connection failure of the cleanup RPC itself proves a retired helper
+// is gone; a missing socket with some other error is not deferred.
+func TestBackgroundExclusiveOps_CleanupDefersOnlyOnConnectionFailure(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	retired := h.app.nethelperBindingSnapshot()
+	next := retired
+	next.Generation++
+	next.LeaseID = h.candidate.LeaseID
+	h.app.nethelperBinding.retire(retired)
+	h.app.nethelperBinding.replace(next)
+	h.stopOld()
+	if _, err := os.Lstat(retired.SocketPath); !os.IsNotExist(err) {
+		t.Fatalf("old socket still present: %v", err)
+	}
+	if deferred := h.app.deferNethelperCleanup(
+		retired, true, fmt.Errorf("nethelper cleanup registration: unknown registration"),
+	); deferred != nil {
+		t.Fatalf("a non-connection cleanup error was deferred: %v", deferred)
+	}
+	for _, cause := range []error{syscall.ECONNREFUSED, syscall.ENOENT} {
+		err := fmt.Errorf("nethelper cleanup registration: dial: %w", cause)
+		if h.app.deferNethelperCleanup(retired, true, err) == nil {
+			t.Fatalf("cleanup failing with %v was not deferred", cause)
+		}
+		if h.app.deferNethelperCleanup(retired, false, err) != nil {
+			t.Fatalf("an unpinned registration failing with %v was deferred", cause)
+		}
+	}
+	if nethelperGone(fmt.Errorf("status timed out")) {
+		t.Fatal("a timeout counted as a gone helper")
+	}
+}
+
+// A readiness refusal is not sticky on its own, but command-jail finalization
+// may join wrapper reap, handler or cleanup failures onto it; those must
+// still be recorded.
+func TestBackgroundExclusiveOps_JoinedReadinessRefusalStaysSticky(t *testing.T) {
+	refusal := networkNotReadyRefusal("session readiness is not proven")
+	if shouldRecordNetworkEnforcementFailure(refusal) {
+		t.Fatal("a bare readiness refusal is recorded as sticky")
+	}
+	if shouldRecordNetworkEnforcementFailure(errors.Join(refusal)) {
+		t.Fatal("a readiness refusal joined with nothing else is recorded as sticky")
+	}
+	for name, joined := range map[string]error{
+		"wrapper reap": errors.Join(
+			refusal,
+			fmt.Errorf("reap command-jail wrapper: %w", errors.New("no child")),
+		),
+		"handler join": errors.Join(
+			refusal,
+			errors.New("command-jail handler cleanup did not complete"),
+		),
+		"post-start cleanup": errors.Join(
+			refusal,
+			markPostStartCleanupError(errors.New("remove command cgroup: busy")),
+		),
+	} {
+		if !shouldRecordNetworkEnforcementFailure(joined) {
+			t.Fatalf("a readiness refusal joined with a %s failure is not recorded", name)
+		}
+	}
+}
+
+// pruneRetiredNethelperBindings builds its in-use set and drops bindings
+// under the shared swap lock, so it cannot interleave with a rebind.
+func TestBackgroundExclusiveOps_RetiredPruningHoldsSwapLock(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.app.nethelperBinding.retire(h.app.nethelperBindingSnapshot())
+	h.app.nethelperSwapMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		h.app.pruneRetiredNethelperBindings()
+		close(done)
+	}()
+	select {
+	case <-done:
+		h.app.nethelperSwapMu.Unlock()
+		t.Fatal("retired pruning ran while a rebind held the swap lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.app.nethelperSwapMu.Unlock()
+	<-done
+	if got := h.app.nethelperBinding.retiredBindingCount(); got != 0 {
+		t.Fatalf("unused retired bindings after pruning = %d", got)
+	}
+	state := h.app.nethelperBinding
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	for _, binding := range state.retired[:cap(state.retired)] {
+		if binding.Credential != "" {
+			t.Fatal("a dropped retired binding kept its credential")
+		}
 	}
 }
