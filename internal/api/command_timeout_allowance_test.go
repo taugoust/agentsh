@@ -73,7 +73,7 @@ func TestCommandTimeoutSharedAllowanceExtendsForApprovalsOutsideCommandContext(t
 		t.Run(kind, func(t *testing.T) {
 			const limit = 250 * time.Millisecond
 			app := newAllowanceTestApp(limit)
-			allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1")
+			allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1", limit)
 			defer release()
 			_, extender := newCommandTimeoutExtender(
 				withCommandApprovalAllowance(context.Background(), allowance),
@@ -98,8 +98,9 @@ func TestCommandTimeoutSharedAllowanceExtendsForApprovalsOutsideCommandContext(t
 
 // An approval for another command leaves this command's deadline alone.
 func TestCommandTimeoutSharedAllowanceIgnoresOtherCommands(t *testing.T) {
-	app := newAllowanceTestApp(250 * time.Millisecond)
-	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1")
+	const limit = 250 * time.Millisecond
+	app := newAllowanceTestApp(limit)
+	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1", limit)
 	defer release()
 	_, extender := newCommandTimeoutExtender(
 		withCommandApprovalAllowance(context.Background(), allowance),
@@ -123,7 +124,7 @@ func TestCommandTimeoutSharedAllowanceIgnoresOtherCommands(t *testing.T) {
 func TestCommandTimeoutSharedAllowanceChargesPreStartApproval(t *testing.T) {
 	const limit = time.Second
 	app := newAllowanceTestApp(limit)
-	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1")
+	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1", limit)
 	defer release()
 	ctx := withCommandApprovalAllowance(context.Background(), allowance)
 
@@ -171,7 +172,7 @@ func TestCommandTimeoutSharedAllowanceCapsAllSourcesCombined(t *testing.T) {
 	const limit = 250 * time.Millisecond
 	const timeout = time.Hour
 	app := newAllowanceTestApp(limit)
-	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1")
+	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1", limit)
 	defer release()
 	preStartAt := time.Now().Add(-100 * time.Millisecond)
 	allowance.mu.Lock()
@@ -241,11 +242,19 @@ func TestCommandTimeoutSharedAllowanceCapsAllSourcesCombined(t *testing.T) {
 func TestCommandTimeoutSharedAllowanceMatchesAdvertisedExtension(t *testing.T) {
 	const limit = 250*time.Millisecond + time.Nanosecond
 	app := newAllowanceTestApp(limit)
-	resolution, err := app.resolveCommandTimeout(types.ExecRequest{Timeout: "2s"}, time.Hour)
+	resolution, err := app.resolveCommandTimeout(
+		types.ExecRequest{Timeout: "2s"},
+		time.Hour,
+		nil,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1")
+	allowance, release := app.trackCommandApprovalAllowance(
+		"s1",
+		"cmd-1",
+		resolution.ApprovalExtension,
+	)
 	defer release()
 	ctx, cancel := withExtendableCommandTimeout(
 		withCommandApprovalAllowance(context.Background(), allowance),
@@ -346,5 +355,89 @@ func TestCommandTimeoutSharedAllowanceBoundsBufferedExecAfterPreStartApproval(t 
 	if metadata.EffectiveMS != 300 ||
 		metadata.ApprovalExtensionMS != commandtimeout.CeilMilliseconds(limit) {
 		t.Fatalf("command_timeout = %+v", metadata)
+	}
+}
+
+// An approve rule may wait longer than approvals.timeout. The allowance grows
+// to the longest such rule, and the session and exec metadata report it.
+func TestCommandTimeoutSharedAllowanceCoversLongestRuleTimeout(t *testing.T) {
+	app, sess, _ := newCommandTimeoutTestApp(t, time.Hour)
+	app.approvals = approvals.New("api", time.Second, nil)
+	app.approvals.SetCommandTimeoutLookup(app.commandTimeoutExtension)
+	document := []byte(`version: 1
+name: rule-timeouts
+command_rules:
+  - name: approve-git
+    commands: ["git"]
+    decision: approve
+    timeout: 10m
+  - name: allow-all
+    commands: ["*"]
+    decision: allow
+network_rules:
+  - name: approve-api
+    domains: ["api.example.com"]
+    decision: approve
+    timeout: 20m
+  - name: deny-slow
+    domains: ["slow.example.com"]
+    decision: deny
+    timeout: 5h
+resource_limits:
+  command_timeout: 1h
+`)
+	loaded, err := policy.LoadFromBytes(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := policy.NewEngine(loaded, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetPolicyEngine(engine)
+	app.SwapPolicy(engine)
+
+	const want = 20 * time.Minute
+	wantMS := want.Milliseconds()
+	if got := app.sessionSnapshot(sess).CommandTimeout.ApprovalExtensionMS; got != wantMS {
+		t.Fatalf("session approval_extension_ms = %d, want %d", got, wantMS)
+	}
+	resolution, err := app.resolveCommandTimeout(
+		types.ExecRequest{Timeout: "2s"},
+		engine.Limits().CommandTimeout,
+		engine,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolution.ApprovalExtension != want || resolution.Metadata.ApprovalExtensionMS != wantMS {
+		t.Fatalf(
+			"approval extension = %s (%dms), want %s",
+			resolution.ApprovalExtension,
+			resolution.Metadata.ApprovalExtensionMS,
+			want,
+		)
+	}
+
+	allowance, release := app.trackCommandApprovalAllowance(
+		sess.ID,
+		"cmd-1",
+		resolution.ApprovalExtension,
+	)
+	defer release()
+	ctx, cancel := withExtendableCommandTimeout(
+		withCommandApprovalAllowance(context.Background(), allowance),
+		resolution.Duration,
+	)
+	defer cancel()
+	approvals.ExtendCommandTimeoutForApproval(ctx, time.Hour)
+	requestAndResolveApproval(t, app.approvals, context.Background(), approvals.Request{
+		SessionID: sess.ID,
+		CommandID: "cmd-1",
+		Kind:      "network",
+	})
+	initial, deadline, _ := extenderDeadlines(commandTimeoutController(ctx))
+	if got := deadline.Sub(initial); got != want {
+		t.Fatalf("enforced extension = %s, want the advertised %s", got, want)
 	}
 }

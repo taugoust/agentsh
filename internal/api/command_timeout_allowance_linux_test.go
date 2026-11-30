@@ -15,7 +15,7 @@ import (
 func TestCommandTimeoutSharedAllowanceExtendsForExecApproval(t *testing.T) {
 	const limit = 250 * time.Millisecond
 	app := newAllowanceTestApp(limit)
-	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1")
+	allowance, release := app.trackCommandApprovalAllowance("s1", "cmd-1", limit)
 	defer release()
 	ctx, cancel := withExtendableCommandTimeout(
 		withCommandApprovalAllowance(context.Background(), allowance),

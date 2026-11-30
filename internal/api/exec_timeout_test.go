@@ -111,7 +111,11 @@ func TestCommandTimeoutResolver(t *testing.T) {
 
 func TestCommandTimeoutMetadataReportsBoundedApprovalAllowance(t *testing.T) {
 	app := &App{approvals: approvals.New("api", 250*time.Millisecond+time.Nanosecond, nil)}
-	resolution, err := app.resolveCommandTimeout(types.ExecRequest{Timeout: "2s"}, time.Second)
+	resolution, err := app.resolveCommandTimeout(
+		types.ExecRequest{Timeout: "2s"},
+		time.Second,
+		nil,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

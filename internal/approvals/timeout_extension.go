@@ -49,10 +49,12 @@ func (m *Manager) SetCommandTimeoutLookup(lookup CommandTimeoutLookup) {
 	m.mu.Unlock()
 }
 
-// extendCommandTimeout reserves approval-wait slack for the command that req
-// belongs to. The request context wins. Otherwise the command is looked up by
-// ID so approvals raised outside the command context share its allowance.
-func (m *Manager) extendCommandTimeout(ctx context.Context, req Request, extra time.Duration) {
+// extendCommandTimeout reserves the wait of req from the allowance of the
+// command that req belongs to. The wait runs from CreatedAt to ExpiresAt. The
+// request context wins. Otherwise the command is looked up by ID so approvals
+// raised outside the command context share its allowance.
+func (m *Manager) extendCommandTimeout(ctx context.Context, req Request) {
+	extra := req.ExpiresAt.Sub(req.CreatedAt)
 	if extra <= 0 {
 		return
 	}

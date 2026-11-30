@@ -12,6 +12,7 @@ import (
 // Every approval tied to the command draws from it, whether the approval comes
 // from seccomp, the network proxy, FUSE or a policy check before the process
 // starts. Its limit is the allowance advertised as approval_extension_ms.
+// Each approval reserves its own wait from it.
 type commandApprovalAllowance struct {
 	mu    sync.Mutex
 	limit time.Duration
@@ -155,13 +156,15 @@ func (r *commandApprovalAllowances) get(sessionID, commandID string) *commandApp
 // trackCommandApprovalAllowance creates the approval allowance of a command and
 // registers it until the returned function runs. Create it before any approval
 // for the command so approvals before the process starts are charged too.
+// limit is the resolved approval extension that the client is told about.
 func (a *App) trackCommandApprovalAllowance(
 	sessionID, commandID string,
+	limit time.Duration,
 ) (*commandApprovalAllowance, func()) {
+	allowance := newCommandApprovalAllowance(limit)
 	if a == nil {
-		return newCommandApprovalAllowance(0), func() {}
+		return allowance, func() {}
 	}
-	allowance := newCommandApprovalAllowance(a.approvals.CommandTimeoutExtensionAllowance())
 	return allowance, a.commandAllowances.add(sessionID, commandID, allowance)
 }
 

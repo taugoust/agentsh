@@ -498,12 +498,17 @@ func (s *grpcServer) ExecStream(in *structpb.Struct, stream grpc.ServerStream) e
 
 	engine := s.app.policyEngineFor(sess)
 	limits := engine.Limits()
-	timeoutResolution := s.app.resolveParsedCommandTimeout(parsedTimeout, limits.CommandTimeout)
+	timeoutResolution := s.app.resolveParsedCommandTimeout(
+		parsedTimeout,
+		limits.CommandTimeout,
+		engine,
+	)
 	// Every approval for this command, including the policy approval below,
 	// draws from one allowance that the command timer later attaches to.
 	approvalAllowance, releaseApprovalAllowance := s.app.trackCommandApprovalAllowance(
 		req.SessionID,
 		cmdID,
+		timeoutResolution.ApprovalExtension,
 	)
 	defer releaseApprovalAllowance()
 	emit := func(event string, payload map[string]any) error {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/commandtimeout"
+	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
@@ -336,31 +337,45 @@ func resolveCommandTimeout(
 	return resolveParsedCommandTimeout(requested, policyLimit), nil
 }
 
+// resolveParsedCommandTimeout resolves the command timeout and the approval
+// allowance from one policy engine snapshot. The allowance covers the longest
+// wait any approval for the command can have.
 func (a *App) resolveParsedCommandTimeout(
 	requested commandtimeout.ParsedRequest,
 	policyLimit time.Duration,
+	engine *policy.Engine,
 ) commandtimeout.Resolution {
 	resolution := resolveParsedCommandTimeout(requested, policyLimit)
-	resolution.Metadata.ApprovalExtensionMS = approvalExtensionMilliseconds(a.approvals)
+	resolution.ApprovalExtension = approvalExtension(a.approvals, engine)
+	resolution.Metadata.ApprovalExtensionMS = approvalExtensionMilliseconds(
+		resolution.ApprovalExtension,
+	)
 	return resolution
 }
 
 func (a *App) resolveCommandTimeout(
 	req types.ExecRequest,
 	policyLimit time.Duration,
+	engine *policy.Engine,
 ) (commandtimeout.Resolution, error) {
 	requested, err := parseCommandTimeout(req)
 	if err != nil {
 		return commandtimeout.Resolution{}, err
 	}
-	return a.resolveParsedCommandTimeout(requested, policyLimit), nil
+	return a.resolveParsedCommandTimeout(requested, policyLimit, engine), nil
 }
 
-func approvalExtensionMilliseconds(manager *approvals.Manager) int64 {
+// approvalExtension is the one approval allowance of a command: the longer of
+// the approval manager default and the longest approve rule timeout in the
+// policy. It is zero when approvals are disabled.
+func approvalExtension(manager *approvals.Manager, engine *policy.Engine) time.Duration {
 	if manager == nil {
 		return 0
 	}
-	allowance := manager.CommandTimeoutExtensionAllowance()
+	return max(manager.CommandTimeoutExtensionAllowance(), engine.LongestApprovalRuleTimeout(), 0)
+}
+
+func approvalExtensionMilliseconds(allowance time.Duration) int64 {
 	if allowance <= 0 {
 		return 0
 	}

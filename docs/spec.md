@@ -1461,8 +1461,9 @@ Values above a policy maximum are capped.
 
 A runtime approval may hold one command beyond its initial effective deadline,
 but the extension is cumulatively bounded. Each command has one approval
-allowance, normally the configured `approvals.timeout`. Every approval tied to
-the command draws from it, including seccomp exec and file approvals, network
+allowance: the longer of `approvals.timeout` and the longest `timeout` set on an
+approve rule in the effective policy. Each approval reserves its own wait from
+it. Every approval tied to the command draws from it, including seccomp exec and file approvals, network
 proxy and DNS approvals, FUSE approvals and policy approvals that run before the
 process starts. Time spent in approvals before the process starts is charged
 against the allowance, so the latest deadline is the effective timeout plus the

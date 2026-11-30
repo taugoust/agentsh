@@ -141,10 +141,10 @@ type scopedPublication struct {
 	durable   bool
 }
 
-// CommandTimeoutExtensionAllowance returns the maximum cumulative runtime
-// allowance one command may receive for approval waits. The command timeout
-// owner applies this allowance at most once, even if the command encounters
-// multiple sequential approvals.
+// CommandTimeoutExtensionAllowance returns the default approval wait. A
+// command's cumulative approval allowance is at least this long. The command
+// timeout owner raises it to cover longer approve rule timeouts and shares it
+// across all approvals of the command.
 func (m *Manager) CommandTimeoutExtensionAllowance() time.Duration {
 	if m == nil {
 		return 0
@@ -928,7 +928,7 @@ func (m *Manager) requestApproval(
 	}
 	defer decrementRate()
 
-	m.extendCommandTimeout(ctx, req, m.timeout)
+	m.extendCommandTimeout(ctx, req)
 
 	m.emitEvent(ctx, "approval_requested", req, nil)
 	if observerErr := m.notifyDetachedRequest(ctx, req); observerErr != nil {
