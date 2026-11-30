@@ -92,13 +92,12 @@ func newCommandTimeoutExtender(
 	// callback would run.
 	if timeout > 0 && !now.Before(extender.deadline) {
 		extender.expireLocked(now)
-		extender.mu.Unlock()
-		return context.WithValue(baseCtx, commandTimeoutControllerKey{}, extender), extender
+	} else {
+		if timeout > 0 {
+			extender.timer = time.AfterFunc(time.Until(extender.deadline), extender.expire)
+		}
+		extender.parentStop = context.AfterFunc(parent, extender.cancelFromParent)
 	}
-	if timeout > 0 {
-		extender.timer = time.AfterFunc(time.Until(extender.deadline), extender.expire)
-	}
-	extender.parentStop = context.AfterFunc(parent, extender.cancelFromParent)
 	extender.mu.Unlock()
 	return context.WithValue(baseCtx, commandTimeoutControllerKey{}, extender), extender
 }

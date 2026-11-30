@@ -191,6 +191,21 @@ func TestCommandTimeoutSharedAllowanceExpiresWhenPreStartWaitUsedDeadline(t *tes
 	if completeCommandExecution(ctx, time.Now()) {
 		t.Fatal("a command whose deadline passed before it started completed")
 	}
+	allowanceUsed := func() time.Duration {
+		allowance.mu.Lock()
+		defer allowance.mu.Unlock()
+		return allowance.used
+	}
+	used := allowanceUsed()
+	if used < 2*timeout {
+		t.Fatalf("allowance used = %s, want at least the pre-start wait %s", used, 2*timeout)
+	}
+	// The expired timer neither spends nor accepts more of the allowance.
+	extender.cancelContext()
+	allowance.extend(time.Second)
+	if got := allowanceUsed(); got != used {
+		t.Fatalf("allowance used = %s after expiry, want %s", got, used)
+	}
 }
 
 // Exec, network, FUSE and pre-start approvals together stay within the one

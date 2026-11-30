@@ -100,7 +100,7 @@ func finalExecBashResult(
 // the background command, so the parent Pi's approval relay sees it.
 func TestBackgroundExec_ApprovalWaitUsesCommandAllowance(t *testing.T) {
 	const (
-		commandTimeout = 300 * time.Millisecond
+		commandTimeout = time.Second
 		ruleTimeout    = 3 * time.Second
 		approvalWait   = 2 * commandTimeout
 	)
