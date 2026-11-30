@@ -107,6 +107,31 @@ let
         outputHash = hash;
       }
     '';
+    # Connects to a socket through an O_PATH fd: /proc/self/fd/N, /dev/fd/N,
+    # a symlink to /proc/self/fd/N, and nix with --store on the fd path.
+    "nixtest/fd-connect.py".text = ''
+      import os, socket, subprocess, sys
+      target = sys.argv[1]
+      fd = os.open(target, os.O_PATH)
+      link = "/home/alice/work/fdlink"
+      try:
+          os.unlink(link)
+      except FileNotFoundError:
+          pass
+      os.symlink(f"/proc/self/fd/{fd}", link)
+      for path in (f"/proc/self/fd/{fd}", f"/dev/fd/{fd}", link):
+          s = socket.socket(socket.AF_UNIX)
+          try:
+              s.connect(path)
+              print("CONNECTED", path)
+          except OSError as e:
+              print("REFUSED", path, e.errno, e.strerror)
+          s.close()
+      r = subprocess.run(
+          ["${nix}/bin/nix", "store", "info", "--store", f"unix:///proc/self/fd/{fd}"],
+          pass_fds=(fd,), capture_output=True, text=True)
+      print("NIX-RC", r.returncode, r.stdout, r.stderr)
+    '';
     # Sandboxed (non-FOD) build.
     "nixtest/trivial.nix".text = ''
       { seed, cmd ? "echo $seed > $out" }:
@@ -174,20 +199,30 @@ pkgs.testers.runNixOSTest {
         substituters = pkgs.lib.mkForce [ ];
         sandbox = true;
         experimental-features = [ "nix-command" ];
-        # alice is trusted by the host daemon, as on the deployed hosts. The
-        # session daemon must still ignore her client options.
+        # alice is trusted by the host daemon in every way the deployed hosts
+        # use: by name, through @wheel, and through extra-trusted-users. The
+        # session daemon must still treat her as untrusted.
         trusted-users = pkgs.lib.mkForce [
           "root"
           "alice"
+          "@wheel"
         ];
       };
+      nix.extraOptions = ''
+        extra-trusted-users = alice
+      '';
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
+        extraGroups = [ "wheel" ];
       };
+      # A host sshd alice can log in to, so ssh:// and ssh-ng:// stores are a
+      # real way to reach the host daemon unless network policy stops them.
+      services.openssh.enable = true;
       environment.systemPackages = [
         pkgs.jq
         pkgs.bpftools
+        pkgs.python3
         curl
         bb
       ];
@@ -446,6 +481,7 @@ pkgs.testers.runNixOSTest {
         for probe in (
             "unset NIX_REMOTE; " + NIX + " store info 2>&1",
             NIX + " store info --store daemon 2>&1",
+            NIX + " store info --store unix:///nix/var/nix/daemon-socket/socket 2>&1",
             "export NIX_REMOTE=daemon; " + NIX + " store info 2>&1",
             "ln -sf /nix/var/nix/daemon-socket/socket /home/alice/work/hostlink && " + NIX + " store info --store unix:///home/alice/work/hostlink 2>&1",
         ):
@@ -455,6 +491,41 @@ pkgs.testers.runNixOSTest {
         rc, out = sx(s1, nb("-f /etc/nixtest/trivial.nix --argstr seed host-socket", "daemon"))
         print(f"host daemon from session: rc={rc}\n{out}")
         assert rc != 0, out
+
+    with subtest("fd paths and bind mounts of the host socket are denied"):
+        # Control: outside AgentSH the fd paths do reach the host daemon.
+        out = agent.succeed(alice("python3 /etc/nixtest/fd-connect.py /nix/var/nix/daemon-socket/socket"))
+        print("outside agentsh:", out)
+        assert out.count("CONNECTED") == 3 and "NIX-RC 0" in out, out
+        rc, out = sx(s1, "python3 /etc/nixtest/fd-connect.py /nix/var/nix/daemon-socket/socket")
+        print(f"in session: rc={rc}\n{out}")
+        assert "CONNECTED" not in out and out.count("REFUSED") == 3, out
+        assert "NIX-RC 0" not in out and "Permission denied" in out, out
+        agent.succeed("touch /home/alice/work/bound && mount --bind /nix/var/nix/daemon-socket/socket /home/alice/work/bound")
+        agent.succeed(alice(f"NIX_REMOTE=unix:///home/alice/work/bound {NIX} store info"))
+        rc, out = sx(s1, f"{NIX} store info --store unix:///home/alice/work/bound 2>&1")
+        print(f"bind-mounted host socket in session: rc={rc}\n{out}")
+        assert rc != 0 and "Permission denied" in out, out
+        agent.succeed("umount /home/alice/work/bound && rm /home/alice/work/bound")
+
+    with subtest("ssh stores to the host are blocked"):
+        agent.succeed(alice("mkdir -p -m 700 ~/.ssh && ssh-keygen -q -t ed25519 -N ''' -f ~/.ssh/id_ed25519 && cp ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"))
+        agent.wait_for_unit("sshd.service")
+        # -F /dev/null: the system ssh_config.d files are root-owned store
+        # paths, which ssh rejects inside the command's user namespace before
+        # it connects. Skipping them makes the session attempt reach connect().
+        sshopts = "export NIX_SSHOPTS='-F /dev/null -i /home/alice/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5'; "
+        for store in ("ssh-ng://alice@localhost", "ssh://alice@localhost"):
+            out = agent.succeed(alice(sshopts + f"{NIX} store info --store {store} 2>&1"))
+            print(f"outside agentsh {store}:", out)
+            before = int(agent.succeed("journalctl -u sshd --no-pager | grep -c 'Accepted publickey' || true").strip())
+            assert "Store URL: " + store in out, out
+            rc, out = sx(s1, sshopts + f"{NIX} store info --store {store} 2>&1")
+            print(f"in session {store}: rc={rc}\n{out}")
+            # ssh got as far as connecting, and the network gate refused it.
+            assert rc != 0 and "port 22" in out and "Bad owner" not in out, out
+            after = int(agent.succeed("journalctl -u sshd --no-pager | grep -c 'Accepted publickey' || true").strip())
+            assert after == before, (before, after)
         rc, out = sx(s1, nb(f"-f /etc/nixtest/fod-builtin.nix --argstr name host-fod --argstr url {URL} --argstr hash {GOOD}", "daemon"))
         assert rc != 0 and "${secret}" not in out, out
 
@@ -514,6 +585,12 @@ pkgs.testers.runNixOSTest {
         rc, out = sx(s1, f"{NIX} store info 2>&1")
         print(out)
         assert re.search(r"Trusted:\s*0", out), out
+        # Control: the host daemon trusts alice (name, @wheel, extra-trusted-users).
+        out = agent.succeed(alice(f"NIX_REMOTE=daemon {NIX} store info 2>&1"))
+        print("host daemon:", out)
+        assert re.search(r"Trusted:\s*1", out), out
+        conf = agent.succeed("cat /etc/nix/nix.conf")
+        assert "extra-trusted-users = alice" in conf and "@wheel" in conf, conf
 
     with subtest("outputs are shared with the host daemon"):
         rc, out = sx(s1, nb("-f /etc/nixtest/trivial.nix --argstr seed reuse-session"))
