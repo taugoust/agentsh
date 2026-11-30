@@ -294,16 +294,24 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	var stream *execBashStream
 	if req.Stream {
 		stream = a.newExecBashStream(w, r.Context(), id, req.RequestID, req.Background, cancelExec)
-		opts.onCommandStarted = stream.start
 		opts.onOutput = stream.output
 	}
+	if claim != nil {
+		execEntry.setOwnerLane(claim.laneID)
+	}
 	if execEntry != nil || stream != nil {
-		// The request entry learns its command ID so the signal operation can
-		// resolve the command's process group, streamed or not.
+		// The request entry learns its command ID, and later that the command
+		// was released, so the signal operation can find the command's process.
 		opts.onCommandPrepared = func(commandID string, timeout types.CommandTimeout) {
 			execEntry.setCommandID(commandID)
 			if stream != nil {
 				stream.prepare(commandID, timeout)
+			}
+		}
+		opts.onCommandStarted = func(relaysSignals bool) {
+			execEntry.markStarted(relaysSignals)
+			if stream != nil {
+				stream.start()
 			}
 		}
 	}
@@ -391,11 +399,31 @@ type execCancellationEntry struct {
 	done       chan struct{}
 	once       sync.Once
 
-	// mu orders signal delivery against lease release. Once released is set,
-	// no signal can reach the command's former, possibly reused, process group.
-	mu        sync.Mutex
-	commandID string
-	released  bool
+	// mu orders signal delivery against command release and lease release.
+	// Signals are sent only between started and released.
+	mu            sync.Mutex
+	ownerLane     string
+	commandID     string
+	started       bool
+	relaysSignals bool
+	released      bool
+}
+
+// setOwnerLane records the child execution lane that owns the request; only
+// that child, or the parent, may signal it.
+func (e *execCancellationEntry) setOwnerLane(laneID string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.ownerLane = laneID
+	e.mu.Unlock()
+}
+
+func (e *execCancellationEntry) ownedByLane(laneID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ownerLane != "" && e.ownerLane == laneID
 }
 
 func (e *execCancellationEntry) setCommandID(commandID string) {
@@ -404,6 +432,18 @@ func (e *execCancellationEntry) setCommandID(commandID string) {
 	}
 	e.mu.Lock()
 	e.commandID = commandID
+	e.mu.Unlock()
+}
+
+// markStarted records that the pre-exec barrier released the command. Before
+// that, a signal could reach a wrapper that has not installed its handlers.
+func (e *execCancellationEntry) markStarted(relaysSignals bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.started = true
+	e.relaysSignals = relaysSignals
 	e.mu.Unlock()
 }
 
@@ -424,11 +464,15 @@ const (
 	execSignalReasonUnavailable = "command process group unavailable"
 )
 
-// signal sends sig to the command's process group while the request still
-// holds its execution lease. Every exec_bash command is started with Setpgid,
-// so its PID is the PGID; under the strict command jail that PID is the jail
-// init, whose group also holds the user's command tree. It never cancels the
-// request: the command decides how to react and reports its own exit status.
+// signal delivers sig once to every process of the command's process group,
+// like a terminal interrupt to a foreground job, while the command is
+// released and its process not yet reaped. Every exec_bash command is started
+// with Setpgid, so its PID is the PGID. A plain command's group is signalled
+// with kill(-pgid). A wrapped command's group leader is an agentsh-unixwrap
+// payload parent or jail init that relays signals; it is signalled alone and
+// relays to its group once (internal/signalrelay), because signalling its
+// group as well would deliver everything twice. It never cancels the request:
+// the command decides how to react and reports its own exit status.
 func (e *execCancellationEntry) signal(
 	sess *session.Session,
 	sig syscall.Signal,
@@ -438,21 +482,23 @@ func (e *execCancellationEntry) signal(
 	if e.released {
 		return false, execSignalReasonFinished
 	}
-	if e.commandID == "" || sess == nil {
+	if !e.started || e.commandID == "" || sess == nil {
 		return false, execSignalReasonNotStarted
 	}
 	pid, running := sess.CommandProcess(e.commandID)
-	if !running {
+	if !running || pid <= 0 {
+		// The PID is cleared once the command has been reaped.
 		return false, execSignalReasonFinished
 	}
-	if pid <= 0 {
-		return false, execSignalReasonNotStarted
-	}
-	if pid == syscall.Getpgrp() {
-		// Never signal the supervisor's own process group.
+	if pid == syscall.Getpgrp() || pid == os.Getpid() {
+		// Never signal the supervisor or its own process group.
 		return false, execSignalReasonUnavailable
 	}
-	if err := syscall.Kill(-pid, sig); err != nil {
+	target := -pid
+	if e.relaysSignals {
+		target = pid
+	}
+	if err := syscall.Kill(target, sig); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return false, execSignalReasonFinished
 		}
@@ -557,10 +603,26 @@ func (a *App) signalExecBashTool(w http.ResponseWriter, r *http.Request) {
 		writeToolError(w, http.StatusBadRequest, "signal must be SIGINT or SIGTERM")
 		return
 	}
+	claim, capabilityErr := a.authenticateChildCapability(r.Context(), r, sessionID)
+	if capabilityErr != nil {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorChildCapabilityInvalid,
+			"child execution capability is invalid",
+			"",
+			capabilityErr,
+		)
+		return
+	}
 	key := execCancellationKey(sessionID, requestID)
 	a.execCancellationMu.Lock()
 	entry := a.execCancellations[key]
 	a.execCancellationMu.Unlock()
+	if entry != nil && claim != nil && !entry.ownedByLane(claim.laneID) {
+		// A child may signal only its own requests; others look unknown to it.
+		entry = nil
+	}
 	signalled, reason := false, execSignalReasonUnknown
 	if entry != nil {
 		var sess *session.Session
