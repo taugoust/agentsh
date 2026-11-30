@@ -1147,7 +1147,7 @@ func (s *grpcServer) KillCommand(
 	if cmdID == "" {
 		return nil, status.Error(codes.InvalidArgument, "command_id is required")
 	}
-	pid, running := sess.CommandProcess(cmdID)
+	pid, relaysSignals, running := sess.CommandSignalTarget(cmdID)
 	if !running {
 		return nil, status.Error(codes.NotFound, "command not running")
 	}
@@ -1155,11 +1155,7 @@ func (s *grpcServer) KillCommand(
 		return nil, status.Error(codes.FailedPrecondition, "command pid not available")
 	}
 
-	_ = killProcess(pid)
-	go func() {
-		time.Sleep(2 * time.Second)
-		_ = killProcessHard(pid)
-	}()
+	terminateCommand(pid, relaysSignals)
 	return jsonToProto(map[string]any{"ok": true})
 }
 

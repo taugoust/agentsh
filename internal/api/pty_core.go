@@ -324,7 +324,8 @@ func (a *App) startPTY(
 		defer unlock()
 		return nil, http.StatusInternalServerError, err
 	}
-	sess.SetCurrentProcessPID(ps.PID())
+	// The kill endpoints then signal a relaying leader alone (signalCommand).
+	sess.SetCurrentProcess(ps.PID(), ps.SignalLeaderOnly())
 
 	startEv := types.Event{
 		ID:        uuid.NewString(),

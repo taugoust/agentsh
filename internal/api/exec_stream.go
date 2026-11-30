@@ -803,11 +803,19 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 	pgid := 0
 	var handlerLifecycle *wrapperHandlerLifecycle
 	defer func() { handlerLifecycle.cancelHandlers() }()
+	// A wrapped command runs under a relaying payload parent or jail init. It
+	// is sent relayed signals alone (see signalCommand).
+	relaysSignals := extra != nil && extra.notifyParentSock != nil
 	if cmd.Process != nil {
-		s.SetCurrentProcessPID(cmd.Process.Pid)
+		s.SetCurrentProcess(cmd.Process.Pid, relaysSignals)
 		pgid = getProcessGroupID(cmd.Process.Pid)
 		if tracer == nil {
-			stopCancellationWatch := watchProcessGroupCancellation(ctx, cmd.Process.Pid, pgid)
+			stopCancellationWatch := watchProcessGroupCancellation(
+				ctx,
+				cmd.Process.Pid,
+				pgid,
+				relaysSignals,
+			)
 			defer stopCancellationWatch()
 		}
 
@@ -838,7 +846,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				select {
 				case <-ctx.Done():
 					_ = killProcessGroup(pgid)
-					_ = killProcess(cmd.Process.Pid)
+					_ = killProcess(cmd.Process.Pid, relaysSignals)
 				case <-ptraceDone:
 				}
 			}()
@@ -870,7 +878,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				if readyErr != nil {
 					close(ptraceDone)
 					handlerCancel()
-					_ = killProcess(cmd.Process.Pid)
+					_ = killProcess(cmd.Process.Pid, relaysSignals)
 					_ = killProcessGroup(pgid)
 					waitForPipeDrain(&pipeWG, stdoutPipeR, stderrPipeR)
 					cmd.Process.Release()
@@ -892,7 +900,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 			if attachErr != nil {
 				close(ptraceDone)
 				handlerCancel()
-				_ = killProcess(cmd.Process.Pid)
+				_ = killProcess(cmd.Process.Pid, relaysSignals)
 				_ = killProcessGroup(pgid)
 				waitForPipeDrain(&pipeWG, stdoutPipeR, stderrPipeR)
 				cmd.Process.Release()
@@ -916,7 +924,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 			if releaseErr := barrier.Release(cmd.Process.Pid, releaseSteps...); releaseErr != nil {
 				close(ptraceDone)
 				handlerCancel()
-				_ = killProcess(cmd.Process.Pid)
+				_ = killProcess(cmd.Process.Pid, relaysSignals)
 				_ = killProcessGroup(pgid)
 				_ = waitExit()
 				waitForPipeDrain(&pipeWG, stdoutPipeR, stderrPipeR)
@@ -940,7 +948,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 			close(ptraceDone)
 			handlerCancel()
 			if result.err != nil {
-				_ = killProcess(cmd.Process.Pid)
+				_ = killProcess(cmd.Process.Pid, relaysSignals)
 				_ = killProcessGroup(pgid)
 			}
 			waitDuration := time.Since(waitStart)
@@ -988,7 +996,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				select {
 				case <-ctx.Done():
 					_ = killProcessGroup(pgid)
-					_ = killProcess(cmd.Process.Pid)
+					_ = killProcess(cmd.Process.Pid, relaysSignals)
 				case <-ptraceDone:
 				}
 			}()
@@ -1002,7 +1010,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 			)
 			if attachErr != nil {
 				close(ptraceDone)
-				_ = killProcess(cmd.Process.Pid)
+				_ = killProcess(cmd.Process.Pid, relaysSignals)
 				_ = killProcessGroup(pgid)
 				waitForPipeDrain(&pipeWG, stdoutPipeR, stderrPipeR)
 				cmd.Process.Release()
@@ -1016,7 +1024,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				preExecReleaseStep{name: "ptrace resume", run: resume},
 			); releaseErr != nil {
 				close(ptraceDone)
-				_ = killProcess(cmd.Process.Pid)
+				_ = killProcess(cmd.Process.Pid, relaysSignals)
 				_ = killProcessGroup(pgid)
 				_ = waitExit()
 				waitForPipeDrain(&pipeWG, stdoutPipeR, stderrPipeR)
@@ -1039,7 +1047,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 			completeCommandExecution(ctx, time.Now())
 			close(ptraceDone)
 			if result.err != nil {
-				_ = killProcess(cmd.Process.Pid)
+				_ = killProcess(cmd.Process.Pid, relaysSignals)
 				_ = killProcessGroup(pgid)
 			}
 			waitDuration := time.Since(waitStart)

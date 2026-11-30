@@ -479,11 +479,7 @@ func (e *execCancellationEntry) signal(
 	if pgid != pid || pgid == unix.Getpgrp() || pid == os.Getpid() {
 		return false, execSignalReasonUnavailable
 	}
-	target := -pgid
-	if e.relaysSignals {
-		target = pid
-	}
-	if err := syscall.Kill(target, sig); err != nil {
+	if err := signalCommand(pid, sig, e.relaysSignals); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return false, execSignalReasonFinished
 		}

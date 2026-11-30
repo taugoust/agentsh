@@ -4,18 +4,46 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 
+	"github.com/agentsh/agentsh/internal/signalrelay"
 	"github.com/agentsh/agentsh/pkg/types"
 	"golang.org/x/sys/unix"
 )
 
-// killProcess sends SIGTERM then SIGKILL to a process and its process group.
-func killProcess(pid int) error {
+// signalCommand signals a command that leads its own process group so that
+// each process receives sig once. A wrapper that relays signals
+// (agentsh-unixwrap, see internal/signalrelay) gets a relayed signal alone and
+// passes it on to its group. Signalling the group as well would deliver it
+// twice. Every other signal, SIGKILL in particular, goes to the whole group.
+func signalCommand(pid int, sig syscall.Signal, relaysSignals bool) error {
 	if pid <= 0 {
 		return nil
 	}
-	// Send to process group (negative pid)
-	return syscall.Kill(-pid, syscall.SIGTERM)
+	if relaysSignals && signalrelay.Relayed(sig) {
+		return syscall.Kill(pid, sig)
+	}
+	return syscall.Kill(-pid, sig)
+}
+
+// killProcess sends SIGTERM once to every process of a command's group.
+func killProcess(pid int, relaysSignals bool) error {
+	return signalCommand(pid, syscall.SIGTERM, relaysSignals)
+}
+
+// commandKillGrace is how long the kill endpoints wait after SIGTERM before
+// they kill the command's process group.
+var commandKillGrace = 2 * time.Second
+
+// terminateCommand asks a command to stop with SIGTERM and kills its whole
+// process group after commandKillGrace.
+func terminateCommand(pid int, relaysSignals bool) {
+	_ = killProcess(pid, relaysSignals)
+	grace := commandKillGrace
+	go func() {
+		time.Sleep(grace)
+		_ = killProcessHard(pid)
+	}()
 }
 
 // killProcessHard sends SIGKILL to a process and its process group.
