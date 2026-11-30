@@ -110,6 +110,13 @@ This is the right middle ground for tools you occasionally use but don't want
 the agent reaching for unattended. Approvals are cheap; unrestricted allows
 are not.
 
+Approving a command **for the session** covers later runs of the same
+executable under the same rule, whatever its arguments. For an executable
+inside a Nix store path (`/nix/store/<hash>-<name>/...`) the session approval
+covers every executable in that store path under the same rule, shown as
+"executables in /nix/store/<hash>-<name>". An approval for one rule never
+covers another rule, and "this exact invocation" approvals stay exact.
+
 ## Recipe: running long-lived / GUI / Electron agents — use `wrap`, not `exec`
 
 `agentsh exec` and `agentsh wrap` are not interchangeable. Reaching for `exec`
