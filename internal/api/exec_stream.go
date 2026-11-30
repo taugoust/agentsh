@@ -935,6 +935,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				cmd.Process.Pid,
 			)
 			result := waitExit()
+			s.SetCurrentProcessPID(0)
 			completeCommandExecution(ctx, time.Now())
 			close(ptraceDone)
 			handlerCancel()
@@ -1034,6 +1035,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				cmd.Process.Pid,
 			)
 			result := waitExit()
+			s.SetCurrentProcessPID(0)
 			completeCommandExecution(ctx, time.Now())
 			close(ptraceDone)
 			if result.err != nil {
@@ -1114,6 +1116,8 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 	}
 	waitStart := time.Now()
 	waitErr := cmd.Wait()
+	// Forget the PID once reaped so a reused PID cannot be signalled.
+	s.SetCurrentProcessPID(0)
 	completeCommandExecution(ctx, time.Now())
 	waitDuration := time.Since(waitStart)
 	slog.Debug(
