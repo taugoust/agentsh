@@ -245,11 +245,16 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	defer cleanupCapabilityContext()
 	var execEntry *execCancellationEntry
 	if req.RequestID != "" {
+		ownerLane := ""
+		if claim != nil {
+			ownerLane = claim.laneID
+		}
 		if execEntry = a.registerExecRequest(
 			id,
 			req.RequestID,
 			cancelExec,
 			req.Background,
+			ownerLane,
 		); execEntry == nil {
 			writeToolDomainError(
 				w,
@@ -301,9 +306,6 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	if req.Stream {
 		stream = a.newExecBashStream(w, r.Context(), id, req.RequestID, req.Background, cancelExec)
 		opts.onOutput = stream.output
-	}
-	if claim != nil {
-		execEntry.setOwnerLane(claim.laneID)
 	}
 	if execEntry != nil || stream != nil {
 		// The request entry learns its command ID, and later that the command
@@ -405,31 +407,29 @@ type execCancellationEntry struct {
 	done       chan struct{}
 	once       sync.Once
 
+	// ownerLane is the child execution lane that registered the request, or
+	// empty for the parent. It never changes after registration.
+	ownerLane string
+
 	// mu orders signal delivery against command release and lease release.
 	// Signals are sent only between started and released.
 	mu            sync.Mutex
-	ownerLane     string
 	commandID     string
 	started       bool
 	relaysSignals bool
 	released      bool
 }
 
-// setOwnerLane records the child execution lane that owns the request; only
-// that child, or the parent, may signal it.
-func (e *execCancellationEntry) setOwnerLane(laneID string) {
-	if e == nil {
-		return
+// controllableBy reports whether a caller may cancel or signal the request. A
+// child (claim non-nil) controls only requests of its own lane. A caller
+// without a child capability acts for the parent and controls every request:
+// child Pi processes send their capability only on exec_bash itself, so their
+// own cancel requests arrive without it.
+func (e *execCancellationEntry) controllableBy(claim *childCapabilityClaim) bool {
+	if claim == nil {
+		return true
 	}
-	e.mu.Lock()
-	e.ownerLane = laneID
-	e.mu.Unlock()
-}
-
-func (e *execCancellationEntry) ownedByLane(laneID string) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.ownerLane != "" && e.ownerLane == laneID
+	return e.ownerLane != "" && e.ownerLane == claim.laneID
 }
 
 func (e *execCancellationEntry) setCommandID(commandID string) {
@@ -525,15 +525,17 @@ func (a *App) registerExecCancellation(
 	sessionID, requestID string,
 	cancel context.CancelFunc,
 ) bool {
-	return a.registerExecRequest(sessionID, requestID, cancel, false) != nil
+	return a.registerExecRequest(sessionID, requestID, cancel, false, "") != nil
 }
 
-// registerExecRequest publishes a request_id for cancellation. It returns nil
-// when the identity is already active.
+// registerExecRequest publishes a request_id for cancellation and signals,
+// owned by ownerLane (empty for the parent). It returns nil when the identity
+// is already active.
 func (a *App) registerExecRequest(
 	sessionID, requestID string,
 	cancel context.CancelFunc,
 	background bool,
+	ownerLane string,
 ) *execCancellationEntry {
 	if a == nil || cancel == nil {
 		return nil
@@ -551,6 +553,7 @@ func (a *App) registerExecRequest(
 		sessionID:  sessionID,
 		cancel:     cancel,
 		background: background,
+		ownerLane:  ownerLane,
 		done:       make(chan struct{}),
 	}
 	a.execCancellations[key] = entry
@@ -576,10 +579,10 @@ func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
 		writeToolError(w, http.StatusBadRequest, "requestID must be a canonical UUID")
 		return
 	}
-	key := execCancellationKey(sessionID, requestID)
-	a.execCancellationMu.Lock()
-	entry := a.execCancellations[key]
-	a.execCancellationMu.Unlock()
+	entry, ok := a.controllableExecRequest(w, r, sessionID, requestID)
+	if !ok {
+		return
+	}
 	if entry != nil {
 		entry.cancel()
 	}
@@ -588,6 +591,35 @@ func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
 		http.StatusAccepted,
 		map[string]any{"cancelled": entry != nil, "request_id": requestID},
 	)
+}
+
+// controllableExecRequest authenticates an optional child capability and
+// returns the active request the caller may cancel or signal. A request the
+// caller may not control is reported as nil, exactly like an unknown one. It
+// writes the error response and returns false for an invalid capability.
+func (a *App) controllableExecRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	sessionID, requestID string,
+) (*execCancellationEntry, bool) {
+	claim, capabilityErr := a.authenticateChildCapability(r.Context(), r, sessionID)
+	if capabilityErr != nil {
+		status, message := http.StatusForbidden, "child execution capability is invalid"
+		code := toolErrorChildCapabilityInvalid
+		if errors.Is(capabilityErr, errChildCapabilityRevoked) {
+			code, message = toolErrorChildCapabilityRevoked, "child execution capability is revoked"
+		}
+		writeToolDomainError(w, status, code, message, "", capabilityErr)
+		return nil, false
+	}
+	key := execCancellationKey(sessionID, requestID)
+	a.execCancellationMu.Lock()
+	entry := a.execCancellations[key]
+	a.execCancellationMu.Unlock()
+	if entry != nil && !entry.controllableBy(claim) {
+		entry = nil
+	}
+	return entry, true
 }
 
 type execSignalRequest struct {
@@ -617,25 +649,9 @@ func (a *App) signalExecBashTool(w http.ResponseWriter, r *http.Request) {
 		writeToolError(w, http.StatusBadRequest, "signal must be SIGINT or SIGTERM")
 		return
 	}
-	claim, capabilityErr := a.authenticateChildCapability(r.Context(), r, sessionID)
-	if capabilityErr != nil {
-		writeToolDomainError(
-			w,
-			http.StatusForbidden,
-			toolErrorChildCapabilityInvalid,
-			"child execution capability is invalid",
-			"",
-			capabilityErr,
-		)
+	entry, ok := a.controllableExecRequest(w, r, sessionID, requestID)
+	if !ok {
 		return
-	}
-	key := execCancellationKey(sessionID, requestID)
-	a.execCancellationMu.Lock()
-	entry := a.execCancellations[key]
-	a.execCancellationMu.Unlock()
-	if entry != nil && claim != nil && !entry.ownedByLane(claim.laneID) {
-		// A child may signal only its own requests; others look unknown to it.
-		entry = nil
 	}
 	signalled, reason := false, execSignalReasonUnknown
 	if entry != nil {

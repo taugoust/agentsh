@@ -94,7 +94,7 @@ func TestExecBashSignal_RelayingWrapperDeliversOnce(t *testing.T) {
 	}
 	defer lease.Release()
 	lease.Runtime().SetCurrentProcessPID(wrapper.Process.Pid)
-	entry := f.app.registerExecRequest(f.sess.ID, backgroundRequestB, func() {}, true)
+	entry := f.app.registerExecRequest(f.sess.ID, backgroundRequestB, func() {}, true, "")
 	if entry == nil {
 		t.Fatal("register exec request failed")
 	}

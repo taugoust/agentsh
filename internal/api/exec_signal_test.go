@@ -56,6 +56,32 @@ func (f backgroundExecFixture) sendSignal(
 	return response
 }
 
+// retryUntilStarted repeats a signal request while the command has not been
+// released yet. A command can write its readiness marker a moment before the
+// supervisor records that the pre-exec barrier released it.
+func retryUntilStarted(t *testing.T, send func() execSignalResponse) execSignalResponse {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		response := send()
+		if response.Reason != execSignalReasonNotStarted || time.Now().After(deadline) {
+			return response
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// signalRunning signals a request whose command is known to be running.
+func (f backgroundExecFixture) signalRunning(
+	t *testing.T,
+	requestID, signal string,
+) execSignalResponse {
+	t.Helper()
+	return retryUntilStarted(t, func() execSignalResponse {
+		return f.sendSignal(t, requestID, signal)
+	})
+}
+
 func awaitExecResult(
 	t *testing.T,
 	result <-chan *httptest.ResponseRecorder,
@@ -85,7 +111,7 @@ func TestExecBashSignal_ForegroundTrapCompletesWithCommandStatus(t *testing.T) {
 	result := f.postAsync(map[string]any{"command": command, "request_id": backgroundRequestA})
 	waitForBackgroundStart(t, started, result)
 
-	response := f.sendSignal(t, backgroundRequestA, "SIGINT")
+	response := f.signalRunning(t, backgroundRequestA, "SIGINT")
 	if !response.Signalled || response.Reason != "" {
 		t.Fatalf("signal response = %+v", response)
 	}
@@ -111,7 +137,7 @@ func TestExecBashSignal_BackgroundStreamTrapCompletesWithCommandStatus(t *testin
 	}
 	waitForChildLanePath(t, started)
 
-	response := f.sendSignal(t, backgroundRequestA, "SIGINT")
+	response := f.signalRunning(t, backgroundRequestA, "SIGINT")
 	if !response.Signalled {
 		t.Fatalf("signal response = %+v", response)
 	}
@@ -137,7 +163,7 @@ func TestExecBashSignal_UntrappedSIGTERMEndsCommand(t *testing.T) {
 	})
 	waitForBackgroundStart(t, started, result)
 
-	if response := f.sendSignal(t, backgroundRequestA, "SIGTERM"); !response.Signalled {
+	if response := f.signalRunning(t, backgroundRequestA, "SIGTERM"); !response.Signalled {
 		t.Fatalf("signal response = %+v", response)
 	}
 	final := awaitExecResult(t, result)
@@ -185,7 +211,7 @@ func TestExecBashSignal_UnknownFinishedAndInvalidRequests(t *testing.T) {
 
 func TestExecBashSignal_EntryRefusesBeforeStartAndAfterRelease(t *testing.T) {
 	f := newBackgroundExecFixture(t)
-	entry := f.app.registerExecRequest(f.sess.ID, backgroundRequestB, func() {}, false)
+	entry := f.app.registerExecRequest(f.sess.ID, backgroundRequestB, func() {}, false, "")
 	if entry == nil {
 		t.Fatal("register exec request failed")
 	}
@@ -225,7 +251,7 @@ func TestExecBashSignal_CancelStillKillsAfterTrappedSignal(t *testing.T) {
 	waitForBackgroundStart(t, started, result)
 	descendant := readPIDFile(t, pidFile)
 
-	if response := f.sendSignal(t, backgroundRequestA, "SIGINT"); !response.Signalled {
+	if response := f.signalRunning(t, backgroundRequestA, "SIGINT"); !response.Signalled {
 		t.Fatalf("signal response = %+v", response)
 	}
 	waitForChildLanePath(t, caught)
