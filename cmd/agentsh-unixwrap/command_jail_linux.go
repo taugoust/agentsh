@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -189,16 +188,14 @@ func runCommandJailStage(
 	}
 	args := applyArgv0Override(os.Args[2:], os.Getenv("AGENTSH_UNIXWRAP_ARGV0"))
 
-	// os/signal starts the cgo-backed signal thread on this build. Start it
-	// before installing the composition filter, which makes clone3 appear
-	// unavailable because its pointed-to flags cannot be safely inspected by
-	// cBPF.
-	// The trusted wrapper's pre-existing threads never execute payload code;
-	// the final child still inherits Landlock and seccomp from this locked
-	// thread.
-	sigCh := make(chan os.Signal, 8)
-	signal.Notify(sigCh, relayedSignals...)
-	defer signal.Stop(sigCh)
+	// The init catches the relayed signals so it survives them and can report
+	// its command's status; the relay passes on only the ones the command has
+	// not already received (see internal/signalrelay). The handler is a plain
+	// sigaction and starts no thread, so it is safe before the composition
+	// filter.
+	if err := installSignalRelay(); err != nil {
+		return 127, err
+	}
 
 	var compositionSetup *compositionSetupState
 	var mounts []mountedFilesystem
@@ -298,17 +295,9 @@ func runCommandJailStage(
 		return 127, fmt.Errorf("exec %s in command jail: %w", cmd, err)
 	}
 
-	done := make(chan struct{})
-	stopForwarding := make(chan struct{})
-	go func() {
-		defer close(done)
-		relaySignals(sigCh, child.Pid, stopForwarding)
-	}()
-
+	stopRelay := relayTo(child.Pid)
 	state, waitErr := child.Wait()
-	signal.Stop(sigCh)
-	close(stopForwarding)
-	<-done
+	stopRelay()
 	if waitErr != nil {
 		return 127, fmt.Errorf("wait jailed command: %w", waitErr)
 	}
