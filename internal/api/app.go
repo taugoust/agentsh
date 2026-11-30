@@ -596,6 +596,7 @@ func (a *App) Router() http.Handler {
 		r.Post("/sessions/{id}/tools/spawn_subagent/{requestID}/cancel", a.cancelSubagentTool)
 		r.Post("/sessions/{id}/tools/request_draft_landing_approval", a.requestDraftLandingApproval)
 		r.Post("/sessions/{id}/tools/request_guest_egress_approval", a.requestGuestEgressApproval)
+		r.Post("/sessions/{id}/tools/request_approval", a.requestApprovalTool)
 
 		r.Get("/events/search", a.searchEvents)
 
@@ -2316,6 +2317,9 @@ func (a *App) resolveApprovalLocal(id string, raw []byte) (int, map[string]any, 
 		Path:      strings.TrimSpace(req.ScopePath),
 		Rule:      strings.TrimSpace(req.ScopeRule),
 		Prefix:    req.ScopePrefix,
+	}
+	if err := a.approvals.CheckResolution("", id, scope, target); err != nil {
+		return http.StatusBadRequest, map[string]any{"error": err.Error()}, true
 	}
 	if ok := a.approvals.ResolveWithScopeTarget(id, approved, req.Reason, scope, target); !ok {
 		return 0, nil, false

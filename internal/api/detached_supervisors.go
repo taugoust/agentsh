@@ -208,6 +208,15 @@ func (a *App) exchangeDetachedRelay(ctx context.Context, relay *detachedRelay) e
 			records = append(records, record)
 		}
 	}
+	// Send a contiguous prefix that fits the supervisor's request limit; the
+	// rest follows in later exchanges.
+	records = detachedtransport.BudgetRecords(
+		records,
+		detachedtransport.RequestRecordsBudgetBytes,
+	)
+	if len(records) > 256 {
+		records = records[:256]
+	}
 	request := detachedtransport.ExchangeRequest{
 		Version:    detachedtransport.Version,
 		Identity:   relay.identity,
@@ -336,6 +345,25 @@ func (a *App) resolveDetachedControlApproval(
 	}
 	relay := candidates[0]
 	relay.mu.Lock()
+	if request, ok := relay.pending[id]; ok {
+		target := approvals.Scope{
+			Kind:      resolution.ScopeKind,
+			Key:       resolution.ScopeKey,
+			Label:     resolution.ScopeLabel,
+			Operation: resolution.ScopeOperation,
+			Path:      resolution.ScopePath,
+			Rule:      resolution.ScopeRule,
+			Prefix:    resolution.ScopePrefix,
+		}
+		if err := approvals.CheckResolutionForKind(
+			request.Kind,
+			resolution.Scope,
+			target,
+		); err != nil {
+			relay.mu.Unlock()
+			return http.StatusBadRequest, map[string]any{"error": err.Error()}, true
+		}
+	}
 	if relay.legacy {
 		supervisor := relay.supervisor
 		relay.mu.Unlock()

@@ -85,13 +85,11 @@ func (i *ResolutionInbox) Apply(
 		if i.receiptCountLocked() >= i.max {
 			return ack, fmt.Errorf("detached resolution inbox is full awaiting peer confirmation")
 		}
-		result := resolve(record)
-		if result == ResolveRejected {
-			return ack, fmt.Errorf(
-				"approval %s resolution was rejected by exact detached incarnation",
-				record.ID,
-			)
-		}
+		// A rejected resolution (for example a scoped resolution of a once-only
+		// approval sent by an older parent) can never apply. It is consumed like
+		// an already-terminal one so it cannot block later resolutions; the
+		// approval stays pending for a valid resolution.
+		_ = resolve(record)
 		cloned, err := cloneRecord(record)
 		if err != nil {
 			return ack, err
