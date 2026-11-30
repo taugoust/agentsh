@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/go-chi/chi/v5"
@@ -96,6 +98,15 @@ type resolvedToolPath struct {
 	Virtual        string
 	InWorkspace    bool
 	OutputArtifact bool
+	// Target is Real with every symlink resolved. The tools open Target and
+	// never follow a symlink while doing so.
+	Target string
+	// Identity is Target as it was when policy was checked, or nil if it did
+	// not exist then.
+	Identity os.FileInfo
+	// policyPaths are the paths that file policy is checked for: Real,
+	// Target, and Target under the unresolved workspace mount path.
+	policyPaths []string
 }
 
 func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
@@ -484,10 +495,7 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 	if rp.OutputArtifact {
 		f, info, err = s.OpenOutputArtifact(rp.Real)
 	} else {
-		f, err = os.Open(rp.Real)
-		if err == nil {
-			info, err = f.Stat()
-		}
+		f, info, err = openToolFile(rp, os.O_RDONLY, false)
 	}
 	if err != nil {
 		if rp.OutputArtifact && statusForFileError(err) == http.StatusInternalServerError {
@@ -500,7 +508,7 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 				err,
 			)
 		} else {
-			writeToolFileError(w, err, rp.Virtual)
+			writeToolOpenError(w, err, rp.Virtual)
 		}
 		return
 	}
@@ -579,13 +587,12 @@ func (a *App) writeFileTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer completeMutation()
-	if req.CreateDirs {
-		if err := os.MkdirAll(filepath.Dir(rp.Real), 0o755); err != nil {
-			writeToolFileError(w, err, rp.Virtual)
-			return
-		}
+	f, _, err := openToolFile(rp, os.O_WRONLY|os.O_CREATE, req.CreateDirs)
+	if err != nil {
+		writeToolOpenError(w, err, rp.Virtual)
+		return
 	}
-	if err := os.WriteFile(rp.Real, data, 0o644); err != nil {
+	if err := replaceToolFileContent(f, data); err != nil {
 		writeToolFileError(w, err, rp.Virtual)
 		return
 	}
@@ -632,17 +639,23 @@ func (a *App) editFileTool(w http.ResponseWriter, r *http.Request) {
 		writeToolErrorWithPath(w, code, err.Error(), req.Path)
 		return
 	}
-	if code, err := a.enforceToolFilePolicy(
+	if code, err := a.enforceToolPathPolicy(
 		toolOriginContext(r.Context(), s, req.Cwd),
 		s,
 		"write",
-		rp.Real,
+		rp,
 		req.Actor,
 	); err != nil {
 		writeToolErrorWithPath(w, code, err.Error(), rp.Virtual)
 		return
 	}
-	data, err := os.ReadFile(rp.Real)
+	src, srcInfo, err := openToolFile(rp, os.O_RDONLY, false)
+	if err != nil {
+		writeToolOpenError(w, err, rp.Virtual)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(src, maxToolFileBytes+1))
+	_ = src.Close()
 	if err != nil {
 		writeToolFileError(w, err, rp.Virtual)
 		return
@@ -709,7 +722,14 @@ func (a *App) editFileTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer completeMutation()
-	if err := os.WriteFile(rp.Real, newData, 0o644); err != nil {
+	// Write only the file that was read. If it was replaced, the open fails.
+	rp.Identity = srcInfo
+	dst, _, err := openToolFile(rp, os.O_WRONLY, false)
+	if err != nil {
+		writeToolOpenError(w, err, rp.Virtual)
+		return
+	}
+	if err := replaceToolFileContent(dst, newData); err != nil {
 		writeToolFileError(w, err, rp.Virtual)
 		return
 	}
@@ -770,20 +790,19 @@ func (a *App) prepareWriteFileTool(
 	if err != nil {
 		return resolvedToolPath{}, nil, http.StatusBadRequest, err
 	}
-	if rp.InWorkspace {
-		if err := ensureToolPathNoSymlinkEscape(rp.Real, s.WorkspaceMountPath()); err != nil {
-			return resolvedToolPath{}, nil, http.StatusBadRequest, err
-		}
+	rp, code, err := resolveToolFileTarget(s, rp)
+	if err != nil {
+		return resolvedToolPath{}, nil, code, err
 	}
 	policyOperation := operation
-	if _, statErr := os.Stat(rp.Real); os.IsNotExist(statErr) {
+	if rp.Identity == nil {
 		policyOperation = "create"
 	}
-	if code, err := a.enforceToolFilePolicy(
+	if code, err := a.enforceToolPathPolicy(
 		toolOriginContext(ctx, s, req.Cwd),
 		s,
 		policyOperation,
-		rp.Real,
+		rp,
 		req.Actor,
 	); err != nil {
 		return resolvedToolPath{}, nil, code, err
@@ -813,7 +832,7 @@ func (a *App) prepareWriteFileTool(
 		)
 	}
 	if !req.CreateDirs {
-		if _, err := os.Stat(filepath.Dir(rp.Real)); err != nil {
+		if _, err := os.Stat(filepath.Dir(rp.Target)); err != nil {
 			return resolvedToolPath{}, nil, statusForFileError(err), err
 		}
 	}
@@ -847,16 +866,60 @@ func (a *App) resolveToolFileRequest(
 	if err != nil {
 		return nil, resolvedToolPath{}, http.StatusBadRequest, err
 	}
-	if rp.InWorkspace {
-		if err := ensureToolPathNoSymlinkEscape(rp.Real, s.WorkspaceMountPath()); err != nil {
-			return nil, resolvedToolPath{}, http.StatusBadRequest, err
-		}
+	rp, code, err := resolveToolFileTarget(s, rp)
+	if err != nil {
+		return nil, resolvedToolPath{}, code, err
 	}
 	policyCtx := toolOriginContext(ctx, s, reqCwd)
-	if code, err := a.enforceToolFilePolicy(policyCtx, s, operation, rp.Real, actor); err != nil {
+	if code, err := a.enforceToolPathPolicy(policyCtx, s, operation, rp, actor); err != nil {
 		return nil, resolvedToolPath{}, code, err
 	}
 	return s, rp, http.StatusOK, nil
+}
+
+// resolveToolFileTarget resolves the symlinks in rp.Real and records the
+// target's identity. A workspace path whose target leaves the workspace mount
+// is rejected.
+func resolveToolFileTarget(
+	s *session.Session,
+	rp resolvedToolPath,
+) (resolvedToolPath, int, error) {
+	target, err := resolveToolTarget(rp.Real)
+	if err != nil {
+		return rp, statusForFileError(err), fmt.Errorf("resolve path: %w", err)
+	}
+	rp.Target = target
+	rp.policyPaths = appendToolPolicyPath([]string{rp.Real}, target)
+	if rp.InWorkspace {
+		root := filepath.Clean(s.WorkspaceMountPath())
+		rootResolved, err := resolveToolTarget(root)
+		if err != nil {
+			if !os.IsPermission(err) {
+				return rp, http.StatusBadRequest, fmt.Errorf("resolve workspace mount: %w", err)
+			}
+			rootResolved = root
+		}
+		if !session.IsRealPathUnder(target, rootResolved) {
+			return rp, http.StatusBadRequest, errors.New("path symlink escapes workspace mount")
+		}
+		// Rules may name the workspace by its unresolved mount path.
+		if rel, err := filepath.Rel(rootResolved, target); err == nil {
+			rp.policyPaths = appendToolPolicyPath(rp.policyPaths, filepath.Join(root, rel))
+		}
+	}
+	if info, err := os.Lstat(target); err == nil {
+		rp.Identity = info
+	}
+	return rp, http.StatusOK, nil
+}
+
+func appendToolPolicyPath(paths []string, path string) []string {
+	for _, p := range paths {
+		if p == path {
+			return paths
+		}
+	}
+	return append(paths, path)
 }
 
 func resolveToolPath(s *session.Session, reqPath, reqCwd string) (resolvedToolPath, error) {
@@ -934,102 +997,118 @@ func resolveToolPath(s *session.Session, reqPath, reqCwd string) (resolvedToolPa
 	}, nil
 }
 
-func ensureToolPathNoSymlinkEscape(realPath, root string) error {
-	rootClean := filepath.Clean(root)
-	rootResolved, err := filepath.EvalSymlinks(rootClean)
-	if err != nil {
-		if !os.IsPermission(err) {
-			return fmt.Errorf("resolve workspace mount: %w", err)
-		}
-		rootResolved = rootClean
-	}
-	checkPath := realPath
-	if _, err := os.Lstat(checkPath); err != nil {
-		checkPath = filepath.Dir(checkPath)
-	}
-	for {
-		resolved, err := filepath.EvalSymlinks(checkPath)
-		if err == nil {
-			resolved = filepath.Clean(resolved)
-			if !session.IsRealPathUnder(resolved, rootResolved) {
-				return errors.New("path symlink escapes workspace mount")
-			}
-			return nil
-		}
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("resolve path: %w", err)
-		}
-		parent := filepath.Dir(checkPath)
-		if parent == checkPath || !session.IsRealPathUnder(parent, rootClean) {
-			return nil
-		}
-		checkPath = parent
-	}
-}
-
+// enforceToolFilePolicy checks file policy for a single path.
 func (a *App) enforceToolFilePolicy(
 	ctx context.Context,
 	s *session.Session,
-	operation, virtualPath string,
+	operation, path string,
+	actor piToolActor,
+) (int, error) {
+	return a.enforceFilePolicyPaths(ctx, s, operation, []string{path}, path, actor)
+}
+
+// enforceToolPathPolicy checks file policy for the given path of a tool
+// request and for the symlink target it resolves to.
+func (a *App) enforceToolPathPolicy(
+	ctx context.Context,
+	s *session.Session,
+	operation string,
+	rp resolvedToolPath,
+	actor piToolActor,
+) (int, error) {
+	paths := rp.policyPaths
+	if len(paths) == 0 {
+		paths = []string{rp.Real}
+	}
+	target := rp.Target
+	if target == "" {
+		target = rp.Real
+	}
+	return a.enforceFilePolicyPaths(ctx, s, operation, paths, target, actor)
+}
+
+// enforceFilePolicyPaths checks file policy for paths that all name target,
+// and applies the strictest decision: a deny for any path wins, then an
+// approval. The approval names target, the file that is actually opened.
+func (a *App) enforceFilePolicyPaths(
+	ctx context.Context,
+	s *session.Session,
+	operation string,
+	paths []string,
+	target string,
 	actor piToolActor,
 ) (int, error) {
 	engine := a.policyEngineFor(s)
 	if engine == nil {
 		return http.StatusOK, nil
 	}
-	dec := engine.CheckFile(virtualPath, operation)
-	fields := map[string]any{"path": virtualPath, "operation": operation}
+	var approval *policy.Decision
+	for _, path := range paths {
+		dec := engine.CheckFile(path, operation)
+		extra := map[string]any{
+			"policy_decision":    string(dec.PolicyDecision),
+			"effective_decision": string(dec.EffectiveDecision),
+			"rule":               dec.Rule,
+		}
+		if path != target {
+			extra["target_path"] = target
+		}
+		a.emitToolEvent(ctx, s.ID, "tool_file_policy", operation, path, actor, extra)
+		if dec.EffectiveDecision == types.DecisionDeny {
+			return http.StatusForbidden, fmt.Errorf("operation denied by policy rule %q", dec.Rule)
+		}
+		if dec.PolicyDecision == types.DecisionApprove &&
+			dec.EffectiveDecision == types.DecisionApprove &&
+			(approval == nil || path == target) {
+			approval = &dec
+		}
+	}
+	if approval == nil {
+		return http.StatusOK, nil
+	}
+	if a.approvals == nil {
+		return http.StatusForbidden, errors.New(
+			"operation requires approval but approvals are not enabled",
+		)
+	}
+	scope, ok, scopeOptions := fileApprovalScopeOptions(operation, target, approval.Rule)
+	if !ok {
+		return http.StatusForbidden, errors.New(
+			"operation requires approval but no valid approval scope exists",
+		)
+	}
+	if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok {
+		if cached.Approved {
+			return http.StatusOK, nil
+		}
+		return http.StatusForbidden, errors.New("operation denied by scoped approval")
+	}
+	fields := map[string]any{"path": target, "operation": operation}
+	if paths[0] != target {
+		fields["requested_path"] = paths[0]
+	}
 	if actor != nil {
 		fields["actor"] = map[string]any(actor)
 	}
-	a.emitToolEvent(ctx, s.ID, "tool_file_policy", operation, virtualPath, actor, map[string]any{
-		"policy_decision":    string(dec.PolicyDecision),
-		"effective_decision": string(dec.EffectiveDecision),
-		"rule":               dec.Rule,
-	})
-	if dec.PolicyDecision == types.DecisionApprove &&
-		dec.EffectiveDecision == types.DecisionApprove {
-		if a.approvals == nil {
-			return http.StatusForbidden, errors.New(
-				"operation requires approval but approvals are not enabled",
-			)
-		}
-		scope, ok, scopeOptions := fileApprovalScopeOptions(operation, virtualPath, dec.Rule)
-		if !ok {
-			return http.StatusForbidden, errors.New(
-				"operation requires approval but no valid approval scope exists",
-			)
-		}
-		if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok {
-			if cached.Approved {
-				return http.StatusOK, nil
-			}
-			return http.StatusForbidden, errors.New("operation denied by scoped approval")
-		}
-		for k, v := range approvals.ScopeFields(scope) {
-			fields[k] = v
-		}
-		fields["scope_options"] = scopeOptions
-		res, err := a.approvals.RequestApproval(ctx, approvals.Request{
-			ID:        "approval-" + uuid.NewString(),
-			SessionID: s.ID,
-			Kind:      "file",
-			Target:    virtualPath,
-			Rule:      dec.Rule,
-			Message:   dec.Message,
-			Fields:    fields,
-			Timeout:   dec.ApprovalTimeout,
-		})
-		if err != nil {
-			return http.StatusForbidden, fmt.Errorf("approval failed: %w", err)
-		}
-		if !res.Approved {
-			return http.StatusForbidden, errors.New("operation denied by approval")
-		}
-		return http.StatusOK, nil
+	for k, v := range approvals.ScopeFields(scope) {
+		fields[k] = v
 	}
-	if dec.EffectiveDecision == types.DecisionDeny {
-		return http.StatusForbidden, fmt.Errorf("operation denied by policy rule %q", dec.Rule)
+	fields["scope_options"] = scopeOptions
+	res, err := a.approvals.RequestApproval(ctx, approvals.Request{
+		ID:        "approval-" + uuid.NewString(),
+		SessionID: s.ID,
+		Kind:      "file",
+		Target:    target,
+		Rule:      approval.Rule,
+		Message:   approval.Message,
+		Fields:    fields,
+		Timeout:   approval.ApprovalTimeout,
+	})
+	if err != nil {
+		return http.StatusForbidden, fmt.Errorf("approval failed: %w", err)
+	}
+	if !res.Approved {
+		return http.StatusForbidden, errors.New("operation denied by approval")
 	}
 	return http.StatusOK, nil
 }
@@ -1167,6 +1246,37 @@ func writeToolFileError(w http.ResponseWriter, err error, path string) {
 		code = toolErrorFilePermission
 	}
 	writeToolDomainError(w, status, code, err.Error(), path, err)
+}
+
+// writeToolOpenError reports an openToolFile error.
+func writeToolOpenError(w http.ResponseWriter, err error, path string) {
+	switch {
+	case errors.Is(err, errToolPathChanged):
+		writeToolDomainError(w, http.StatusConflict, toolErrorConflict, err.Error(), path, err)
+	case errors.Is(err, errToolNotRegular):
+		writeToolDomainError(
+			w,
+			http.StatusBadRequest,
+			toolErrorInvalidRequest,
+			err.Error(),
+			path,
+			err,
+		)
+	default:
+		writeToolFileError(w, err, path)
+	}
+}
+
+// replaceToolFileContent replaces the content of f with data and closes f.
+func replaceToolFileContent(f *os.File, data []byte) error {
+	err := f.Truncate(0)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func statusForFileError(err error) int {
