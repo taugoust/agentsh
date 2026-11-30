@@ -1041,12 +1041,22 @@ func TestNixDaemonStartRejectsForeignProxy(t *testing.T) {
 	}
 }
 
+// procNetTCPLine builds one /proc/net/tcp row with the fields the parser reads.
+func procNetTCPLine(local, remote, state string, uid int) string {
+	return fmt.Sprintf(
+		"   0: %s %s %s 00000000:00000000 00:00000000 00000000 %5d 0 1 1 0 100 0 0 10 0",
+		local, remote, state, uid,
+	)
+}
+
 func TestTCPListenerOwners(t *testing.T) {
-	table := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:A028 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0
-   1: 0100007F:A028 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 2 1 0000000000000000 20 4 30 10 -1
-   2: 0100007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3 1 0000000000000000 100 0 0 10 0
-`
+	header := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid"
+	table := strings.Join([]string{
+		header,
+		procNetTCPLine("0100007F:A028", "00000000:0000", "0A", 1000),
+		procNetTCPLine("0100007F:A028", "0100007F:9C40", "01", 0),
+		procNetTCPLine("0100007F:0CEA", "00000000:0000", "0A", 0),
+	}, "\n")
 	owners, err := tcpListenerOwners(
 		strings.NewReader(table),
 		netip.MustParseAddrPort("127.0.0.1:41000"),
@@ -1061,9 +1071,15 @@ func TestTCPListenerOwners(t *testing.T) {
 	if err != nil || len(owners) != 1 || owners[0] != 0 {
 		t.Fatalf("owners = %v, %v", owners, err)
 	}
-	table6 := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000000000000000000001000000:A028 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4 1 0000000000000000 100 0 0 10 0
-`
+	table6 := strings.Join([]string{
+		header,
+		procNetTCPLine(
+			"00000000000000000000000001000000:A028",
+			"00000000000000000000000000000000:0000",
+			"0A",
+			1000,
+		),
+	}, "\n")
 	owners, err = tcpListenerOwners(
 		strings.NewReader(table6),
 		netip.MustParseAddrPort("[::1]:41000"),
