@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -121,6 +122,24 @@ func bootstrapEphemeralNethelperWithSoftLease(
 	launcher, err := immutableAgentSHLauncher()
 	if err != nil {
 		return result, err
+	}
+	// Session nix daemons of dead leases must stop before their pins are
+	// reaped. Daemons of other live leases are kept. A daemon that does not
+	// stop keeps its populated cgroup, so the reaper keeps its pinned gate.
+	if systemctl, err := trustedRootExecutable("systemctl"); err == nil {
+		sweepCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		stopped, err := nethelper.SweepNixDaemonUnits(sweepCtx, systemctl, uid, "")
+		cancel()
+		if stopped > 0 {
+			fmt.Fprintf(
+				os.Stderr,
+				"agentsh nethelper stopped %d stale session nix daemons\n",
+				stopped,
+			)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "agentsh nethelper: stop stale session nix daemons: %v\n", err)
+		}
 	}
 	if _, err := reapStaleEphemeralLeases(uid, leaseID); err != nil {
 		return result, fmt.Errorf("reap stale temporary nethelper leases: %w", err)
@@ -597,6 +616,9 @@ func ephemeralSystemdRunArgsWithSoftLease(
 		"--ephemeral-unit", paths.UnitName,
 		"--ephemeral-created-at", startedAt.Format(time.RFC3339),
 		"--ephemeral-hard-expiry", startedAt.Add(runtimeLimit).Format(time.RFC3339),
+		// The helper resolves the host's own nix-daemon from root-managed
+		// profiles. Without one it serves without session daemons.
+		"--nix-daemon", nethelper.HostNixDaemon,
 	)
 	if softLease > 0 {
 		args = append(args, "--ephemeral-soft-lease", softLease.String())

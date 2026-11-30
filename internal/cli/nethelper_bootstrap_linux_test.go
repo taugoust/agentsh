@@ -45,6 +45,7 @@ func TestEphemeralSystemdRunArgsAreFixedAndSecretFree(t *testing.T) {
 		startedAt.Format(time.RFC3339),
 		"--ephemeral-hard-expiry",
 		startedAt.Add(nethelper.MaximumBootstrapRuntime).Format(time.RFC3339),
+		"--nix-daemon\n" + nethelper.HostNixDaemon,
 	} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("systemd-run args missing %q:\n%s", required, joined)

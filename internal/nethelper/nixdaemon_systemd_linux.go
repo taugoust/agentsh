@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -74,6 +75,10 @@ func systemdRunArgs(spec nixDaemonUnitSpec) []string {
 		"--property=IPAddressDeny=any",
 		"--property=IPAddressAllow=localhost",
 	}
+	if len(spec.SocketStartPre) > 0 {
+		args = append(args,
+			"--socket-property=ExecStartPre="+strings.Join(spec.SocketStartPre, " "))
+	}
 	if len(spec.SocketStopPost) > 0 {
 		args = append(args,
 			"--socket-property=ExecStopPost=-"+strings.Join(spec.SocketStopPost, " "))
@@ -82,6 +87,12 @@ func systemdRunArgs(spec nixDaemonUnitSpec) []string {
 		args = append(args,
 			"--property=PartOf="+spec.PartOf,
 			"--socket-property=PartOf="+spec.PartOf,
+		)
+	}
+	if spec.BindsTo != "" {
+		args = append(args,
+			"--property=BindsTo="+spec.BindsTo,
+			"--socket-property=BindsTo="+spec.BindsTo,
 		)
 	}
 	args = append(args, "--")
@@ -162,6 +173,49 @@ func (u systemdNixDaemonUnits) List(ctx context.Context, pattern string) ([]stri
 		return nil, err
 	}
 	return parseNixDaemonUnitList(out), nil
+}
+
+func (u systemdNixDaemonUnits) Owner(ctx context.Context, base string) (string, error) {
+	out, err := u.run(ctx, u.systemctl,
+		"show", "--no-pager", "--property=BindsTo", "--property=PartOf",
+		base+".service", base+".socket",
+	)
+	if err != nil {
+		return "", err
+	}
+	return parseNixDaemonOwner(out), nil
+}
+
+// parseNixDaemonOwner returns the first helper service named by BindsTo or
+// PartOf in systemctl show output for a daemon's units.
+func parseNixDaemonOwner(out []byte) string {
+	for _, key := range []string{"BindsTo", "PartOf"} {
+		for _, line := range strings.Split(string(out), "\n") {
+			value, ok := strings.CutPrefix(strings.TrimSpace(line), key+"=")
+			if !ok {
+				continue
+			}
+			for _, unit := range strings.Fields(value) {
+				if strings.HasSuffix(unit, ".service") {
+					return unit
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (u systemdNixDaemonUnits) Active(ctx context.Context, unit string) (bool, error) {
+	out, err := u.run(ctx, u.systemctl, "show", "--no-pager", "--property=ActiveState", unit)
+	if err != nil {
+		return false, err
+	}
+	switch parseSystemdProperties(out)["ActiveState"] {
+	case "active", "activating", "reloading":
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 func parseNixDaemonUnitList(out []byte) []string {
@@ -404,28 +458,138 @@ func ExecNixDaemon(opts NixDaemonExecOptions) error {
 	return syscall.Exec(opts.NixDaemonPath, []string{"nix-daemon", "--daemon"}, env)
 }
 
+// nixDaemonSocketLayout checks the fixed <socketDir>/<uid>/<session key>/socket
+// layout and returns the clean socket dir and the uid and key components.
+func nixDaemonSocketLayout(socketDir, socketPath string) (string, string, string, error) {
+	socketDir = filepath.Clean(strings.TrimSpace(socketDir))
+	socketPath = strings.TrimSpace(socketPath)
+	if !filepath.IsAbs(socketDir) || socketDir == "/" {
+		return "", "", "", fmt.Errorf("socket dir must be absolute and not /")
+	}
+	if filepath.Clean(socketPath) != socketPath {
+		return "", "", "", fmt.Errorf("socket path %q must be clean", socketPath)
+	}
+	rel, err := filepath.Rel(socketDir, socketPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) != 3 || parts[2] != "socket" {
+		return "", "", "", fmt.Errorf(
+			"%s is not a session nix daemon socket below %s",
+			socketPath,
+			socketDir,
+		)
+	}
+	if _, err := strconv.ParseUint(parts[0], 10, 32); err != nil {
+		return "", "", "", fmt.Errorf("%s has no uid component", socketPath)
+	}
+	if len(parts[1]) != 32 || strings.Trim(parts[1], "0123456789abcdef") != "" {
+		return "", "", "", fmt.Errorf("%s has no session key component", socketPath)
+	}
+	return socketDir, parts[0], parts[1], nil
+}
+
+// PrepareNixDaemonSocketDir runs as root in ExecStartPre of a daemon's socket
+// unit, before systemd creates the socket. It creates <socketDir>, <uid> and
+// the session directory with mode 0755 where they are missing, and checks
+// that every directory from / down to the session directory is a real
+// directory owned by root that no other user can write. The walk uses
+// O_NOFOLLOW at every step, so a symlink anywhere on the path is refused.
+// Once the check passes, only root can change the path, so systemd's own
+// lookup when it binds the socket resolves to the same directories. No NixOS
+// tmpfiles rule is needed.
+func PrepareNixDaemonSocketDir(socketDir, socketPath string) error {
+	return prepareNixDaemonSocketDir("/", socketDir, socketPath, 0)
+}
+
+// prepareNixDaemonSocketDir walks from top, which must be an ancestor of
+// socketDir. Production uses / and root. Tests use a private directory and
+// their own uid.
+func prepareNixDaemonSocketDir(top, socketDir, socketPath string, owner uint32) error {
+	socketDir, uidPart, keyPart, err := nixDaemonSocketLayout(socketDir, socketPath)
+	if err != nil {
+		return err
+	}
+	top = filepath.Clean(top)
+	rel, err := filepath.Rel(top, socketDir)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("socket dir %s is not below %s", socketDir, top)
+	}
+	names := append(strings.Split(rel, string(filepath.Separator)), uidPart, keyPart)
+	// The socket dir itself and the two per-session levels may be created.
+	// Its parents must already exist.
+	createFrom := len(names) - 3
+
+	fd, err := unix.Open(top, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", top, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := checkNixDaemonSocketDirFD(fd, top, owner); err != nil {
+		return err
+	}
+	path := top
+	for i, name := range names {
+		path = filepath.Join(path, name)
+		created := false
+		if i >= createFrom {
+			switch err := unix.Mkdirat(fd, name, 0o755); {
+			case err == nil:
+				created = true
+			case errors.Is(err, unix.EEXIST):
+			default:
+				return fmt.Errorf("create %s: %w", path, err)
+			}
+		}
+		next, err := unix.Openat(
+			fd,
+			name,
+			unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+			0,
+		)
+		if err != nil {
+			return fmt.Errorf("open %s without following symlinks: %w", path, err)
+		}
+		_ = unix.Close(fd)
+		fd = next
+		if created {
+			// The umask may have cleared the bits other users need to reach
+			// their socket.
+			if err := unix.Fchmod(fd, 0o755); err != nil {
+				return fmt.Errorf("chmod %s: %w", path, err)
+			}
+		}
+		if err := checkNixDaemonSocketDirFD(fd, path, owner); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkNixDaemonSocketDirFD(fd int, path string, owner uint32) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != owner || st.Mode&0o022 != 0 {
+		return fmt.Errorf(
+			"nix daemon socket directory %s must be a directory owned by uid %d "+
+				"that only its owner can write (mode %#o, uid %d)",
+			path, owner, st.Mode&0o7777, st.Uid,
+		)
+	}
+	return nil
+}
+
 // RemoveNixDaemonSocketDir removes the per-session directory of a daemon
 // socket after systemd removed the socket. It only touches directories of the
 // fixed <socketDir>/<uid>/<session key>/socket layout and never recurses.
 func RemoveNixDaemonSocketDir(socketDir, socketPath string) error {
-	socketDir = filepath.Clean(strings.TrimSpace(socketDir))
-	socketPath = filepath.Clean(strings.TrimSpace(socketPath))
-	if !filepath.IsAbs(socketDir) || socketDir == "/" {
-		return fmt.Errorf("socket dir must be absolute and not /")
-	}
-	rel, err := filepath.Rel(socketDir, socketPath)
-	if err != nil {
+	socketPath = strings.TrimSpace(socketPath)
+	if _, _, _, err := nixDaemonSocketLayout(socketDir, socketPath); err != nil {
 		return err
-	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) != 3 || parts[2] != "socket" {
-		return fmt.Errorf("%s is not a session nix daemon socket below %s", socketPath, socketDir)
-	}
-	if _, err := strconv.ParseUint(parts[0], 10, 32); err != nil {
-		return fmt.Errorf("%s has no uid component", socketPath)
-	}
-	if len(parts[1]) != 32 || strings.Trim(parts[1], "0123456789abcdef") != "" {
-		return fmt.Errorf("%s has no session key component", socketPath)
 	}
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		return err

@@ -32,6 +32,7 @@ func newNethelperCmd() *cobra.Command {
 	cmd.AddCommand(newNethelperReleaseCmd())
 	cmd.AddCommand(newNethelperCleanupPinsCmd())
 	cmd.AddCommand(newNethelperNixDaemonExecCmd())
+	cmd.AddCommand(newNethelperNixDaemonPrepareCmd())
 	cmd.AddCommand(newNethelperNixDaemonCleanupCmd())
 	return cmd
 }
@@ -108,6 +109,7 @@ func newNethelperCapabilitiesCmd() *cobra.Command {
 				"bootstrap_schema_version": nethelper.BootstrapSchemaVersion,
 				"bootstrap_runtime":        true,
 				"composition_runtime":      "lease-scoped-root-v1",
+				"nix_daemon":               "lease-scoped-host-v1",
 				"bootstrap_default_runtime_seconds": int64(
 					nethelper.DefaultBootstrapRuntime / time.Second,
 				),
@@ -241,12 +243,19 @@ func newNethelperServeCmd() *cobra.Command {
 				EnforceTargetUID: true,
 			}
 			nixDaemonPath = strings.TrimSpace(nixDaemonPath)
+			// A leased helper's daemons are bound to its lease unit. The
+			// persistent helper's daemons are part of its service.
+			helperUnit := nethelper.HelperServiceUnit()
+			if ephemeralLease != "" {
+				helperUnit = ephemeralUnit
+			}
 			if nixDaemonPath != "" {
 				// Daemon cgroups must be empty before their stale pins can go.
 				if err := sweepNethelperNixDaemons(
 					ctx,
 					cmd.ErrOrStderr(),
 					uint32(expectedUID),
+					helperUnit,
 				); err != nil {
 					return err
 				}
@@ -276,9 +285,13 @@ func newNethelperServeCmd() *cobra.Command {
 			server := nethelper.NewServer(kernelBackend, authorizer)
 			if nixDaemonPath != "" {
 				manager, err := newNethelperNixDaemonManager(
-					nixDaemonPath,
-					nixDaemonSocketDir,
-					uint32(expectedUID),
+					nethelperNixDaemonOptions{
+						Path:         nixDaemonPath,
+						SocketDir:    nixDaemonSocketDir,
+						UID:          uint32(expectedUID),
+						HelperUnit:   helperUnit,
+						BindToHelper: ephemeralLease != "",
+					},
 					authorizer,
 					kernelBackend,
 				)
@@ -398,7 +411,8 @@ func newNethelperServeCmd() *cobra.Command {
 			"Bootstrap hard expiry (RFC3339)")
 	cmd.Flags().
 		StringVar(&nixDaemonPath, "nix-daemon", "",
-			"Immutable nix-daemon executable for per-session daemons (empty disables them)")
+			"Immutable nix-daemon executable for per-session daemons, \"host\" for the "+
+				"host's root-managed nix-daemon (empty disables them)")
 	cmd.Flags().
 		StringVar(&nixDaemonSocketDir, "nix-daemon-socket-dir", nethelper.DefaultNixDaemonSocketDir,
 			"Root-owned directory for per-session nix daemon sockets")

@@ -25,6 +25,10 @@ type NixDaemonManagerOptions struct {
 	// NixDaemonPath is the nix-daemon executable. It must be an immutable,
 	// root-owned Nix store file.
 	NixDaemonPath string
+	// ResolveNixDaemon, when set, picks the executable again for every daemon
+	// and replaces NixDaemonPath. A failure means no daemon. Leased helpers use
+	// it to follow the host's own nix across system switches.
+	ResolveNixDaemon func() (string, error)
 	// SocketDir is the root-owned directory for per-session sockets.
 	SocketDir string
 	// Launcher is the immutable agentsh executable that runs the gate wrapper
@@ -36,6 +40,10 @@ type NixDaemonManagerOptions struct {
 	// HelperUnit, when set, makes daemon units PartOf the helper's own unit, so
 	// stopping or restarting the helper stops them too.
 	HelperUnit string
+	// BindToHelper also makes daemon units BindsTo the helper unit, so they
+	// stop whenever the helper unit becomes inactive, including when the
+	// helper is killed. Leased helpers set it because nothing restarts them.
+	BindToHelper bool
 	// TargetUID is the only user whose supervisors may start daemons.
 	TargetUID uint32
 	// GateTimeout bounds how long the wrapper waits for the helper to attach
@@ -51,7 +59,12 @@ type nixDaemonUnitSpec struct {
 	SocketUID   uint32
 	SocketGID   uint32
 	PartOf      string
-	ExecStart   []string
+	// BindsTo is the helper unit the daemon units must not outlive.
+	BindsTo   string
+	ExecStart []string
+	// SocketStartPre runs as root before systemd creates the socket. It
+	// creates and checks the socket's parent directories.
+	SocketStartPre []string
 	// SocketStopPost runs after systemd removed the socket file. It removes
 	// the per-session socket directory.
 	SocketStopPost []string
@@ -72,6 +85,11 @@ type nixDaemonUnits interface {
 	Stop(ctx context.Context, base string) error
 	// List returns the unit bases matching a glob pattern.
 	List(ctx context.Context, pattern string) ([]string, error)
+	// Owner returns the helper unit a daemon unit is bound to or part of, or
+	// "" when it names none.
+	Owner(ctx context.Context, base string) (string, error)
+	// Active reports whether a unit is active, activating or reloading.
+	Active(ctx context.Context, unit string) (bool, error)
 }
 
 // nixDaemonKernel attaches the built-in eBPF gate. KernelBackend implements it.
@@ -268,6 +286,9 @@ func (o NixDaemonManagerOptions) validate() error {
 		(!filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/") {
 		return fmt.Errorf("nix daemon socket dir must be an absolute, clean, non-root path")
 	}
+	if o.BindToHelper && !strings.HasSuffix(o.HelperUnit, ".service") {
+		return fmt.Errorf("binding nix daemons to the helper needs the helper's service unit")
+	}
 	return nil
 }
 
@@ -283,15 +304,29 @@ func defaultNixDaemonOwnerAlive(owner *nixDaemonOwner) bool {
 	return owner.Identity.alive()
 }
 
-// SweepNixDaemonUnits stops every daemon unit left by an earlier helper
-// incarnation for uid. Call it before serving and before reaping stale pins,
-// so no daemon cgroup loses its gate while it still has processes.
-func SweepNixDaemonUnits(ctx context.Context, systemctl string, uid uint32) (int, error) {
+// SweepNixDaemonUnits stops the daemon units for uid that no live helper
+// owns: units of an earlier incarnation of self, units without an owner, and
+// units whose owning helper unit is no longer active. Units of another active
+// helper, such as a concurrent lease of the same user, are kept. self is the
+// calling helper's unit, or "" when the caller is not a helper. Call it
+// before serving and before reaping stale pins, so no daemon cgroup loses its
+// gate while it still has processes.
+func SweepNixDaemonUnits(
+	ctx context.Context,
+	systemctl string,
+	uid uint32,
+	self string,
+) (int, error) {
 	units := systemdNixDaemonUnits{systemctl: systemctl}
-	return sweepNixDaemonUnits(ctx, units, uid)
+	return sweepNixDaemonUnits(ctx, units, uid, self)
 }
 
-func sweepNixDaemonUnits(ctx context.Context, units nixDaemonUnits, uid uint32) (int, error) {
+func sweepNixDaemonUnits(
+	ctx context.Context,
+	units nixDaemonUnits,
+	uid uint32,
+	self string,
+) (int, error) {
 	bases, err := units.List(ctx, nixDaemonUnitPattern(uid))
 	if err != nil {
 		return 0, err
@@ -299,6 +334,12 @@ func sweepNixDaemonUnits(ctx context.Context, units nixDaemonUnits, uid uint32) 
 	var errs error
 	stopped := 0
 	for _, base := range bases {
+		if owner, err := units.Owner(ctx, base); err == nil && owner != "" && owner != self {
+			// An unknown owner state counts as dead, so the unit is stopped.
+			if active, err := units.Active(ctx, owner); err == nil && active {
+				continue
+			}
+		}
 		if err := units.Stop(ctx, base); err != nil {
 			errs = errors.Join(errs, err)
 			continue
@@ -390,6 +431,12 @@ func (m *NixDaemonManager) launchLocked(
 	if err := m.proxyOwner(proxy, owner.UID); err != nil {
 		return nil, fmt.Errorf("session proxy endpoint: %w", err)
 	}
+	nixDaemonPath := m.opts.NixDaemonPath
+	if m.opts.ResolveNixDaemon != nil {
+		if nixDaemonPath, err = m.opts.ResolveNixDaemon(); err != nil {
+			return nil, fmt.Errorf("resolve nix-daemon: %w", err)
+		}
+	}
 	sessionID := strings.TrimSpace(req.SessionID)
 	daemonID, err := randomHex(8)
 	if err != nil {
@@ -435,10 +482,16 @@ func (m *NixDaemonManager) launchLocked(
 			"nethelper", "nix-daemon-exec",
 			"--gate", gateName,
 			"--helper-pid", strconv.Itoa(m.helperPID),
-			"--nix-daemon", m.opts.NixDaemonPath,
+			"--nix-daemon", nixDaemonPath,
 			"--proxy", proxy.String(),
 			"--socket", rec.SocketPath,
 			"--timeout", m.opts.GateTimeout.String(),
+		},
+		SocketStartPre: []string{
+			m.opts.Launcher,
+			"nethelper", "nix-daemon-prepare",
+			"--socket-dir", m.opts.SocketDir,
+			"--socket", rec.SocketPath,
 		},
 		SocketStopPost: []string{
 			m.opts.Launcher,
@@ -446,6 +499,9 @@ func (m *NixDaemonManager) launchLocked(
 			"--socket-dir", m.opts.SocketDir,
 			"--socket", rec.SocketPath,
 		},
+	}
+	if m.opts.BindToHelper {
+		spec.BindsTo = m.opts.HelperUnit
 	}
 	if err := m.units.Start(ctx, spec); err != nil {
 		return m.abortLocked(ctx, rec, fmt.Errorf("start nix daemon unit: %w", err))

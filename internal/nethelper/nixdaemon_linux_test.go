@@ -65,6 +65,18 @@ type fakeNixDaemonUnits struct {
 	nextID    uint64
 	lastSpec  nixDaemonUnitSpec
 	inspectFn func(base string) (int, string, error)
+	// owners maps a unit base to its helper unit, active to the helper units
+	// that are running.
+	owners map[string]string
+	active map[string]bool
+}
+
+func (u *fakeNixDaemonUnits) Owner(_ context.Context, base string) (string, error) {
+	return u.owners[base], nil
+}
+
+func (u *fakeNixDaemonUnits) Active(_ context.Context, unit string) (bool, error) {
+	return u.active[unit], nil
 }
 
 func (u *fakeNixDaemonUnits) Start(_ context.Context, spec nixDaemonUnitSpec) error {
@@ -634,7 +646,12 @@ func TestNixDaemonStopAllAndSweep(t *testing.T) {
 
 	f.units.running["agentsh-nixd-1000-aaaa-1"] = true
 	f.units.running["agentsh-nixd-1001-bbbb-1"] = true
-	stopped, err := sweepNixDaemonUnits(context.Background(), f.units, 1000)
+	stopped, err := sweepNixDaemonUnits(
+		context.Background(),
+		f.units,
+		1000,
+		"agentsh-nethelper-alice.service",
+	)
 	if err != nil || stopped != 1 {
 		t.Fatalf("sweep stopped %d: %v", stopped, err)
 	}

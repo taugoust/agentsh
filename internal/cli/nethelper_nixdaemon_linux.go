@@ -12,16 +12,22 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// sweepNethelperNixDaemons stops daemon units a previous helper left behind.
-// It must run before stale pins are reaped.
-func sweepNethelperNixDaemons(ctx context.Context, stderr io.Writer, uid uint32) error {
+// sweepNethelperNixDaemons stops daemon units that no live helper owns,
+// including those of an earlier incarnation of self. It must run before stale
+// pins are reaped.
+func sweepNethelperNixDaemons(
+	ctx context.Context,
+	stderr io.Writer,
+	uid uint32,
+	self string,
+) error {
 	systemctl, err := trustedRootExecutable("systemctl")
 	if err != nil {
 		return fmt.Errorf("per-session nix daemons need systemctl: %w", err)
 	}
 	sweepCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	stopped, err := nethelper.SweepNixDaemonUnits(sweepCtx, systemctl, uid)
+	stopped, err := nethelper.SweepNixDaemonUnits(sweepCtx, systemctl, uid, self)
 	if stopped > 0 {
 		fmt.Fprintf(stderr, "agentsh nethelper stopped %d stale session nix daemons\n", stopped)
 	}
@@ -31,15 +37,37 @@ func sweepNethelperNixDaemons(ctx context.Context, stderr io.Writer, uid uint32)
 	return nil
 }
 
+// nethelperNixDaemonOptions are the operator-selected settings for a helper's
+// per-session daemons.
+type nethelperNixDaemonOptions struct {
+	// Path is a nix-daemon store path, or nethelper.HostNixDaemon.
+	Path      string
+	SocketDir string
+	UID       uint32
+	// HelperUnit is the helper's own service unit.
+	HelperUnit string
+	// BindToHelper stops daemons whenever the helper unit stops, also when
+	// it was killed. Leased helpers set it.
+	BindToHelper bool
+}
+
 // newNethelperNixDaemonManager validates the operator-selected binaries and
 // returns the helper's per-session nix-daemon controller.
 func newNethelperNixDaemonManager(
-	nixDaemonPath, socketDir string,
-	uid uint32,
+	opts nethelperNixDaemonOptions,
 	auth *nethelper.SupervisorAuthorizer,
 	kernel *nethelper.KernelBackend,
 ) (*nethelper.NixDaemonManager, error) {
-	if err := nethelper.ValidateTrustedExecutable(nixDaemonPath); err != nil {
+	nixDaemonPath := opts.Path
+	var resolve func() (string, error)
+	if nixDaemonPath == nethelper.HostNixDaemon {
+		resolved, err := nethelper.ResolveHostNixDaemon()
+		if err != nil {
+			return nil, fmt.Errorf("--nix-daemon host: %w", err)
+		}
+		nixDaemonPath = resolved
+		resolve = nethelper.ResolveHostNixDaemon
+	} else if err := nethelper.ValidateTrustedExecutable(nixDaemonPath); err != nil {
 		return nil, fmt.Errorf("--nix-daemon: %w", err)
 	}
 	launcher, err := immutableAgentSHLauncher()
@@ -55,13 +83,15 @@ func newNethelperNixDaemonManager(
 		return nil, err
 	}
 	return nethelper.NewNixDaemonManager(nethelper.NixDaemonManagerOptions{
-		NixDaemonPath: nixDaemonPath,
-		SocketDir:     socketDir,
-		Launcher:      launcher,
-		SystemdRun:    systemdRun,
-		Systemctl:     systemctl,
-		HelperUnit:    nethelper.HelperServiceUnit(),
-		TargetUID:     uid,
+		NixDaemonPath:    nixDaemonPath,
+		ResolveNixDaemon: resolve,
+		SocketDir:        opts.SocketDir,
+		Launcher:         launcher,
+		SystemdRun:       systemdRun,
+		Systemctl:        systemctl,
+		HelperUnit:       opts.HelperUnit,
+		BindToHelper:     opts.BindToHelper,
+		TargetUID:        opts.UID,
 	}, auth, kernel)
 }
 
@@ -86,6 +116,25 @@ func newNethelperNixDaemonExecCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.SocketPath, "socket", "", "Session daemon socket path")
 	cmd.Flags().
 		DurationVar(&opts.Timeout, "timeout", 30*time.Second, "How long to wait for the gate")
+	return cmd
+}
+
+// newNethelperNixDaemonPrepareCmd runs as ExecStartPre of a daemon's socket
+// unit and creates the root-owned socket directories.
+func newNethelperNixDaemonPrepareCmd() *cobra.Command {
+	var socketDir, socket string
+	cmd := &cobra.Command{
+		Use:    "nix-daemon-prepare",
+		Short:  "Create and check a session nix-daemon's socket directory",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return nethelper.PrepareNixDaemonSocketDir(socketDir, socket)
+		},
+	}
+	cmd.Flags().StringVar(&socketDir, "socket-dir", nethelper.DefaultNixDaemonSocketDir,
+		"Session nix daemon socket directory")
+	cmd.Flags().StringVar(&socket, "socket", "", "Session daemon socket path")
 	return cmd
 }
 
