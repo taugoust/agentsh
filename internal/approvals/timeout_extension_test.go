@@ -66,6 +66,19 @@ func TestRequestApproval_ExtendsCommandTimeoutByCommandID(t *testing.T) {
 	}
 }
 
+// A rule timeout longer than the manager default reserves the rule's wait.
+func TestRequestApproval_ExtendsCommandTimeoutByRequestWait(t *testing.T) {
+	got, calls := requestWithLookup(
+		t,
+		context.Background(),
+		Request{SessionID: "s1", CommandID: "cmd-1", Kind: "network", Timeout: time.Hour},
+		"",
+	)
+	if calls != 1 || got.extra != time.Hour {
+		t.Fatalf("lookup calls=%d got=%+v, want a one hour reservation", calls, got)
+	}
+}
+
 func TestRequestApproval_ExtendsCommandTimeoutByOriginCommandID(t *testing.T) {
 	got, calls := requestWithLookup(
 		t,

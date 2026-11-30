@@ -430,13 +430,30 @@ resource_limits:
 		resolution.Duration,
 	)
 	defer cancel()
-	approvals.ExtendCommandTimeoutForApproval(ctx, time.Hour)
+	extender := commandTimeoutController(ctx)
+
+	// A rule approval reserves its own wait, not approvals.timeout.
 	requestAndResolveApproval(t, app.approvals, context.Background(), approvals.Request{
 		SessionID: sess.ID,
 		CommandID: "cmd-1",
-		Kind:      "network",
+		Kind:      "command",
+		Timeout:   10 * time.Minute,
 	})
-	initial, deadline, _ := extenderDeadlines(commandTimeoutController(ctx))
+	initial, deadline, _ := extenderDeadlines(extender)
+	if got := deadline.Sub(initial); got != 10*time.Minute {
+		t.Fatalf("rule approval extended the command by %s, want 10m", got)
+	}
+
+	// Further approvals stop at the advertised cap.
+	for _, wait := range []time.Duration{20 * time.Minute, time.Hour} {
+		requestAndResolveApproval(t, app.approvals, context.Background(), approvals.Request{
+			SessionID: sess.ID,
+			CommandID: "cmd-1",
+			Kind:      "network",
+			Timeout:   wait,
+		})
+	}
+	initial, deadline, _ = extenderDeadlines(extender)
 	if got := deadline.Sub(initial); got != want {
 		t.Fatalf("enforced extension = %s, want the advertised %s", got, want)
 	}
