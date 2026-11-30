@@ -165,6 +165,28 @@ let
           pass_fds=(fd,), capture_output=True, text=True)
       print("NIX-RC", r.returncode, r.stdout, r.stderr)
     '';
+    # Ignores SIGTERM. Once moved into a session daemon cgroup it probes a
+    # denied host and a loopback service twice a second and logs the result.
+    "nixtest/survivor.py".text = ''
+      import signal, socket, sys, time
+      signal.signal(signal.SIGTERM, signal.SIG_IGN)
+      while "agentsh-nixd-" not in open("/proc/self/cgroup").read():
+          time.sleep(0.1)
+      while True:
+          res = []
+          for host, port in (("192.168.1.2", 80), ("127.0.0.1", 8099)):
+              s = socket.socket()
+              s.settimeout(2)
+              try:
+                  s.connect((host, port))
+                  res.append(f"CONNECTED {host}:{port}")
+              except OSError as e:
+                  res.append(f"REFUSED {host}:{port} {e.errno}")
+              s.close()
+          with open(sys.argv[1], "a") as f:
+              f.write(" ".join(res) + "\n")
+          time.sleep(0.5)
+    '';
     "nixtest/trivial.nix".text = ''
       { seed }:
       derivation {
@@ -651,44 +673,64 @@ pkgs.testers.runNixOSTest {
     C = bootstrap()
     s2 = start_session(C)
 
-    with subtest("SIGKILL of the leased helper leaves no unrestricted daemon"):
+    with subtest("SIGKILL of the leased helper leaves the daemon cgroup gated until it is empty"):
         SOCK2 = session_socket(s2)
         units = active_daemon_units()
         assert len(units) == 1, units
         UNIT2 = units[0]
         DPID2, CG2 = unit_info(UNIT2)
-        assert_gated(CG2, C)
+        CGID2 = assert_gated(CG2, C)
         assert_daemon_answers(SOCK2, "before-helper-kill")
+        # A process in the daemon cgroup that ignores SIGTERM. It keeps the
+        # cgroup populated for the unit's TimeoutStopSec=10s after the helper
+        # dies and keeps probing a denied host and a loopback service.
+        spid = int(agent.succeed(
+            "setsid python3 /etc/nixtest/survivor.py /tmp/survivor.log </dev/null >/dev/null 2>&1 & echo $!").strip())
+        agent.succeed(f"echo {spid} > {CG2}/cgroup.procs")
+        agent.wait_until_succeeds("grep -q REFUSED /tmp/survivor.log", timeout=30)
         HPID = int(agent.succeed(f"systemctl show -p MainPID --value {C['unit']}").strip())
         agent.succeed(f"kill -KILL {HPID}")
-        # Whatever is still answering on the socket stays restricted.
-        rc, out = direct_fod_as_alice(SOCK2, URL, GOOD, "after-helper-kill")
-        assert rc != 0 and "FETCHED-BODY: ${secret}" not in out, out
-        agent.wait_until_fails(f"systemctl is-active {C['unit']}", timeout=60)
-        # The daemon units are bound to the lease unit and stop with it.
-        assert_daemon_gone(UNIT2, DPID2, SOCK2)
-        assert active_daemon_units() == [], active_daemon_units()
-        stop_session(s2)
+        agent.wait_until_fails(f"systemctl is-active {C['unit']}", timeout=10)
+        killed_at = len(agent.succeed("cat /tmp/survivor.log").splitlines())
+        # The lease unit is inactive and its daemon units are stopping. The
+        # cgroup still has a process, and its gate and pins are still there.
+        agent.succeed(f"kill -0 {spid} && grep -qx 'populated 1' {CG2}/cgroup.events")
+        assert_gated(CG2, C)
+        agent.wait_until_succeeds(f"test $(wc -l < /tmp/survivor.log) -gt {killed_at}", timeout=6)
+        probes = agent.succeed("cat /tmp/survivor.log")
+        print("survivor:", probes)
+        assert "CONNECTED" not in probes, probes
+        after = probes.splitlines()[killed_at:]
+        # The daemon unit's own firewall allows loopback, so only the pinned
+        # AgentSH gate can refuse 127.0.0.1:8099 (EPERM).
+        assert after and all(l.endswith("REFUSED 127.0.0.1:8099 1") and "REFUSED 192.168.1.2:80 " in l
+                             for l in after), after
+        agent.succeed(f"kill -0 {spid} && test -d {CG2}")
+        C_PINS = agent.succeed(f"find {C['pin_lease_dir']} -type d -name 'cgroup-*'").split()
+        print("pins of the killed lease:", C_PINS)
+        assert any(p.endswith(f"cgroup-{CGID2:x}") for p in C_PINS), C_PINS
 
-    with subtest("the next lease sweeps daemons and pins of dead leases"):
-        # A leftover daemon unit of the killed lease, as after a stop that
-        # systemd could not finish.
-        orphan = "agentsh-nixd-1000-" + "0" * 32 + "-" + "1" * 16
-        agent.succeed(f"systemd-run --unit {orphan} --property=PartOf={C['unit']} --property=KillMode=control-group "
-                      "/run/current-system/sw/bin/sleep 600")
-        agent.succeed(f"systemctl is-active {orphan}.service")
+    with subtest("the next lease stops the gated leftover before it reaps its pins"):
+        # Still inside the 10s stop window: the leftover cgroup is populated.
+        agent.succeed(f"kill -0 {spid} && test -d {CG2}")
         D = bootstrap()
         assert "stopped 1 stale session nix daemons" in D["output"], D["output"]
-        agent.fail(f"systemctl is-active {orphan}.service")
+        agent.fail(f"kill -0 {spid}")
+        agent.fail(f"kill -0 {DPID2}")
+        agent.succeed(f"test ! -e {CG2} && test ! -e {SOCK2}")
+        assert "CONNECTED" not in agent.succeed("cat /tmp/survivor.log")
+        assert active_daemon_units() == [], active_daemon_units()
+        # The gate went only after its cgroup was gone.
+        assert cgroup_pins(CGID2) == [], cgroup_pins(CGID2)
         agent.succeed(f"test ! -e /run/agentsh/nethelper/1000/{C['id']}")
-        # The killed helper could not remove the gate of its daemon. The pin
-        # tree outlives the daemon cgroup, which is gone, so no process is
-        # left behind it.
-        print(agent.succeed(
-            f"{AG} nethelper cleanup-pins --pin-root {C['pin_root']} --uid 1000 --dry-run --json 2>&1 || true"))
-        for pin in agent.succeed(f"find {C['pin_lease_dir']} -type d -name 'cgroup-*' 2>/dev/null || true").split():
-            cgid = int(pin.rsplit('cgroup-', 1)[1], 16)
-            assert agent.succeed(f"find /sys/fs/cgroup -type d -inum {cgid}").strip() == "", pin
+        # Pins of the session's other cgroups stay while those cgroups exist
+        # and the session's supervisor lives. Nothing of a removed cgroup is left.
+        left = agent.succeed(f"find {C['pin_lease_dir']} -type d -name 'cgroup-*' 2>/dev/null || true").split()
+        print("pins left of the killed lease:", left)
+        for pin in left:
+            cgid = int(pin.rsplit("cgroup-", 1)[1], 16)
+            assert agent.succeed(f"find /sys/fs/cgroup -type d -inum {cgid}").strip() != "", pin
+        stop_session(s2)
 
     with subtest("session end stops the leased daemon"):
         s3 = start_session(D)
@@ -703,6 +745,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("lease expiry stops the daemon"):
         E = bootstrap(runtime="150s")
+        # With its supervisor gone, nothing of the killed lease is left.
+        agent.succeed(f"test ! -e {C['pin_lease_dir']}")
         s4 = start_session(E)
         SOCK4 = session_socket(s4)
         UNIT4 = active_daemon_units()[0]

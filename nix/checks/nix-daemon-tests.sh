@@ -3,8 +3,8 @@
 # supervisor env/policy wiring and config).
 set -euo pipefail
 
-go test -count=1 -race ./internal/nethelper -run 'Test(NixDaemon|ParseNixDaemonUnitList|ParseNixDaemonOwner|ValidateTrustedExecutable|StartNixDaemon|StopNixDaemon|RemoveNixDaemonSocketDir|PrepareNixDaemonSocketDir|ResolveOwnedPath|TCPListenerOwners|VerifyProxyListener)'
-go test -count=1 ./internal/cli -run 'TestEphemeralSystemdRunArgs'
+go test -count=1 -race ./internal/nethelper -run 'Test(NixDaemon|ParseNixDaemonUnitList|ParseNixDaemonOwner|ValidateTrustedExecutable|StartNixDaemon|StopNixDaemon|RemoveNixDaemonSocketDir|PrepareNixDaemonSocketDir|ResolveOwnedPath|MalformedPinTree|TCPListenerOwners|VerifyProxyListener)'
+go test -count=1 ./internal/cli -run 'Test(EphemeralSystemdRunArgs|EnableNethelperNixDaemons|RemoveEmptyPinDirs)'
 go test -count=1 ./internal/api -run 'Test(SessionNixDaemonSocket|NixDaemonPolicyVar|BuildCommandEnvironmentForcesSessionNixRemote|StartSessionNixDaemon|GuardNixDaemonSockets|StopNixDaemonWithRetry|RequireNixDaemonGuard|SeccompWrapperRefusesUnmonitoredCommandsWithNixDaemon)'
 go test -count=1 ./internal/policy -run 'Test(UnixSocketGuard|CheckUnixSocketTarget)'
 go test -count=1 ./internal/netmonitor/unix -run 'TestResolveUnixSocketTarget'
