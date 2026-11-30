@@ -362,20 +362,32 @@ Request:
 ```
 
 - `kind` is `pane` or `process`.
-- `summary` is 1-500 bytes and must not be blank. It becomes the approval `message`; a single-line copy of at most 160 bytes becomes the `target`.
-- `subject` is optional. Its only keys are `tmux_socket`, `pane_id`, `pane_start`, `command`, `cwd`, `title`, `pid`, `start_token`, `cmdline` and `log_path`. Every value is a string of at most 4096 bytes.
-- `actor` is the same actor object the other tools take.
-- An unknown `kind`, a blank or oversize `summary`, an unknown subject key, or a missing, non-string or oversize subject value returns HTTP 400 with `code: "invalid_request"`.
+- `summary` is 1-500 bytes of one line: no control characters (not even newlines or tabs) and no Unicode format characters (category Cf: bidi controls, zero-width characters). It becomes the approval `message`.
+- `subject` describes exactly what Pi will adopt. Its only keys are `tmux_socket`, `pane_id`, `pane_start`, `command`, `cwd`, `title`, `pid`, `start_token`, `cmdline` and `log_path`. Every value is a string of at most 4096 bytes without control or format characters, and the whole subject is at most 8 KiB as encoded JSON (`<`, `>` and `&` count six bytes each). `pane_id` must match `^%[0-9]+$`; `pid` and `pane_start` must be decimal numbers. A `pane` approval needs `pane_id`; a `process` approval needs `pid`.
+- The `target` is built from the subject, not the summary: `pane %3 on default: nix build` (pane id, socket basename, command) or `pid 4242: sleep 60` (pid, cmdline), on one line of at most 160 bytes.
+- `actor` is optional: a flat object of at most 16 string values without control or format characters, keys of at most 64 bytes, and at most 2 KiB as encoded JSON.
+- The request body is at most 64 KiB.
+- An unknown `kind`, an invalid `summary`, `subject` or `actor`, or an oversize body returns HTTP 400 (413 for the body) with `code: "invalid_request"`.
 
 The call blocks until the approval is resolved, the normal approval timeout (`approvals.timeout`) passes or the caller goes away. It then returns HTTP 200:
 
 ```json
-{"approved": true, "approval_id": "approval-...", "reason": "operator reason"}
+{
+  "approved": true,
+  "approval_id": "approval-...",
+  "reason": "operator reason",
+  "kind": "pane",
+  "subject": {"tmux_socket": "/tmp/tmux-1000/default", "pane_id": "%3", "...": "..."}
+}
 ```
 
-`reason` is omitted when empty. A timeout returns `approved: false` with `reason: "approval timeout"`. Closing the connection cancels and removes the pending approval (HTTP 408 if anyone still reads the response). A missing session is HTTP 404; a supervisor without an approval manager returns HTTP 503.
+`kind` and `subject` are what was approved; Pi adopts exactly that subject.
 
-Child Pi processes send `X-AgentSH-Child-Capability` exactly as for `exec_bash`; a forged or revoked capability returns HTTP 403 (`child_capability_invalid` or `child_capability_revoked`). Revoking the child cancels its pending approval. The approval origin is resolved like a command approval: a child caller gets `origin.subagent_id` set to its lane (overriding any `actor.subagent_id`), so parent approval relays route it like the child's command approvals. `origin.pid` is the calling Pi process when the socket reports peer credentials.
+`reason` is omitted when empty. A timeout returns `approved: false` with `reason: "approval timeout"`. Closing the connection cancels and removes the pending approval (HTTP 408 if anyone still reads the response). A missing session is HTTP 404. Destroying or reaping the session ends its pending approvals, and the call returns HTTP 404 `session_not_found` whenever the session is gone by the time the approval ends, even if it was approved. A supervisor without an approval manager returns HTTP 503.
+
+At most 2 `pane`/`process` approvals may be pending per origin (the parent agent or one child lane) and 8 per session; more return HTTP 429 with `code: "approval_request_limited"`. They do not use the session's 10 slots for command, file and network approvals. After an operator denies one, new requests of the same kind from the same origin are refused for 30 seconds with HTTP 429 `approval_request_limited` and an error such as `a recent request of this kind was denied for this agent; retry in 28s`. Timeouts and cancellations do not start this cooldown; destroying the session clears it.
+
+Child Pi processes send `X-AgentSH-Child-Capability` exactly as for `exec_bash`; a forged or revoked capability returns HTTP 403 (`child_capability_invalid` or `child_capability_revoked`). Revoking the child cancels its pending approval. The approval origin is resolved like a command approval: a child caller gets `origin.subagent_id` and `actor.subagent_id` (in both `origin.actor` and `fields.actor`) set to its lane, overriding what the actor said, so parent approval relays route it like the child's command approvals. `origin.pid` is the calling Pi process when the socket reports peer credentials.
 
 The approval as it appears in `GET /api/v1/approvals`:
 
@@ -386,33 +398,40 @@ The approval as it appears in `GET /api/v1/approvals`:
   "expires_at": "2026-11-30T20:05:00Z",
   "session_id": "session-...",
   "kind": "pane",
-  "target": "Adopt tmux pane %3 running nix build",
+  "target": "pane %3 on default: nix build",
   "rule": "pi-request-approval",
   "message": "Adopt tmux pane %3 running nix build",
   "fields": {
     "summary": "Adopt tmux pane %3 running nix build",
     "subject": {"tmux_socket": "/tmp/tmux-1000/default", "pane_id": "%3", "...": "..."},
     "once_only": true,
-    "actor": {"kind": "tool", "tool_call_id": "call-7"},
+    "subagent_id": "lane-child-1",
+    "pid": 4242,
+    "actor": {"kind": "tool", "subagent_id": "lane-child-1", "tool_call_id": "call-7"},
     "cwd": "/home/u/project"
   },
   "origin": {
     "cwd": "/home/u/project",
     "pid": 4242,
-    "actor": {"kind": "tool", "tool_call_id": "call-7"},
+    "actor": {"kind": "tool", "subagent_id": "lane-child-1", "tool_call_id": "call-7"},
     "subagent_id": "lane-child-1",
     "tool_call_id": "call-7"
   }
 }
 ```
 
-`command_id` is absent. `fields.actor` and `fields.cwd` mirror the origin as for other approvals; `fields.cwd` is the calling process's working directory, not `subject.cwd`. `origin.processes` may list the caller's ancestry. `origin.subagent_id` is present only for child lanes (or an actor that names one).
+`command_id` is absent. `fields.actor` and `fields.cwd` mirror the origin as for other approvals; `fields.cwd` is the calling process's working directory, not `subject.cwd`. `origin.processes` may list the caller's ancestry. `origin.subagent_id` is present only for child lanes (or an actor that names one). `fields.subagent_id` (child lanes only) and `fields.pid` (the calling Pi process) record the authenticated caller in audit events. Local terminal and TOTP prompts show the subject fields and the subagent, with control and format characters shown as escapes.
 
 These kinds are once-only:
 
 - The request carries no `scope_*` fields or `scope_options`, so approval UIs offer only a one-time decision.
 - Resolve with `scope` `once` (or empty) and no `scope_*` target. Any other resolution is refused with HTTP 400 `{"error": "this approval kind accepts only scope \"once\" without a scope target"}` on `POST /api/v1/approvals/{id}` (also for approvals pending in a detached supervisor), an error from the approval UI and `InvalidArgument` over gRPC. The approval stays pending.
 - Stored session or command decisions and covering grants made for other approvals never resolve them.
+- A detached supervisor that receives a scoped resolution for one of them (for example from an older parent) consumes and skips that resolution, so later resolutions still apply; the approval stays pending.
+
+#### Approval sizes over the detached control exchange
+
+Every exchange message fits in 1 MiB, the most either end reads. A journal record is at most 128 KiB as encoded JSON: an approval whose record would be larger is denied at once with a reason naming the limit, and resolution reasons are cut to 4096 bytes. A response carries a pending snapshot of at most 448 KiB (oldest approvals first; others appear once earlier ones end) and fills the rest of an 896 KiB budget with journal records, always at least one, so its cursor always advances. A parent sends at most 768 KiB of resolution records per request. Approval actors larger than 2 KiB, from any tool, are reduced to their short scalar entries with `"truncated": true`.
 
 ### `read_file`
 
