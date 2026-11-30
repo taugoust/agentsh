@@ -83,4 +83,5 @@ in
   child-execution-lane-tests.script = ./child-execution-lane-tests.sh;
   background-exec-tests.script = ./background-exec-tests.sh;
   pi-file-tool-tests.script = ./pi-file-tool-tests.sh;
+  file-monitor-target-tests.script = ./file-monitor-target-tests.sh;
 }
