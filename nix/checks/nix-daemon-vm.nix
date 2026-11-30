@@ -50,12 +50,15 @@ let
         paths: ["''${AGENTSH_NIX_DAEMON_SOCKET:-/nonexistent}"]
         operations: [connect]
         decision: allow
-      - name: deny-host-and-other-nix-daemons
+      # As in the deployed policies before this change. AgentSH must still
+      # deny these sockets while the session has its own daemon.
+      - name: allow-host-and-other-nix-daemons
         paths:
           - "/nix/var/nix/daemon-socket/socket"
           - "/nix/var/nix/agentsh/**"
+          - "/home/alice/work/**"
         operations: [connect]
-        decision: deny
+        decision: allow
       - name: deny-system-sockets
         paths: ["/var/run/**", "/run/**"]
         operations: [connect, bind, listen, sendto]
@@ -85,6 +88,20 @@ let
           ''${builtins.storePath "${curl.bin}"}/bin/curl -sS --fail --max-time 10 $extra "$url" -o $out
           echo "FETCHED-BODY: $(cat $out)"
         ''' ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = hash;
+      }
+    '';
+    # FOD running a busybox script; used for UDP/DNS probes.
+    "nixtest/fod-sh.nix".text = ''
+      { name, script, hash }:
+      derivation {
+        inherit name script;
+        PATH = "''${builtins.storePath "${bb}"}/bin";
+        system = "${system}";
+        builder = "''${builtins.storePath "${bb}"}/bin/sh";
+        args = [ "-c" script ];
         outputHashMode = "flat";
         outputHashAlgo = "sha256";
         outputHash = hash;
@@ -191,6 +208,32 @@ pkgs.testers.runNixOSTest {
 
       # A loopback-only service. The daemon unit's own IP firewall allows
       # loopback, so only the AgentSH proxy-only gate blocks it.
+      systemd.services.local-secret-http6 = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        script = ''
+          mkdir -p /srv-local6
+          printf '%s\n' '${localSecret}' > /srv-local6/local.txt
+          cd /srv-local6
+          exec ${pkgs.python3}/bin/python3 -u -m http.server --bind ::1 8098
+        '';
+      };
+      # Logs every UDP datagram sent to the loopback DNS port.
+      systemd.services.udp-sink = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        script = ''
+          exec ${pkgs.python3}/bin/python3 -u -c '
+          import socket
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.bind(("127.0.0.1", 53))
+          while True:
+              data, _ = s.recvfrom(4096)
+              with open("/var/lib/udp-sink.log", "a") as f:
+                  f.write(repr(data) + "\n")
+          '
+        '';
+      };
       systemd.services.local-secret-http = {
         wantedBy = [ "multi-user.target" ];
         after = [ "network.target" ];
@@ -252,6 +295,7 @@ pkgs.testers.runNixOSTest {
         return "sha256-" + base64.b64encode(hashlib.sha256(data).digest()).decode()
 
     GOOD = sri(b"${secret}\n")
+    BAD = sri(b"not-the-output")
     AGOOD = sri(b"ALLOWED-CONTENT\n")
     LGOOD = sri(b"${localSecret}\n")
     NIX = "${nix}/bin/nix"
@@ -272,6 +316,10 @@ pkgs.testers.runNixOSTest {
     URL = f"http://{DIP}/secret.txt"
     AURL = f"http://{DIP}:8080/allowed.txt"
     LURL = "http://127.0.0.1:8099/local.txt"
+    L6URL = "http://[::1]:8098/local.txt"
+    agent.wait_for_unit("local-secret-http6.service")
+    agent.wait_for_unit("udp-sink.service")
+    agent.wait_until_succeeds("curl -sfg http://[::1]:8098/local.txt")
     assert "${secret}" in agent.succeed(f"curl -sf {URL}")
     assert "${localSecret}" in agent.succeed(f"curl -sf {LURL}")
 
@@ -288,15 +336,18 @@ pkgs.testers.runNixOSTest {
         return ("cd /home/alice/work && runuser -u alice -- env " + env + " " + BASH + " -c " +
                 shlex.quote(". /etc/profile.d/agentsh-nethelper.sh; " + cmd))
 
-    def start_session():
+    def try_start_session():
         rc, out = agent.execute(alice(
             f"{AG} --client-timeout 2h --api-key sk-test-key session start --detach --policy nixtest "
             "--workspace /home/alice/work --workspace-mode direct --runtime-home real "
             "--env-inherit PATH --json") + " 2>/tmp/session-start.err")
         print("session start rc", rc, out, agent.succeed("cat /tmp/session-start.err"))
+        return rc, out
+
+    def start_session():
+        rc, out = try_start_session()
         assert rc == 0
-        info = json.loads(out)
-        return info
+        return json.loads(out)
 
     def sx(sess, cmd, timeout=900):
         """Run cmd inside the agentsh session, return (rc, output)."""
@@ -329,18 +380,38 @@ pkgs.testers.runNixOSTest {
         assert rc == 0 and m is not None, env
         return m.group(1)
 
+    def map_field(entry, field):
+        value = entry.get("formatted", entry).get(field, entry.get(field))
+        if isinstance(value, list):
+            return int.from_bytes(bytes(int(b, 16) for b in value), "little")
+        return int(value)
+
     def assert_gated(cg):
         progs = agent.succeed(f"bpftool cgroup show {cg}")
         print("bpf on daemon cgroup:", progs)
-        assert "connect4" in progs and "sendmsg4" in progs, progs
+        for hook in ("connect4", "connect6", "sendmsg4", "sendmsg6"):
+            assert hook in progs, progs
+        # The programs only enforce for cgroups with a policy entry. The
+        # daemon cgroup's entry must be "default deny with exact allows".
+        cgid = int(agent.succeed(f"stat -c %i {cg}").strip())
+        pins = agent.succeed(f"find /sys/fs/bpf/agentsh -type d -name cgroup-{cgid:x}").split()
+        assert len(pins) == 1, pins
+        dump = json.loads(agent.succeed(f"bpftool -j map dump pinned {pins[0]}/maps/default_deny"))
+        states = [map_field(e, "value") for e in dump if map_field(e, "key") == cgid]
+        assert states == [1], dump
 
-    def direct_fod_as_alice(sock, url, good, name):
+    def direct_fod_as_alice(sock, url, good, name, extra="--noproxy *"):
         """Fixed-output fetch straight through the session daemon, outside agentsh."""
         rc, out = agent.execute(alice(
             f"NIX_REMOTE=unix://{sock} " + nb(f"-f /etc/nixtest/fod-curl.nix --argstr name {name} "
-            f"--argstr extra '--noproxy *' --argstr url {url} --argstr hash {good}")) + " 2>&1", timeout=180)
+            f"--argstr extra {shlex.quote(extra)} --argstr url {url} --argstr hash {good}")) + " 2>&1", timeout=180)
         print(f"direct FOD {name} -> {url}: rc={rc}\n{out}")
         return rc, out
+
+    def assert_daemon_answers(sock, name):
+        """Positive control: the daemon behind sock builds an allowed fetch."""
+        rc, out = direct_fod_as_alice(sock, AURL, AGOOD, name, extra="-v")
+        assert rc == 0 and "FETCHED-BODY: ALLOWED-CONTENT" in out, out
 
     s1 = start_session()
     SID1 = s1["session_id"]
@@ -362,9 +433,25 @@ pkgs.testers.runNixOSTest {
         assert "use-cgroups = false" in environ and "trusted-users = root" in environ
         assert agent.succeed(f"stat -c '%U %a' {SOCK1}").strip() == "alice 600"
         assert_gated(CG1)
-        print(agent.succeed(f"systemctl show -p IPAddressDeny -p IPAddressAllow -p KillMode -p PartOf {UNIT1}"))
+        props = agent.succeed(f"systemctl show -p IPAddressDeny -p IPAddressAllow -p KillMode -p PartOf {UNIT1}")
+        print(props)
+        assert "IPAddressDeny=0.0.0.0/0 ::/0" in props, props
+        assert "127.0.0.0/8" in props and "::1/128" in props, props
+        assert "KillMode=control-group" in props and "PartOf=agentsh-nethelper-alice.service" in props, props
 
     with subtest("host daemon socket is denied in the session"):
+        # The policy allows these sockets. AgentSH denies them anyway.
+        rc, out = sx(s1, f"{NIX} store info 2>&1")
+        assert rc == 0, out
+        for probe in (
+            "unset NIX_REMOTE; " + NIX + " store info 2>&1",
+            NIX + " store info --store daemon 2>&1",
+            "export NIX_REMOTE=daemon; " + NIX + " store info 2>&1",
+            "ln -sf /nix/var/nix/daemon-socket/socket /home/alice/work/hostlink && " + NIX + " store info --store unix:///home/alice/work/hostlink 2>&1",
+        ):
+            rc, out = sx(s1, probe)
+            print(f"{probe}: rc={rc}\n{out}")
+            assert rc != 0 and "Permission denied" in out, out
         rc, out = sx(s1, nb("-f /etc/nixtest/trivial.nix --argstr seed host-socket", "daemon"))
         print(f"host daemon from session: rc={rc}\n{out}")
         assert rc != 0, out
@@ -381,6 +468,20 @@ pkgs.testers.runNixOSTest {
         rc, out = sx(s1, nb(f"-f /etc/nixtest/fod-curl.nix --argstr name fod-local-denied --argstr extra '--noproxy *' --argstr url {LURL} --argstr hash {LGOOD}"))
         print(f"direct FOD to a loopback service: rc={rc}\n{out}")
         assert rc != 0 and "FETCHED-BODY: ${localSecret}" not in out, out
+        rc, out = sx(s1, nb(f"-f /etc/nixtest/fod-curl.nix --argstr name fod-local6-denied --argstr extra '--noproxy * -g' --argstr url {L6URL} --argstr hash {LGOOD}"))
+        print(f"direct FOD to an IPv6 loopback service: rc={rc}\n{out}")
+        assert rc != 0 and "FETCHED-BODY: ${localSecret}" not in out, out
+
+    with subtest("UDP and DNS from the daemon are blocked"):
+        agent.succeed("busybox nslookup control-probe.test 127.0.0.1 >/dev/null 2>&1 || true")
+        agent.wait_until_succeeds("grep -q control-probe /var/lib/udp-sink.log", timeout=30)
+        script = "nslookup leak-probe.test 127.0.0.1; echo udp-leak-probe | nc -u -w 1 127.0.0.1 53; echo x > $out"
+        rc, out = sx(s1, nb(f"-f /etc/nixtest/fod-sh.nix --argstr name udp-probe --argstr script {shlex.quote(script)} --argstr hash {BAD}"))
+        print(f"UDP probe FOD: rc={rc}\n{out}")
+        assert "udp-probe>" in out, out
+        sink = agent.succeed("cat /var/lib/udp-sink.log")
+        print("udp sink:", sink)
+        assert "leak-probe" not in sink, sink
 
     with subtest("builtin:fetchurl follows the policy"):
         rc, out = sx(s1, nb(f"-f /etc/nixtest/fod-builtin.nix --argstr name builtin-denied --argstr url {URL} --argstr hash {GOOD}"))
@@ -448,7 +549,10 @@ pkgs.testers.runNixOSTest {
     with subtest("another session's daemon socket is denied"):
         rc, out = sx(s2, f"{NIX} store info --store unix://{SOCK1} 2>&1")
         print(f"s2 -> s1 socket: rc={rc}\n{out}")
-        assert rc != 0, out
+        assert rc != 0 and "Permission denied" in out, out
+        rc, out = sx(s2, f"ln -sf {SOCK1} /home/alice/work/s1link && {NIX} store info --store unix:///home/alice/work/s1link 2>&1")
+        print(f"s2 -> s1 socket via symlink: rc={rc}\n{out}")
+        assert rc != 0 and "Permission denied" in out, out
         rc, out = sx(s2, f"{NIX} store info 2>&1")
         print(f"s2 -> own socket: rc={rc}\n{out}")
         assert rc == 0, out
@@ -466,6 +570,7 @@ pkgs.testers.runNixOSTest {
         assert UNIT1 in active_daemon_units()
         assert unit_info(UNIT1)[0] == DPID1
         assert_gated(CG1)
+        assert_daemon_answers(SOCK1, "after-cmd-kill-control")
         rc, out = direct_fod_as_alice(SOCK1, URL, GOOD, "after-cmd-kill")
         assert rc != 0 and "FETCHED-BODY: ${secret}" not in out, out
         rc, out = direct_fod_as_alice(SOCK1, LURL, LGOOD, "after-cmd-kill-local")
@@ -479,6 +584,7 @@ pkgs.testers.runNixOSTest {
         agent.wait_until_fails(f"kill -0 {DPID1}", timeout=60)
         agent.wait_until_succeeds(f"! systemctl list-units --all --plain --no-legend {UNIT1} | grep -q .", timeout=60)
         agent.succeed(f"test ! -e {SOCK1}")
+        agent.wait_until_succeeds(f"test ! -e $(dirname {SOCK1})", timeout=30)
         agent.succeed(f"test ! -d {CG1}")
         pins = agent.succeed("find /sys/fs/bpf/agentsh -name 'cgroup-*' 2>/dev/null || true")
         print("pins after session end:", pins)
@@ -489,6 +595,7 @@ pkgs.testers.runNixOSTest {
         assert len(units) == 1, units
         UNIT2 = units[0]
         DPID2, CG2 = unit_info(UNIT2)
+        assert_daemon_answers(SOCK2, "before-supervisor-kill-control")
         agent.succeed(alice(f"systemctl --user kill --kill-whom=main --signal=KILL {s2['systemd_unit']}"))
         rc, out = direct_fod_as_alice(SOCK2, URL, GOOD, "after-supervisor-kill")
         assert rc != 0 and "FETCHED-BODY: ${secret}" not in out, out
@@ -496,12 +603,40 @@ pkgs.testers.runNixOSTest {
         assert rc != 0 and "FETCHED-BODY: ${localSecret}" not in out, out
         # The helper's reaper (or a rehydrated supervisor) stops the old daemon.
         agent.wait_until_fails(f"kill -0 {DPID2}", timeout=120)
-        for unit in active_daemon_units():
-            pid, cg = unit_info(unit)
-            print("daemon after supervisor restart:", unit, pid, cg)
-            assert_gated(cg)
+        # The restarted supervisor rehydrates the session and gets a new daemon.
+        agent.wait_until_succeeds(
+            "systemctl list-units --state=active --plain --no-legend 'agentsh-nixd-1000-*.service' "
+            f"| grep -v {UNIT2} | grep -q .", timeout=120)
+        agent.wait_until_succeeds(f"test -S {SOCK2}", timeout=60)
+        units = active_daemon_units()
+        assert len(units) == 1 and units[0] != UNIT2, units
+        pid, cg = unit_info(units[0])
+        print("daemon after supervisor restart:", units[0], pid, cg)
+        assert pid != DPID2
+        assert_gated(cg)
+        assert_daemon_answers(SOCK2, "after-supervisor-restart-control")
         rc, out = direct_fod_as_alice(SOCK2, LURL, LGOOD, "after-supervisor-restart-local")
         assert rc != 0 and "FETCHED-BODY: ${localSecret}" not in out, out
+
+    with subtest("a gate that cannot attach means no daemon"):
+        before = active_daemon_units()
+        # A pin root the helper does not own makes it refuse to pin, and so to
+        # attach, any gate.
+        agent.succeed("chown alice /sys/fs/bpf/agentsh/nethelper/1000")
+        rc, out = try_start_session()
+        agent.succeed("chown root /sys/fs/bpf/agentsh/nethelper/1000")
+        print(agent.succeed("journalctl -u agentsh-nethelper-alice.service --no-pager | tail -20"))
+        agent.succeed("journalctl -u agentsh-nethelper-alice.service --no-pager | grep 'session nix daemon not started' | grep -q 'attach nix daemon network gate'")
+        assert active_daemon_units() == before, (before, active_daemon_units())
+        journal = agent.succeed("journalctl --no-pager -o cat | grep -E 'agentsh-nixd-1000-.*(Main process|Deactivated|Failed)' || true")
+        print(journal)
+        if rc == 0:
+            s4 = json.loads(out)
+            sock4 = session_socket(s4)
+            agent.succeed(f"test ! -e {sock4}")
+            rc4, out4 = sx(s4, f"{NIX} store info 2>&1")
+            assert rc4 != 0, out4
+            agent.succeed(alice(f"{AG} session stop {s4['session_id']}"))
 
     with subtest("a dead helper leaves the daemon restricted and its restart removes it"):
         s3 = start_session()
@@ -519,6 +654,7 @@ pkgs.testers.runNixOSTest {
         agent.wait_until_fails("systemctl is-active agentsh-nethelper-alice.service", timeout=30)
         agent.succeed(f"kill -0 {DPID3}")
         assert_gated(CG3)
+        assert_daemon_answers(SOCK3, "helper-dead-control")
         rc, out = direct_fod_as_alice(SOCK3, URL, GOOD, "helper-dead")
         assert rc != 0 and "FETCHED-BODY: ${secret}" not in out, out
         rc, out = direct_fod_as_alice(SOCK3, LURL, LGOOD, "helper-dead-local")
@@ -529,7 +665,7 @@ pkgs.testers.runNixOSTest {
         agent.wait_until_fails(f"kill -0 {DPID3}", timeout=120)
         agent.wait_until_succeeds("test -z \"$(systemctl list-units --state=active --plain --no-legend 'agentsh-nixd-1000-*' )\"", timeout=60)
         print(agent.succeed("journalctl -u agentsh-nethelper-alice.service --no-pager | tail -30"))
-        rc, out = direct_fod_as_alice(SOCK3, URL, GOOD, "helper-restarted")
-        assert rc != 0 and "FETCHED-BODY: ${secret}" not in out, out
+        agent.succeed("journalctl -u agentsh-nethelper-alice.service --no-pager | grep 'stopped 2 stale session nix daemons'")
+        agent.wait_until_succeeds(f"test ! -e {SOCK3} && test ! -e $(dirname {SOCK3})", timeout=30)
   '';
 }
