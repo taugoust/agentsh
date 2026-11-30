@@ -27,7 +27,7 @@ type Request struct {
 	ExpiresAt time.Time      `json:"expires_at"`
 	SessionID string         `json:"session_id"`
 	CommandID string         `json:"command_id,omitempty"`
-	Kind      string         `json:"kind"` // "command" | "file" | "network"
+	Kind      string         `json:"kind"` // "command" | "file" | "network" | "pane" | "process"
 	Target    string         `json:"target,omitempty"`
 	Rule      string         `json:"rule,omitempty"`
 	Message   string         `json:"message,omitempty"`
@@ -542,6 +542,9 @@ func (m *Manager) resolveDecisionForSession(
 		}
 		return p, terminal, nil, false
 	}
+	if CheckResolutionForKind(p.req.Kind, scope, target) != nil {
+		return nil, terminalResolution{}, nil, false
+	}
 	if IsCommandRunScope(target) {
 		target = NewCommandRunScope()
 	}
@@ -780,7 +783,7 @@ func (m *Manager) RequestApprovalScoped(
 			At:       time.Now().UTC(),
 		}, err
 	}
-	if req.SessionID == "" || !validScope(scope) {
+	if req.SessionID == "" || !validScope(scope) || IsOnceOnlyKind(req.Kind) {
 		err := fmt.Errorf("scoped approval request is invalid")
 		return Resolution{
 			Approved: false,
@@ -831,7 +834,12 @@ func (m *Manager) requestApproval(
 		terminal := canceledTerminalResolution(err, time.Now().UTC())
 		return terminal.resolution, err
 	}
-	if req.SessionID != "" && req.CommandID != "" {
+	if IsOnceOnlyKind(req.Kind) {
+		// Once-only approvals are never answered from a stored decision and never
+		// advertise a scope that a grant could cover.
+		cacheScope = nil
+		stripOnceOnlyScope(&req)
+	} else if req.SessionID != "" && req.CommandID != "" {
 		appendCommandRunScopeOption(&req)
 	}
 	m.prepareOrigin(ctx, &req)
@@ -1301,7 +1309,7 @@ func (m *Manager) resolvePendingCoveredByCommandRun(
 	now := time.Now().UTC()
 	for id, p := range m.pending {
 		if p == nil || id == source.ID || p.req.SessionID != source.SessionID ||
-			p.req.CommandID != source.CommandID {
+			p.req.CommandID != source.CommandID || IsOnceOnlyKind(p.req.Kind) {
 			continue
 		}
 		if p.req.ExpiresAt.Before(now) {
@@ -1342,7 +1350,8 @@ func (m *Manager) resolvePendingCoveredBySessionScope(
 	m.mu.Lock()
 	now := time.Now().UTC()
 	for id, p := range m.pending {
-		if p == nil || id == source.ID || p.req.SessionID != source.SessionID {
+		if p == nil || id == source.ID || p.req.SessionID != source.SessionID ||
+			IsOnceOnlyKind(p.req.Kind) {
 			continue
 		}
 		if p.req.ExpiresAt.Before(now) {
