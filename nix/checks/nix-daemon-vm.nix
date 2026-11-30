@@ -52,11 +52,15 @@ let
         decision: allow
       # As in the deployed policies before this change. AgentSH must still
       # deny these sockets while the session has its own daemon.
+      # It also allows the fd-path and workspace routes to them, so no rule
+      # here denies any probed path and only the socket guard can.
       - name: allow-host-and-other-nix-daemons
         paths:
           - "/nix/var/nix/daemon-socket/socket"
           - "/nix/var/nix/agentsh/**"
           - "/home/alice/work/**"
+          - "/proc/**"
+          - "/dev/fd/**"
         operations: [connect]
         decision: allow
       - name: deny-system-sockets
@@ -415,6 +419,48 @@ pkgs.testers.runNixOSTest {
         assert rc == 0 and m is not None, env
         return m.group(1)
 
+    GUARD_RULE = "agentsh-nix-daemon-isolation"
+
+    def socket_events(sess):
+        """The session's unix_socket_op audit events, from its events.jsonl."""
+        path = sess["state_dir"] + "/events.jsonl"
+        events = []
+        for line in agent.succeed(f"cat {path} 2>/dev/null || true").splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "unix_socket_op":
+                events.append(ev)
+        return events
+
+    def assert_guard_denies(sess, probe, paths):
+        """Run probe in the session and show that the socket guard, not a
+        policy rule, denied the connect to each of paths."""
+        seen = len(socket_events(sess))
+        rc, out = sx(sess, probe)
+        print(f"{probe}: rc={rc}\n{out}")
+        new = []
+        for _ in range(30):
+            new = socket_events(sess)[seen:]
+            if all(any(ev.get("path") == p for ev in new) for p in paths):
+                break
+            agent.sleep(1)
+        for ev in new:
+            pol = ev.get("policy") or {}
+            print("socket denial:", ev.get("operation"), ev.get("path"), pol.get("rule"),
+                  pol.get("effective_decision"))
+        for p in paths:
+            rules = {(ev.get("policy") or {}).get("rule") for ev in new if ev.get("path") == p}
+            assert rules == {GUARD_RULE}, (p, rules, new)
+        # Any other denial is a different socket, never one of the probed paths.
+        for ev in new:
+            rule = (ev.get("policy") or {}).get("rule")
+            if rule != GUARD_RULE:
+                assert ev.get("path") not in paths, ev
+                print("other denial:", ev.get("path"), rule)
+        return rc, out
+
     def map_field(entry, field):
         value = entry.get("formatted", entry).get(field, entry.get(field))
         if isinstance(value, list):
@@ -480,15 +526,16 @@ pkgs.testers.runNixOSTest {
         # The policy allows these sockets. AgentSH denies them anyway.
         rc, out = sx(s1, f"{NIX} store info 2>&1")
         assert rc == 0, out
-        for probe in (
-            "unset NIX_REMOTE; " + NIX + " store info 2>&1",
-            NIX + " store info --store daemon 2>&1",
-            NIX + " store info --store unix:///nix/var/nix/daemon-socket/socket 2>&1",
-            "export NIX_REMOTE=daemon; " + NIX + " store info 2>&1",
-            "ln -sf /nix/var/nix/daemon-socket/socket /home/alice/work/hostlink && " + NIX + " store info --store unix:///home/alice/work/hostlink 2>&1",
+        host = "/nix/var/nix/daemon-socket/socket"
+        for probe, paths in (
+            ("unset NIX_REMOTE; " + NIX + " store info 2>&1", [host]),
+            (NIX + " store info --store daemon 2>&1", [host]),
+            (NIX + " store info --store unix://" + host + " 2>&1", [host]),
+            ("export NIX_REMOTE=daemon; " + NIX + " store info 2>&1", [host]),
+            ("ln -sf " + host + " /home/alice/work/hostlink && " + NIX
+             + " store info --store unix:///home/alice/work/hostlink 2>&1", ["/home/alice/work/hostlink"]),
         ):
-            rc, out = sx(s1, probe)
-            print(f"{probe}: rc={rc}\n{out}")
+            rc, out = assert_guard_denies(s1, probe, paths)
             assert rc != 0 and "Permission denied" in out, out
         rc, out = sx(s1, nb("-f /etc/nixtest/trivial.nix --argstr seed host-socket", "daemon"))
         print(f"host daemon from session: rc={rc}\n{out}")
@@ -499,13 +546,19 @@ pkgs.testers.runNixOSTest {
         out = agent.succeed(alice("python3 /etc/nixtest/fd-connect.py /nix/var/nix/daemon-socket/socket"))
         print("outside agentsh:", out)
         assert out.count("CONNECTED") == 3 and "NIX-RC 0" in out, out
-        rc, out = sx(s1, "python3 /etc/nixtest/fd-connect.py /nix/var/nix/daemon-socket/socket")
-        print(f"in session: rc={rc}\n{out}")
+        rc, out = assert_guard_denies(
+            s1,
+            "python3 /etc/nixtest/fd-connect.py /nix/var/nix/daemon-socket/socket",
+            ["/proc/self/fd/3", "/dev/fd/3", "/home/alice/work/fdlink"],
+        )
         assert "CONNECTED" not in out and out.count("REFUSED") == 3, out
         assert "NIX-RC 0" not in out and "Permission denied" in out, out
         agent.succeed("touch /home/alice/work/bound && mount --bind /nix/var/nix/daemon-socket/socket /home/alice/work/bound")
         agent.succeed(alice(f"NIX_REMOTE=unix:///home/alice/work/bound {NIX} store info"))
-        rc, out = sx(s1, f"{NIX} store info --store unix:///home/alice/work/bound 2>&1")
+        rc, out = assert_guard_denies(
+            s1, f"{NIX} store info --store unix:///home/alice/work/bound 2>&1",
+            ["/home/alice/work/bound"],
+        )
         print(f"bind-mounted host socket in session: rc={rc}\n{out}")
         assert rc != 0 and "Permission denied" in out, out
         agent.succeed("umount /home/alice/work/bound && rm /home/alice/work/bound")
