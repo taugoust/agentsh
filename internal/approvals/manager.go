@@ -43,6 +43,10 @@ type Request struct {
 // ErrTimeout reports that an approval request expired without a decision.
 var ErrTimeout = errors.New("approval timeout")
 
+// ErrSessionClosed reports that the approval's session was torn down while
+// the request was pending.
+var ErrSessionClosed = errors.New("session closed")
+
 type Resolution struct {
 	Approved bool      `json:"approved"`
 	Reason   string    `json:"reason,omitempty"`
@@ -112,6 +116,12 @@ type Manager struct {
 	rateMu        sync.Mutex
 	sessionCounts map[string]int // session -> active approval count
 	maxPerSession int            // max concurrent approvals per session (0 = unlimited)
+
+	// onceOnlyCooldown refuses new once-only requests of an origin and kind
+	// for this long after one was denied. onceOnlyDenied holds the ends of
+	// active cooldowns and is guarded by mu.
+	onceOnlyCooldown time.Duration
+	onceOnlyDenied   map[onceOnlyKey]time.Time
 }
 
 type terminalCause uint8
@@ -120,6 +130,7 @@ const (
 	terminalCauseDecision terminalCause = iota + 1
 	terminalCauseCanceled
 	terminalCauseTimedOut
+	terminalCauseSessionClosed
 )
 
 type terminalResolution struct {
@@ -169,6 +180,9 @@ func New(mode string, timeout time.Duration, emit Emitter) *Manager {
 		commandScoped: make(map[string]map[string]map[string]ScopedDecision),
 		sessionCounts: make(map[string]int),
 		maxPerSession: 10, // Default: max 10 concurrent approvals per session
+
+		onceOnlyCooldown: DefaultOnceOnlyCooldown,
+		onceOnlyDenied:   make(map[onceOnlyKey]time.Time),
 	}
 	switch mode {
 	case "totp":
@@ -747,6 +761,8 @@ func terminalError(ctx context.Context, cause terminalCause) error {
 		return ctx.Err()
 	case terminalCauseTimedOut:
 		return ErrTimeout
+	case terminalCauseSessionClosed:
+		return ErrSessionClosed
 	default:
 		panic("unknown approval terminal cause")
 	}
@@ -893,7 +909,20 @@ func (m *Manager) requestApproval(
 		terminal := canceledTerminalResolution(err, time.Now().UTC())
 		return terminal.resolution, err
 	}
-	if m.maxPerSession > 0 {
+	onceOnly := IsOnceOnlyKind(req.Kind)
+	if onceOnly {
+		// Once-only approvals have their own small per-origin cap and do not
+		// use the session's command approval slots.
+		if err := m.onceOnlyCapacityLocked(req); err != nil {
+			m.mu.Unlock()
+			return Resolution{
+				Approved: false,
+				Reason:   err.Error(),
+				Scope:    ScopeOnce,
+				At:       now,
+			}, err
+		}
+	} else if m.maxPerSession > 0 {
 		m.rateMu.Lock()
 		count := m.sessionCounts[req.SessionID]
 		if count >= m.maxPerSession {
@@ -925,7 +954,7 @@ func (m *Manager) requestApproval(
 	defer stopContextCancellation()
 
 	decrementRate := func() {
-		if m.maxPerSession > 0 {
+		if m.maxPerSession > 0 && !onceOnly {
 			m.rateMu.Lock()
 			m.sessionCounts[req.SessionID]--
 			if m.sessionCounts[req.SessionID] <= 0 {
@@ -973,6 +1002,9 @@ func (m *Manager) requestApproval(
 	defer timer.Stop()
 
 	terminal := m.waitForPendingResolution(ctx, p, timer.C)
+	if onceOnly && terminal.cause == terminalCauseDecision && !terminal.resolution.Approved {
+		m.recordOnceOnlyDenial(req)
+	}
 	if cancelPrompt != nil {
 		cancelPrompt()
 	}
@@ -1290,6 +1322,27 @@ func (m *Manager) ClearSession(ctx context.Context, sessionID string) {
 	}
 	delete(m.scoped, sessionID)
 	delete(m.commandScoped, sessionID)
+	for key := range m.onceOnlyDenied {
+		if key.sessionID == sessionID {
+			delete(m.onceOnlyDenied, key)
+		}
+	}
+	// Pending approvals of a torn-down session can never be acted on; end their
+	// waits instead of letting them linger in listings until they time out.
+	closed := terminalResolution{
+		resolution: Resolution{
+			Approved: false,
+			Reason:   ErrSessionClosed.Error(),
+			Scope:    ScopeOnce,
+			At:       time.Now().UTC(),
+		},
+		cause: terminalCauseSessionClosed,
+	}
+	for id, p := range m.pending {
+		if p != nil && p.req.SessionID == sessionID {
+			m.terminalizePendingLocked(id, p, closed)
+		}
+	}
 	m.mu.Unlock()
 	m.notifyScopedChanged(sessionID)
 	for _, dec := range decisions {
@@ -1642,17 +1695,8 @@ func (m *Manager) promptTTY(ctx context.Context, req Request) (Resolution, error
 
 	a, b := challenge()
 	fmt.Fprintf(f, "\n=== APPROVAL REQUIRED ===\n")
-	fmt.Fprintf(
-		f,
-		"ID: %s\nSession: %s\nCommand: %s\nKind: %s\nTarget: %s\nRule: %s\nMessage: %s\n",
-		req.ID,
-		req.SessionID,
-		req.CommandID,
-		req.Kind,
-		req.Target,
-		req.Rule,
-		req.Message,
-	)
+	fmt.Fprintf(f, "ID: %s\n", promptText(req.ID))
+	writePromptDetails(f, req)
 
 	answer, err := readLineCtx(fmt.Sprintf("To approve, solve: %d + %d = ?\n> ", a, b))
 	if err != nil {
@@ -1736,8 +1780,8 @@ func (m *Manager) promptTOTP(ctx context.Context, req Request) (Resolution, erro
 
 	// Display approval request
 	fmt.Fprintf(f, "\n=== APPROVAL REQUIRED (TOTP) ===\n")
-	fmt.Fprintf(f, "Session: %s\nCommand: %s\nKind: %s\nTarget: %s\nRule: %s\nMessage: %s\n\n",
-		req.SessionID, req.CommandID, req.Kind, req.Target, req.Rule, req.Message)
+	writePromptDetails(f, req)
+	fmt.Fprintln(f)
 
 	// Prompt for TOTP code
 	code, err := readLineCtx("Enter 6-digit TOTP code: ")
