@@ -11,6 +11,8 @@
 // command (see internal/api signalExecBashTool and the PTY signal path), and
 // the relay decides from siginfo:
 //
+//   - Before the command has been registered, every signal except those sent
+//     from inside the wrapper's group is kept and delivered once it is.
 //   - If the child has left the wrapper's process group, nothing sent to the
 //     wrapper or its group reached the child: the signal is relayed to the
 //     child's process group.
@@ -44,7 +46,9 @@ package signalrelay
 #include <unistd.h>
 
 static volatile pid_t agentsh_relay_self;
-static volatile pid_t agentsh_relay_child;
+// 0: no child yet, relayable signals are kept pending; >0: the child; -1: done.
+static pid_t agentsh_relay_child;
+static int agentsh_relay_pending[NSIG];
 
 static const int agentsh_relay_signals[] = {
 	SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
@@ -58,39 +62,69 @@ static int agentsh_relay_user_code(int code) {
 	return code == SI_USER || code == SI_QUEUE || code == SI_TKILL;
 }
 
+// agentsh_relay_deliver relays sig to the command: to the child's group if it
+// left the wrapper's group, else to the wrapper's group when the wrapper leads
+// it (its own copy is then dropped by the sender rule), else to the child.
+static void agentsh_relay_deliver(pid_t child, int sig) {
+	pid_t self = getpid();
+	pid_t self_group = getpgrp();
+	pid_t child_group = getpgid(child);
+	if (child_group <= 0) {
+		return;
+	}
+	if (child_group != self_group) {
+		(void)kill(-child_group, sig);
+	} else if (self_group == self) {
+		(void)kill(0, sig);
+	} else {
+		(void)kill(child, sig);
+	}
+}
+
 static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	(void)context;
 	int saved_errno = errno;
 	pid_t self = getpid();
 	pid_t self_group = getpgrp();
-	pid_t child = agentsh_relay_child;
+	pid_t child = __atomic_load_n(&agentsh_relay_child, __ATOMIC_SEQ_CST);
 	pid_t child_group;
 
 	// A forked child keeps this handler until it execs; it never relays.
-	if (info == NULL || self != agentsh_relay_self || child <= 0) {
+	if (info == NULL || self != agentsh_relay_self || child < 0) {
+		goto out;
+	}
+	if (child == 0) {
+		// A sender in this group (the relay itself, or the command already
+		// forked but not yet registered) signalled the whole group.
+		if (agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
+		    getpgid(info->si_pid) == self_group) {
+			goto out;
+		}
+		// No command yet: keep the signal for the command once it starts. If
+		// SetChild ran meanwhile, whoever clears the flag delivers it.
+		__atomic_store_n(&agentsh_relay_pending[sig], 1, __ATOMIC_SEQ_CST);
+		child = __atomic_load_n(&agentsh_relay_child, __ATOMIC_SEQ_CST);
+		if (child > 0 &&
+		    __atomic_exchange_n(&agentsh_relay_pending[sig], 0, __ATOMIC_SEQ_CST)) {
+			agentsh_relay_deliver(child, sig);
+		}
 		goto out;
 	}
 	child_group = getpgid(child);
 	if (child_group <= 0) {
 		goto out;
 	}
-	if (child_group != self_group) {
-		// The child left this group, so nothing sent to it reached the child.
-		(void)kill(-child_group, sig);
-		goto out;
+	if (child_group == self_group) {
+		// The child shares the group: drop what the group already received.
+		if (info->si_code == SI_KERNEL && agentsh_relay_terminal_signal(sig)) {
+			goto out;
+		}
+		if (agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
+		    getpgid(info->si_pid) == self_group) {
+			goto out;
+		}
 	}
-	if (info->si_code == SI_KERNEL && agentsh_relay_terminal_signal(sig)) {
-		goto out;
-	}
-	if (agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
-	    getpgid(info->si_pid) == self_group) {
-		goto out;
-	}
-	if (self_group == self) {
-		(void)kill(0, sig);
-	} else {
-		(void)kill(child, sig);
-	}
+	agentsh_relay_deliver(child, sig);
 out:
 	errno = saved_errno;
 }
@@ -115,7 +149,20 @@ static int agentsh_relay_install(void) {
 }
 
 static void agentsh_relay_set_child(pid_t pid) {
-	agentsh_relay_child = pid;
+	size_t count = sizeof(agentsh_relay_signals) / sizeof(agentsh_relay_signals[0]);
+	if (pid <= 0) {
+		__atomic_store_n(&agentsh_relay_child, -1, __ATOMIC_SEQ_CST);
+		return;
+	}
+	__atomic_store_n(&agentsh_relay_child, pid, __ATOMIC_SEQ_CST);
+	// Deliver what arrived before the command started, exactly once: the
+	// handler and this loop race only through the atomic exchange.
+	for (size_t i = 0; i < count; i++) {
+		int sig = agentsh_relay_signals[i];
+		if (__atomic_exchange_n(&agentsh_relay_pending[sig], 0, __ATOMIC_SEQ_CST)) {
+			agentsh_relay_deliver(pid, sig);
+		}
+	}
 }
 */
 import "C"
@@ -126,9 +173,10 @@ import (
 )
 
 // Install catches the relayed signals (HUP, INT, QUIT, TERM, USR1, USR2 and
-// WINCH) in the calling process. Until SetChild names a child they are
-// absorbed, which keeps the wrapper alive to report its command's status. Do
-// not call os/signal Notify, Ignore or Reset for these signals afterwards.
+// WINCH) in the calling process, which keeps the wrapper alive to report its
+// command's status. Signals that arrive before SetChild names the command are
+// kept and delivered to it once it starts. Do not call os/signal Notify,
+// Ignore or Reset for these signals afterwards.
 func Install() error {
 	if errno := C.agentsh_relay_install(); errno != 0 {
 		return fmt.Errorf("install signal relay: %w", syscall.Errno(errno))
@@ -136,8 +184,8 @@ func Install() error {
 	return nil
 }
 
-// SetChild names the wrapper's direct child as the relay target. Zero stops
-// relaying.
+// SetChild names the wrapper's direct child as the relay target and delivers
+// any signal kept since Install. Zero or a negative pid stops relaying.
 func SetChild(pid int) {
 	C.agentsh_relay_set_child(C.pid_t(pid))
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +49,7 @@ type signalRelayOptions struct {
 	ownGroup   bool
 	selfKill   bool
 	exitOnTrap bool
+	delayStart bool
 	terminal   *os.File
 }
 
@@ -81,6 +83,9 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 	if opts.exitOnTrap {
 		cmd.Env = append(cmd.Env, "EXIT_ON_TRAP=1")
 	}
+	if opts.delayStart {
+		cmd.Env = append(cmd.Env, "DELAY_START=1")
+	}
 	output := &strings.Builder{}
 	cmd.Stdout, cmd.Stderr = output, output
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -111,7 +116,11 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 		case <-time.After(5 * time.Second):
 		}
 	})
-	run.waitFile("ready")
+	if opts.delayStart {
+		run.waitFile("installed")
+	} else {
+		run.waitFile("ready")
+	}
 	return run
 }
 
@@ -169,6 +178,17 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	}
 	if err := installSignalRelay(); err != nil {
 		os.Exit(3)
+	}
+	if os.Getenv("DELAY_START") != "" {
+		// Like the jail init during setup: signals arrive before the command.
+		dir := os.Getenv("DIR")
+		_ = os.WriteFile(filepath.Join(dir, "installed"), nil, 0o600)
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "go")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if os.Getenv(signalRelayOwnPGEnv) == "1" {
@@ -252,6 +272,35 @@ func TestSignalRelay_TerminalInterruptReachesCommandOnce(t *testing.T) {
 	}
 	if got := run.finish(); got != "1" {
 		t.Fatalf("SIGINT deliveries = %s, want 1", got)
+	}
+}
+
+// A signal that reaches the wrapper before its command starts is delivered
+// to the command once it starts. Depending on whether the command's trap is
+// installed by then, it either exits through the trap or dies of SIGINT;
+// without delivery it would run until the test's deadline.
+func TestSignalRelay_SignalBeforeStartIsDeliveredOnStart(t *testing.T) {
+	run := startSignalRelayWrapper(t, signalRelayOptions{
+		signal: "INT", delayStart: true, exitOnTrap: true,
+	})
+	if err := syscall.Kill(run.cmd.Process.Pid, syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(run.dir, "go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-run.waited:
+		var exitErr *exec.ExitError
+		killed := errors.As(err, &exitErr) && exitErr.ExitCode() == 128+int(syscall.SIGINT)
+		raw, _ := os.ReadFile(filepath.Join(run.dir, "count"))
+		trapped := err == nil && strings.TrimSpace(string(raw)) == "1"
+		if !killed && !trapped {
+			t.Fatalf("wrapper exit = %v output = %s", err, run.output.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("pending SIGINT was not delivered to the command")
 	}
 }
 
