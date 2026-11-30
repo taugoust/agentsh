@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -291,6 +293,7 @@ func newNixDaemonFixture(t *testing.T) *nixDaemonFixture {
 		TargetUID:     1000,
 	}, auth, f.kernel, f.units, f.gate, cgroups)
 	f.manager.helperPID = 7
+	f.manager.proxyOwner = func(netip.AddrPort, uint32) error { return nil }
 	f.manager.ownerAlive = func(owner *nixDaemonOwner) bool {
 		return owner != nil && f.alive[owner.PID]
 	}
@@ -1014,5 +1017,105 @@ func TestNixDaemonEnvironment(t *testing.T) {
 	}
 	if _, err := parseLoopbackProxy("10.0.0.1:80"); err == nil {
 		t.Fatal("non-loopback proxy accepted")
+	}
+}
+
+func TestNixDaemonStartRejectsForeignProxy(t *testing.T) {
+	f := newNixDaemonFixture(t)
+	var checked netip.AddrPort
+	var checkedUID uint32
+	f.manager.proxyOwner = func(endpoint netip.AddrPort, uid uint32) error {
+		checked, checkedUID = endpoint, uid
+		return errors.New("owned by uid 0")
+	}
+	if _, err := f.manager.StartNixDaemon(
+		context.Background(), nixPeer(100), nixStartRequest(100),
+	); err == nil {
+		t.Fatal("daemon started behind a proxy the session user does not own")
+	}
+	if checked.String() != "127.0.0.1:41000" || checkedUID != 1000 {
+		t.Fatalf("checked %s for uid %d", checked, checkedUID)
+	}
+	if f.trace.has("units.start") {
+		t.Fatalf("units started: %v", f.trace.list())
+	}
+}
+
+func TestTCPListenerOwners(t *testing.T) {
+	table := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:A028 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:A028 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 2 1 0000000000000000 20 4 30 10 -1
+   2: 0100007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3 1 0000000000000000 100 0 0 10 0
+`
+	owners, err := tcpListenerOwners(
+		strings.NewReader(table),
+		netip.MustParseAddrPort("127.0.0.1:41000"),
+	)
+	if err != nil || len(owners) != 1 || owners[0] != 1000 {
+		t.Fatalf("owners = %v, %v", owners, err)
+	}
+	owners, err = tcpListenerOwners(
+		strings.NewReader(table),
+		netip.MustParseAddrPort("127.0.0.1:3306"),
+	)
+	if err != nil || len(owners) != 1 || owners[0] != 0 {
+		t.Fatalf("owners = %v, %v", owners, err)
+	}
+	table6 := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:A028 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4 1 0000000000000000 100 0 0 10 0
+`
+	owners, err = tcpListenerOwners(
+		strings.NewReader(table6),
+		netip.MustParseAddrPort("[::1]:41000"),
+	)
+	if err != nil || len(owners) != 1 || owners[0] != 1000 {
+		t.Fatalf("ipv6 owners = %v, %v", owners, err)
+	}
+}
+
+func TestVerifyProxyListenerSeesOwnListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("no loopback TCP: %v", err)
+	}
+	defer ln.Close()
+	endpoint := netip.MustParseAddrPort(ln.Addr().String())
+	if err := verifyProxyListener(endpoint, uint32(os.Getuid())); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProxyListener(endpoint, uint32(os.Getuid())+1); err == nil {
+		t.Fatal("listener accepted for another uid")
+	}
+	_ = ln.Close()
+	if err := verifyProxyListener(endpoint, uint32(os.Getuid())); err == nil {
+		t.Fatal("closed listener accepted")
+	}
+}
+
+func TestNixDaemonStopRetriedByReaper(t *testing.T) {
+	f := newNixDaemonFixture(t)
+	resp, err := f.manager.StartNixDaemon(context.Background(), nixPeer(100), nixStartRequest(100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.units.stopErr = errors.New("systemd busy")
+	if _, err := f.manager.StopNixDaemon(context.Background(), nixPeer(100), StopNixDaemonRequest{
+		ProtocolVersion:          CurrentProtocolVersion,
+		SessionID:                "session-1",
+		HelperInstanceCredential: testNixCredential,
+		SupervisorPID:            100,
+		DaemonID:                 resp.DaemonID,
+	}); err == nil {
+		t.Fatal("stop succeeded although the unit did not stop")
+	}
+	if len(f.kernel.registered) != 1 {
+		t.Fatal("gate removed while the unit may still run")
+	}
+	f.units.stopErr = nil
+	// The owner is still alive; the requested stop is retried anyway.
+	f.manager.ReapNixDaemons(context.Background())
+	if f.manager.activeDaemonCount() != 0 || len(f.units.running) != 0 ||
+		len(f.kernel.registered) != 0 {
+		t.Fatalf("reaper did not retry the stop: %v", f.trace.list())
 	}
 }

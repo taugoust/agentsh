@@ -117,6 +117,9 @@ type nixDaemonRecord struct {
 	// Failed marks a launch whose compensation did not finish. The reaper
 	// retries it regardless of owner liveness.
 	Failed bool
+	// StopRequested marks a daemon whose owner asked to stop it and whose
+	// stop did not finish. The reaper retries the stop.
+	StopRequested bool
 }
 
 // NixDaemonManager starts one root nix-daemon per session in a transient
@@ -138,6 +141,8 @@ type NixDaemonManager struct {
 	cgroups    nixDaemonCgroups
 	ownerAlive func(*nixDaemonOwner) bool
 	helperPID  int
+	// proxyOwner checks that the proxy endpoint belongs to the session user.
+	proxyOwner func(netip.AddrPort, uint32) error
 
 	// mu guards only the slot map. Each session's lifecycle is serialized by
 	// its slot, so a slow systemd call for one session does not block others.
@@ -243,6 +248,7 @@ func newNixDaemonManager(
 		cgroups:    cgroups,
 		ownerAlive: defaultNixDaemonOwnerAlive,
 		helperPID:  os.Getpid(),
+		proxyOwner: verifyProxyListener,
 		slots:      make(map[string]*nixDaemonSlot),
 	}
 }
@@ -327,11 +333,12 @@ func (m *NixDaemonManager) StartNixDaemon(
 	defer m.release(sessionID, slot, true)
 	if existing := slot.rec; existing != nil {
 		existingAlive := m.ownerAlive(existing.Owner)
-		if !existing.Failed && existingAlive && sameNixDaemonOwner(existing.Owner, owner) {
+		if !existing.Failed && !existing.StopRequested && existingAlive &&
+			sameNixDaemonOwner(existing.Owner, owner) {
 			owner.close()
 			return m.response(existing), nil
 		}
-		if !existing.Failed && existingAlive {
+		if !existing.Failed && !existing.StopRequested && existingAlive {
 			owner.close()
 			return fail(fmt.Errorf("session nix daemon belongs to another live supervisor"))
 		}
@@ -379,6 +386,9 @@ func (m *NixDaemonManager) launchLocked(
 	proxy, err := req.Proxy.AddrPort()
 	if err != nil {
 		return nil, err
+	}
+	if err := m.proxyOwner(proxy, owner.UID); err != nil {
+		return nil, fmt.Errorf("session proxy endpoint: %w", err)
 	}
 	sessionID := strings.TrimSpace(req.SessionID)
 	daemonID, err := randomHex(8)
@@ -579,6 +589,7 @@ func (m *NixDaemonManager) StopNixDaemon(
 		return fail(err)
 	}
 	if err := m.stopLocked(ctx, slot, CleanupReasonSessionEnded); err != nil {
+		rec.StopRequested = true
 		return fail(err)
 	}
 	return StopNixDaemonResponse{NixDaemonResponseHeader: NixDaemonResponseHeader{OK: true}}, nil
@@ -660,6 +671,8 @@ func (m *NixDaemonManager) ReapNixDaemons(ctx context.Context) {
 			switch {
 			case rec.Failed:
 				reason = CleanupReasonRegistrationFailed
+			case rec.StopRequested:
+				reason = CleanupReasonSessionEnded
 			case !m.ownerAlive(rec.Owner):
 				reason = CleanupReasonSupervisorExit
 			case m.daemonGone(rec):
