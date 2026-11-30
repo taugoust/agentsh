@@ -986,6 +986,10 @@ in
         message = "services.agentsh.sandbox.nixDaemon requires services.agentsh.nethelper, which starts the session daemons.";
       }
       {
+        assertion = !cfg.sandbox.nixDaemon.enable || cfg.sandbox.unixSockets.enable;
+        message = "services.agentsh.sandbox.nixDaemon requires sandbox.unixSockets.enable, which keeps commands off the host daemon socket.";
+      }
+      {
         assertion =
           !cfg.sandbox.nixDaemon.enable
           || (

@@ -80,7 +80,7 @@ services.agentsh = {
 };
 ```
 
-This sets `sandbox.nix_daemon.enabled` in the generated config and passes `--nix-daemon` and `--nix-daemon-socket-dir` to every nethelper instance. At session start the supervisor asks its helper to start the daemon after the session proxy is up. The helper authorizes the request like a cgroup registration and then:
+This sets `sandbox.nix_daemon.enabled` in the generated config and passes `--nix-daemon` and `--nix-daemon-socket-dir` to every nethelper instance. At session start the supervisor asks its helper to start the daemon after the session proxy is up. The helper authorizes the request like a cgroup registration, checks that the proxy endpoint is a TCP listener owned by the session user, and then:
 
 - starts a transient root socket and service pair, `agentsh-nixd-<uid>-<session hash>-<id>`, with `KillMode=control-group`, `IPAddressDeny=any`, `IPAddressAllow=localhost`, and `PartOf=` the helper's own unit. systemd creates the socket at `<socketDir>/<uid>/<session hash>/socket`, owned by the session user with mode `0600`;
 - attaches the session's proxy-only eBPF gate to the service cgroup and pins it, exactly as for a command cgroup. Only the session proxy's TCP endpoint is reachable;
@@ -88,7 +88,7 @@ This sets `sandbox.nix_daemon.enabled` in the generated config and passes `--nix
 
 The daemon shares the host store and database. Builds stay sandboxed, ignore client options from the untrusted session user, and run in the daemon's cgroup. Substituters and `builtin:fetchurl` go through the session proxy, so the session policy must allow the configured caches.
 
-Commands get `NIX_REMOTE=unix://<session socket>` whenever the feature is on, also when the daemon could not start. Any setup failure means no daemon, a `nix_daemon_unavailable` event, and a session that runs without one. A command can still unset `NIX_REMOTE` or pass `--store`, so AgentSH also denies `connect` to the host daemon sockets (`/nix/var/nix/daemon-socket/socket`, `/run/nix/daemon-socket/socket`) and to every socket below `socketDir` except the session's own, whatever the policy allows. The check follows the working directory, symlinks and hard links of the socket path. The policy must still allow the session's socket, which is available as `${AGENTSH_NIX_DAEMON_SOCKET}`:
+Commands get `NIX_REMOTE=unix://<session socket>` whenever the feature is on, also when the daemon could not start. Any setup failure means no daemon, a `nix_daemon_unavailable` event, and a session that runs without one. A command can still unset `NIX_REMOTE` or pass `--store`, so AgentSH also denies `connect` to the host daemon sockets (`/nix/var/nix/daemon-socket/socket`, `/run/nix/daemon-socket/socket`) and to every socket below `socketDir` except the session's own, whatever the policy allows. The check resolves the address as the command's process would, through its working directory, symlinks, `/proc/self/fd` links and `..`, and compares the resulting file with the protected sockets, so hard links and bind mounts are covered too. The policy must still allow the session's socket, which is available as `${AGENTSH_NIX_DAEMON_SOCKET}`:
 
 ```yaml
 unix_socket_rules:
@@ -98,9 +98,11 @@ unix_socket_rules:
     decision: allow
 ```
 
-The guard is part of the session's own compiled policy, so it needs `policies.dir`. Like all Unix socket checks it inspects the path when the syscall is trapped, and a command that swaps a symlink between that check and the kernel's own lookup is not covered.
+The guard is part of the session's own compiled policy and needs the Unix socket monitor. AgentSH therefore rejects `sandbox.nix_daemon` without `policies.dir` or `sandbox.unix_sockets.enabled`, refuses a session that ends up without the guard, and refuses commands that would run without the monitor. Like all Unix socket checks it inspects the path when the syscall is trapped, and a command that swaps a symlink between that check and the kernel's own lookup is not covered.
 
-The daemon stops when the session ends. The helper also stops it when the owning supervisor dies, when the daemon exits, and when the helper stops. A helper that crashes leaves the daemon behind its pinned gate, and the next helper start stops it before reaping stale pins. Killing commands does not affect the daemon. Stopping the socket unit removes the socket and its per-session directory. The ephemeral helper below does not start daemons yet.
+`NIX_CONFIG` sets `trusted-users = root` after the host `nix.conf` is read, which also drops `extra-trusted-users` and `@group` entries from it. Outbound SSH stores (`ssh://`, `ssh-ng://`) are subject to the command's network gate like any other connection.
+
+The daemon stops when the session ends. If that stop fails, the supervisor retries it, and a helper that accepted the stop retries it from its reaper. The helper also stops it when the owning supervisor dies, when the daemon exits, and when the helper stops. A helper that crashes leaves the daemon behind its pinned gate, and the next helper start stops it before reaping stale pins. Killing commands does not affect the daemon. Stopping the socket unit removes the socket and its per-session directory. The ephemeral helper below does not start daemons yet.
 
 Known limit: fixed-output builds run in the host network namespace, as with the host daemon. The eBPF gate covers IP connects and sends, but not Unix sockets, so such a build can still connect to abstract Unix sockets of host services. The build sandbox hides filesystem sockets.
 
