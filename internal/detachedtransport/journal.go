@@ -157,6 +157,19 @@ func (j *Journal) NextSequence(identity Identity) uint64 {
 }
 
 func (j *Journal) Since(identity Identity, cursor uint64, limit int, kind Kind) []Record {
+	return j.SinceBudget(identity, cursor, limit, kind, 0)
+}
+
+// SinceBudget is Since bounded to records whose encoded sizes, plus one byte
+// each, fit in budget. The first record is always returned so the cursor
+// advances. A budget of zero or less is unbounded.
+func (j *Journal) SinceBudget(
+	identity Identity,
+	cursor uint64,
+	limit int,
+	kind Kind,
+	budget int,
+) []Record {
 	if j == nil {
 		return nil
 	}
@@ -166,6 +179,7 @@ func (j *Journal) Since(identity Identity, cursor uint64, limit int, kind Kind) 
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	out := make([]Record, 0, limit)
+	used := 0
 	for sequence := cursor + 1; sequence <= j.last[identity]; sequence++ {
 		record, ok := j.records[identity][sequence]
 		if !ok {
@@ -174,8 +188,18 @@ func (j *Journal) Since(identity Identity, cursor uint64, limit int, kind Kind) 
 		if kind != "" && record.Kind != kind {
 			continue
 		}
-		cloned, err := cloneRecord(record)
+		encoded, err := json.Marshal(record)
 		if err != nil {
+			continue
+		}
+		if budget > 0 {
+			used += len(encoded) + 1
+			if len(out) > 0 && used > budget {
+				break
+			}
+		}
+		var cloned Record
+		if err := json.Unmarshal(encoded, &cloned); err != nil {
 			continue
 		}
 		out = append(out, cloned)

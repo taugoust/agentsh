@@ -208,6 +208,15 @@ func (a *App) exchangeDetachedRelay(ctx context.Context, relay *detachedRelay) e
 			records = append(records, record)
 		}
 	}
+	// Send a contiguous prefix that fits the supervisor's request limit; the
+	// rest follows in later exchanges.
+	records = detachedtransport.BudgetRecords(
+		records,
+		detachedtransport.RequestRecordsBudgetBytes,
+	)
+	if len(records) > 256 {
+		records = records[:256]
+	}
 	request := detachedtransport.ExchangeRequest{
 		Version:    detachedtransport.Version,
 		Identity:   relay.identity,
