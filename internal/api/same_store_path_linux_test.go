@@ -47,6 +47,8 @@ command_rules:
 	require.NoError(t, err)
 
 	dt := unixmon.NewDepthTracker()
+	// The test PIDs are not real processes; give each a fixed start time.
+	dt.SetStartTimeReader(func(int) (uint64, bool) { return 1, true })
 	dt.RegisterSession(2000, "s1")
 	h := unixmon.NewExecveHandler(
 		unixmon.ExecveHandlerConfig{ApprovalTimeout: time.Second},

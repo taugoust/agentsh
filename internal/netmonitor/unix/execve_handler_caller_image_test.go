@@ -56,7 +56,7 @@ func TestExecveHandler_CallerImageTracking(t *testing.T) {
 	pol := &matchContextPolicy{
 		decision: PolicyDecision{Decision: "allow", EffectiveDecision: "allow", Rule: "allow"},
 	}
-	dt := NewDepthTracker()
+	dt := newTestDepthTracker()
 	dt.RegisterSession(1000, "sess")
 	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
 	ctx := context.Background()
@@ -85,7 +85,7 @@ func TestExecveHandler_NonCanonicalFilenameHasNoImage(t *testing.T) {
 	pol := &matchContextPolicy{
 		decision: PolicyDecision{Decision: "allow", EffectiveDecision: "allow", Rule: "allow"},
 	}
-	dt := NewDepthTracker()
+	dt := newTestDepthTracker()
 	dt.RecordExecveImage(1001, 1000, "sess", testPytestImage)
 	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
 
@@ -114,7 +114,7 @@ func TestExecveHandler_ApprovalOutcomeRecordsImage(t *testing.T) {
 				EffectiveDecision: "approve",
 				Rule:              "approve-unknown",
 			}}
-			dt := NewDepthTracker()
+			dt := newTestDepthTracker()
 			dt.RecordExecveImage(1001, 1000, "sess", testPytestImage)
 			h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
 			h.SetApprover(&mockApprover{approved: tt.approved})
@@ -140,7 +140,7 @@ func TestExecveHandler_CompositionSourceHasNoImage(t *testing.T) {
 	pol := &matchContextPolicy{
 		decision: PolicyDecision{Decision: "allow", EffectiveDecision: "allow", Rule: "allow"},
 	}
-	dt := NewDepthTracker()
+	dt := newTestDepthTracker()
 	dt.RecordExecveImage(pid, 1, "sess", testPytestImage)
 	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
 	h.SetCompositionPathRegistry(registry)
@@ -159,7 +159,7 @@ func TestExecveHandler_RedirectClearsImage(t *testing.T) {
 		EffectiveDecision: "redirect",
 		Rule:              "redirect",
 	}}
-	dt := NewDepthTracker()
+	dt := newTestDepthTracker()
 	dt.RecordExecveImage(1001, 1000, "sess", testPytestImage)
 	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
 
