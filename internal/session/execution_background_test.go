@@ -207,3 +207,73 @@ func TestExecutionLanes_BackgroundLeaseIsTrackedForShutdownAndFinalization(t *te
 	}
 	lease.Release(false)
 }
+
+// A queued exclusive request that must drain background lanes cannot run until
+// they finish, so it must not stall child lanes meanwhile. Once background
+// lanes are gone it again stops new child lanes from extending its drain.
+func TestExecutionLanes_DrainWaiterDoesNotStallChildLanesDuringBackground(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	background := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 2))
+	drain := acquireAsync(sess, ExecutionAdmission{CommandID: "cmd-drain"})
+	waitForExecutionWaiters(t, sess, 1, 0)
+
+	child := acquireExecutionForTest(t, sess, ExecutionAdmission{
+		CommandID: "cmd-child", LaneID: "child-a", Shared: true, SharedLimit: 2,
+	})
+	requireNotAdmitted(t, drain, "draining exclusive behind background and child lanes")
+
+	background.Release()
+	// The waiter now only waits for the child lane; new child lanes queue.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := sess.AcquireExecution(ctx, ExecutionAdmission{
+		CommandID: "cmd-child2", LaneID: "child-b", Shared: true, SharedLimit: 2,
+	})
+	var queueErr *ExecutionQueueError
+	if !errors.As(err, &queueErr) || queueErr.Failure != ExecutionQueueDeadline {
+		t.Fatalf("child admission behind a drainable exclusive waiter = %v", err)
+	}
+	child.Release()
+	requireAdmitted(t, drain, "draining exclusive after background and child").Release()
+}
+
+func TestExecutionLanes_ClosedBackgroundAdmissionFailsFast(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	running := acquireExecutionForTest(t, sess, backgroundAdmission("cmd-bg", "a", 1))
+	queued := make(chan error, 1)
+	go func() {
+		_, err := sess.AcquireExecution(
+			context.Background(),
+			backgroundAdmission("cmd-queued", "b", 1),
+		)
+		queued <- err
+	}()
+	waitForExecutionWaiters(t, sess, 0, 1)
+
+	sess.CloseBackgroundAdmission()
+	select {
+	case err := <-queued:
+		if !errors.Is(err, ErrBackgroundExecutionClosed) {
+			t.Fatalf("queued background admission = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued background admission was not refused when admission closed")
+	}
+	if _, err := sess.AcquireExecution(
+		context.Background(),
+		backgroundAdmission("cmd-new", "c", 2),
+	); !errors.Is(err, ErrBackgroundExecutionClosed) {
+		t.Fatalf("new background admission = %v", err)
+	}
+	// Other admissions are unaffected.
+	foreground := acquireExecutionForTest(
+		t,
+		sess,
+		ExecutionAdmission{CommandID: "cmd-fg", IgnoreBackground: true},
+	)
+	foreground.Release()
+	running.Release()
+
+	sess.ReopenBackgroundAdmission()
+	acquireExecutionForTest(t, sess, backgroundAdmission("cmd-again", "d", 1)).Release()
+}

@@ -976,8 +976,9 @@ func (s *grpcServer) DestroySession(
 			)
 		}
 	}
-	s.app.terminateBackgroundExecs(id, backgroundExecTerminationWait)
+	s.app.closeAndTerminateBackgroundExecs(sess)
 	if err := sess.UnmountWorkspace(); err != nil {
+		sess.ReopenBackgroundAdmission()
 		return nil, status.Error(
 			codes.Internal,
 			"workspace teardown failed and the session was retained",

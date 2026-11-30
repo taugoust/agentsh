@@ -376,7 +376,9 @@ func TestBackgroundExec_StreamFinalResultEqualsBufferedResult(t *testing.T) {
 		}
 
 		streamed := httptest.NewRecorder()
-		stream := newExecBashStream(streamed, streamed, "session-fixed", "", false, func() {})
+		stream := newExecBashStream(
+			streamed, context.Background(), "session-fixed", "", false, func() {},
+		)
 		stream.prepare("cmd-fixed", resp.Result.CommandTimeout)
 		stream.finish(resp, code, nil)
 		lines := strings.Split(strings.TrimSpace(streamed.Body.String()), "\n")
@@ -760,6 +762,7 @@ func TestBackgroundExec_SessionDestroyKillsRunningBackgroundCommand(t *testing.T
 	})
 	waitForBackgroundStart(t, started, background)
 	descendant := readPIDFile(t, pidFile)
+	unmountOrdering := recordUnmountOrdering(f.sess, descendant)
 
 	destroy := httptest.NewRecorder()
 	f.handler.ServeHTTP(
@@ -777,6 +780,9 @@ func TestBackgroundExec_SessionDestroyKillsRunningBackgroundCommand(t *testing.T
 	}
 	if got := f.sess.ActiveBackgroundExecutionCount(); got != 0 {
 		t.Fatalf("active background executions after destroy = %d", got)
+	}
+	if called, alive := unmountOrdering(); !called || alive {
+		t.Fatalf("workspace unmount called=%v while background command alive=%v", called, alive)
 	}
 }
 

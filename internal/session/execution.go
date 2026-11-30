@@ -15,6 +15,11 @@ var (
 	ErrWorkspaceBusy       = errors.New("workspace has active or queued writers")
 	ErrWorkspaceFinalizing = errors.New("workspace is finalizing")
 	ErrWorkspaceSealed     = errors.New("workspace is sealed")
+	// ErrBackgroundExecutionClosed is returned to background admission once
+	// session teardown has closed it.
+	ErrBackgroundExecutionClosed = errors.New(
+		"background execution admission is closed because the session is terminating",
+	)
 )
 
 type WorkspaceFinalizationState uint8
@@ -315,6 +320,17 @@ func (s *Session) notifyExecutionChangedLocked() {
 	s.execAdmissionChanged = make(chan struct{})
 }
 
+// blockingExclusiveWaitersLocked counts queued exclusive requests that stop new
+// child lanes from extending a drain. A queued request that also waits for
+// background lanes cannot run until they finish, possibly hours later, so it
+// does not stall child lanes while any background lane is active.
+func (s *Session) blockingExclusiveWaitersLocked() int {
+	if s.execBackgroundActive == 0 {
+		return s.execExclusiveWaiters
+	}
+	return s.execExclusiveWaiters - s.execDrainWaiters
+}
+
 func (s *Session) canAdmitExecutionLocked(req ExecutionAdmission) bool {
 	if s.workspaceFinalization != WorkspaceFinalizationOpen {
 		return false
@@ -333,7 +349,7 @@ func (s *Session) canAdmitExecutionLocked(req ExecutionAdmission) bool {
 			s.execBackgroundActive >= req.SharedLimit {
 			return false
 		}
-	} else if s.execExclusiveActive || s.execExclusiveWaiters != 0 ||
+	} else if s.execExclusiveActive || s.blockingExclusiveWaitersLocked() != 0 ||
 		s.execSharedActive >= req.SharedLimit {
 		return false
 	}
@@ -422,6 +438,11 @@ func (s *Session) AcquireExecution(
 				return nil, ErrWorkspaceSealed
 			}
 			return nil, ErrWorkspaceFinalizing
+		}
+		if req.Background && s.execBackgroundClosed {
+			s.execAdmissionMu.Unlock()
+			removeWaiter()
+			return nil, ErrBackgroundExecutionClosed
 		}
 		if ctx.Err() != nil {
 			s.execAdmissionMu.Unlock()
@@ -727,6 +748,30 @@ func (s *Session) ActiveExecutionCount() int {
 	s.execAdmissionMu.Lock()
 	defer s.execAdmissionMu.Unlock()
 	return s.execActiveCount
+}
+
+// CloseBackgroundAdmission makes queued and future background admissions fail
+// with ErrBackgroundExecutionClosed. Session teardown calls it before it
+// cancels running background commands so none can be admitted afterwards.
+func (s *Session) CloseBackgroundAdmission() {
+	if s == nil {
+		return
+	}
+	s.execAdmissionMu.Lock()
+	s.execBackgroundClosed = true
+	s.notifyExecutionChangedLocked()
+	s.execAdmissionMu.Unlock()
+}
+
+// ReopenBackgroundAdmission undoes CloseBackgroundAdmission when teardown
+// failed and the session was retained.
+func (s *Session) ReopenBackgroundAdmission() {
+	if s == nil {
+		return
+	}
+	s.execAdmissionMu.Lock()
+	s.execBackgroundClosed = false
+	s.execAdmissionMu.Unlock()
 }
 
 // ActiveBackgroundExecutionCount returns the number of admitted background

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -148,10 +149,8 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var flusher http.Flusher
 	if req.Stream {
-		var ok bool
-		if flusher, ok = w.(http.Flusher); !ok {
+		if _, ok := w.(http.Flusher); !ok {
 			writeToolError(
 				w,
 				http.StatusInternalServerError,
@@ -233,8 +232,14 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 		execCtx, cleanupCapabilityContext = contextForChildCapability(execCtx, claim)
 	}
 	defer cleanupCapabilityContext()
+	var execEntry *execCancellationEntry
 	if req.RequestID != "" {
-		if a.registerExecRequest(id, req.RequestID, cancelExec, req.Background) == nil {
+		if execEntry = a.registerExecRequest(
+			id,
+			req.RequestID,
+			cancelExec,
+			req.Background,
+		); execEntry == nil {
 			writeToolDomainError(
 				w,
 				http.StatusConflict,
@@ -283,15 +288,21 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	}
 	var stream *execBashStream
 	if req.Stream {
-		stream = newExecBashStream(w, flusher, id, req.RequestID, req.Background, cancelExec)
+		stream = a.newExecBashStream(w, r.Context(), id, req.RequestID, req.Background, cancelExec)
 		opts.onCommandPrepared = stream.prepare
 		opts.onCommandStarted = stream.start
 		opts.onOutput = stream.output
 	}
 	resp, code, err := a.execInSessionCoreWithOptions(execCtx, id, execReq, opts)
-	if stream != nil && stream.started() {
-		stream.finish(resp, code, err)
-		return
+	// The lease is released and the process group is gone; teardown waiting on
+	// this request no longer needs to wait for the client.
+	execEntry.markReleased()
+	if stream != nil {
+		if stream.isStarted() {
+			stream.finish(resp, code, err)
+			return
+		}
+		stream.close()
 	}
 	if err != nil {
 		writeToolError(w, code, err.Error())
@@ -357,13 +368,20 @@ func execCancellationKey(sessionID, requestID string) string {
 }
 
 // execCancellationEntry is one active request_id-addressable exec_bash call.
-// done closes when the handler has finished with the command, including its
-// process-group cleanup.
+// done closes once the command has released its execution lease (after its
+// process-group cleanup) or the handler has finished, whichever is first.
 type execCancellationEntry struct {
 	sessionID  string
 	cancel     context.CancelFunc
 	background bool
 	done       chan struct{}
+	once       sync.Once
+}
+
+func (e *execCancellationEntry) markReleased() {
+	if e != nil {
+		e.once.Do(func() { close(e.done) })
+	}
 }
 
 func (a *App) registerExecCancellation(
@@ -411,9 +429,7 @@ func (a *App) unregisterExecCancellation(sessionID, requestID string) {
 	entry := a.execCancellations[key]
 	delete(a.execCancellations, key)
 	a.execCancellationMu.Unlock()
-	if entry != nil {
-		close(entry.done)
-	}
+	entry.markReleased()
 }
 
 func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {

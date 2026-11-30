@@ -2113,6 +2113,15 @@ type internalExecOptions struct {
 	onOutput          func(stream string, chunk []byte)
 }
 
+// originLaneID is the subagent lane recorded on approval origins. Only child
+// lanes belong to a subagent; parent background lanes are the parent's own.
+func (o internalExecOptions) originLaneID() string {
+	if o.backgroundExecution {
+		return ""
+	}
+	return o.executionLaneID
+}
+
 type internalSensitiveExecResult struct {
 	ExitCode        int
 	Stdout          []byte
@@ -2226,6 +2235,10 @@ func (a *App) execInSessionCoreWithOptions(
 		case errors.Is(admissionErr, errChildCapabilityRevoked):
 			code = "E_CHILD_CAPABILITY_REVOKED"
 			status = http.StatusForbidden
+		case errors.Is(admissionErr, session.ErrBackgroundExecutionClosed):
+			kind = types.ExecFailurePreExec
+			code = "E_SESSION_TERMINATING"
+			status = http.StatusConflict
 		case errors.As(admissionErr, &queueErr) &&
 			queueErr.Failure == session.ExecutionQueueDeadline:
 			kind = types.ExecFailureQueueTimeout
@@ -2424,7 +2437,7 @@ func (a *App) execInSessionCoreWithOptions(
 		args:       req.Args,
 		cwd:        originCwd,
 		actor:      req.Actor,
-		laneID:     opts.executionLaneID,
+		laneID:     opts.originLaneID(),
 		sensitive:  opts.sensitive,
 		processPID: runtimeState.CurrentProcessPID,
 	})

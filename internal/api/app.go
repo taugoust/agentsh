@@ -127,6 +127,9 @@ type App struct {
 
 	execCancellationMu sync.Mutex
 	execCancellations  map[string]*execCancellationEntry
+	// Test seams for streamed exec_bash, guarded by execCancellationMu.
+	execStreamWriteTimeout time.Duration
+	execStreamCreated      func(*execBashStream)
 
 	childCapabilityMu sync.Mutex
 	childCapabilities map[[32]byte]*childCapabilityRecord
@@ -1439,9 +1442,11 @@ func (a *App) destroySession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Background commands outlive their foreground callers by design; kill their
-	// process groups before the workspace they run in is removed.
-	a.terminateBackgroundExecs(id, backgroundExecTerminationWait)
+	// process groups before the workspace they run in is removed, and admit no
+	// new ones while teardown proceeds.
+	a.closeAndTerminateBackgroundExecs(s)
 	if err := s.UnmountWorkspace(); err != nil {
+		s.ReopenBackgroundAdmission()
 		writeJSON(
 			w,
 			http.StatusInternalServerError,
