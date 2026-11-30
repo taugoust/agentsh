@@ -7,6 +7,9 @@ import "sync"
 type ExecveState struct {
 	Depth     int
 	SessionID string
+	// Image is the canonical executable path the handler last allowed this
+	// PID to exec. Empty when unknown.
+	Image string
 }
 
 // DepthTracker tracks execution depth per PID.
@@ -49,6 +52,18 @@ func (dt *DepthTracker) RecordExecve(pid int, parentPID int) {
 // preserving that session prevents nested exec approvals from becoming
 // sessionless when the first tracked parent was discovered without ancestry.
 func (dt *DepthTracker) RecordExecveWithSession(pid int, parentPID int, fallbackSessionID string) {
+	dt.RecordExecveImage(pid, parentPID, fallbackSessionID, "")
+}
+
+// RecordExecveImage records an allowed execve like RecordExecveWithSession and
+// sets the PID's image to the canonical executable it now runs. An empty image
+// clears any previous image, because the PID no longer runs it.
+func (dt *DepthTracker) RecordExecveImage(
+	pid int,
+	parentPID int,
+	fallbackSessionID string,
+	image string,
+) {
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 
@@ -62,12 +77,14 @@ func (dt *DepthTracker) RecordExecveWithSession(pid int, parentPID int, fallback
 			dt.state[pid] = ExecveState{
 				Depth:     existing.Depth,
 				SessionID: firstNonEmptyString(existing.SessionID, fallbackSessionID),
+				Image:     image,
 			}
 		} else {
 			// Truly unknown - start at depth 0
 			dt.state[pid] = ExecveState{
 				Depth:     0,
 				SessionID: fallbackSessionID,
+				Image:     image,
 			}
 		}
 		return
@@ -76,7 +93,38 @@ func (dt *DepthTracker) RecordExecveWithSession(pid int, parentPID int, fallback
 	dt.state[pid] = ExecveState{
 		Depth:     parentState.Depth + 1,
 		SessionID: firstNonEmptyString(parentState.SessionID, fallbackSessionID),
+		Image:     image,
 	}
+}
+
+// ClearImage forgets the tracked image of pid while keeping its depth and
+// session, for execs whose resulting image is not the checked executable.
+func (dt *DepthTracker) ClearImage(pid int) {
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+
+	if state, ok := dt.state[pid]; ok && state.Image != "" {
+		state.Image = ""
+		dt.state[pid] = state
+	}
+}
+
+// CallerImage returns the canonical image of the process calling execve. A
+// tracked PID is re-executing itself, as a makeWrapper script does with exec,
+// so its own image is used even when that is unknown. An untracked PID is a
+// new child whose pre-exec image is its parent's. It returns "" when the
+// image is not known.
+func (dt *DepthTracker) CallerImage(pid int, parentPID int) string {
+	dt.mu.RLock()
+	defer dt.mu.RUnlock()
+
+	if state, ok := dt.state[pid]; ok {
+		return state.Image
+	}
+	if state, ok := dt.state[parentPID]; ok {
+		return state.Image
+	}
+	return ""
 }
 
 func firstNonEmptyString(values ...string) string {

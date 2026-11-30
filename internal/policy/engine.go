@@ -36,6 +36,16 @@ type CommandMatchContext struct {
 	WorkingDirectory string
 }
 
+// ExecveMatchContext carries runtime facts about an execve that are not part
+// of the command identity. The zero value means nothing is known, so rules
+// that depend on these facts do not match.
+type ExecveMatchContext struct {
+	// CallerImage is the canonical executable path of the process calling
+	// execve, as last allowed by the execve handler for that process or its
+	// parent. Empty when unknown.
+	CallerImage string
+}
+
 const (
 	CommandProvenanceNone          CommandProvenance = ""
 	CommandProvenanceDirenvRefresh CommandProvenance = "direnv_refresh"
@@ -1017,6 +1027,11 @@ func (e *Engine) matchCommandRules(
 		if !r.rule.Context.MatchesDepth(0) {
 			continue
 		}
+		// The pre-check has no calling process image, so same_store_path rules
+		// apply only to runtime execve checks.
+		if r.rule.Context.SameStorePath {
+			continue
+		}
 		if !workingDirectoryMatches(r.workingDirectoryRoots, matchContext.WorkingDirectory) {
 			continue
 		}
@@ -1716,6 +1731,27 @@ func (e *Engine) CheckExecveWithAliasesProvenance(
 	depth int,
 	provenance CommandProvenance,
 ) Decision {
+	return e.CheckExecveWithMatchContext(
+		filename,
+		aliases,
+		argv,
+		depth,
+		provenance,
+		ExecveMatchContext{},
+	)
+}
+
+// CheckExecveWithMatchContext is like CheckExecveWithAliasesProvenance, but
+// also evaluates rule conditions that depend on the calling process. filename
+// must be the canonical executable path for same_store_path rules to match.
+func (e *Engine) CheckExecveWithMatchContext(
+	filename string,
+	aliases []string,
+	argv []string,
+	depth int,
+	provenance CommandProvenance,
+	matchContext ExecveMatchContext,
+) Decision {
 	candidates := execveCommandCandidates(filename, aliases)
 
 	for _, r := range e.compiledCommandRules {
@@ -1724,6 +1760,10 @@ func (e *Engine) CheckExecveWithAliasesProvenance(
 		}
 		// Check depth/context constraint first
 		if !r.rule.Context.MatchesDepth(depth) {
+			continue
+		}
+		if r.rule.Context.SameStorePath &&
+			!MatchesSameStorePath(matchContext.CallerImage, filename) {
 			continue
 		}
 		if len(r.workingDirectoryRoots) > 0 {

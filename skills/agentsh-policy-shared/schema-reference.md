@@ -119,9 +119,16 @@ Object form (explicit):
 context:
   min_depth: 0                 # Minimum process ancestry depth
   max_depth: -1                # Maximum depth (-1 = unlimited)
+  same_store_path: false       # Only execs from a caller in the same Nix store path
 ```
 
 Default (if omitted): all depths (`min_depth: 0`, `max_depth: -1`).
+
+`same_store_path: true` matches a runtime execve only when the calling process
+image and the target are distinct files in the same `/nix/store/<hash>-<name>`
+path after symlink resolution (for example a makeWrapper script exec'ing its
+`.name-wrapped` target). It never matches the top-level command pre-check,
+unknown callers, or paths outside `/nix/store`.
 
 **command_rules[].redirect_to object:**
 

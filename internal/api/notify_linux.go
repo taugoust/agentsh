@@ -163,6 +163,26 @@ func (w *policyEngineWrapper) CheckExecveWithAliasesAndProvenance(
 	)
 }
 
+func (w *policyEngineWrapper) CheckExecveWithMatchContext(
+	filename string,
+	aliases []string,
+	argv []string,
+	depth int,
+	provenance string,
+	match unixmon.ExecveMatchContext,
+) unixmon.PolicyDecision {
+	return w.toUnixPolicyDecision(
+		w.engine.CheckExecveWithMatchContext(
+			filename,
+			aliases,
+			argv,
+			depth,
+			policy.CommandProvenance(provenance),
+			policy.ExecveMatchContext{CallerImage: match.CallerImage},
+		),
+	)
+}
+
 func (w *policyEngineWrapper) toUnixPolicyDecision(dec policy.Decision) unixmon.PolicyDecision {
 	// Return both PolicyDecision (for logging) and EffectiveDecision (for enforcement)
 	return unixmon.PolicyDecision{
