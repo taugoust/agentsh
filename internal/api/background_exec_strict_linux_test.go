@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/netmonitor"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -98,6 +99,8 @@ func TestBackgroundExec_StrictOverlapKeepsProxyAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upstream.Close()
+	// The upstream stands in for an external server, not a supervisor listener.
+	defer netmonitor.ExemptListenerForTesting(upstream.Addr())()
 	var upstreamWG sync.WaitGroup
 	upstreamWG.Add(1)
 	go func() {

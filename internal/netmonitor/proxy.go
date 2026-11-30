@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
@@ -466,10 +467,101 @@ func connectDialTarget(in connectDialTargetInput) resolvedConnectDialTarget {
 
 func (p *Proxy) dial(ctx context.Context, network string, address string) (net.Conn, error) {
 	if p != nil && p.dialContext != nil {
+		if _, err := netip.ParseAddrPort(address); err == nil {
+			if err := p.refuseSupervisorListenerDial(network, address, nil); err != nil {
+				return nil, err
+			}
+		}
 		return p.dialContext(ctx, network, address)
 	}
-	dialer := &net.Dialer{Timeout: 20 * time.Second}
+	dialer := &net.Dialer{Timeout: 20 * time.Second, Control: p.refuseSupervisorListenerDial}
 	return dialer.DialContext(ctx, network, address)
+}
+
+// refuseSupervisorListenerDial is the net.Dialer Control hook for upstream
+// dials. It runs for every connection attempt with the exact resolved
+// address, so redirects, hostnames and every proxy code path go through it.
+// The session's own LLM proxy is the one supervisor listener a sandboxed
+// command may already reach directly, so reaching it through this proxy
+// grants nothing new and stays allowed.
+func (p *Proxy) refuseSupervisorListenerDial(
+	network string,
+	address string,
+	_ syscall.RawConn,
+) error {
+	if !strings.HasPrefix(network, "tcp") {
+		return nil
+	}
+	target, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: unparseable dial address %q", ErrSupervisorListenerTarget, address)
+	}
+	if llm, ok := p.sessionLLMProxyEndpoint(); ok &&
+		target.Addr().Unmap() == llm.Addr().Unmap() && target.Port() == llm.Port() {
+		return nil
+	}
+	return checkSupervisorListenerTarget(target)
+}
+
+func (p *Proxy) sessionLLMProxyEndpoint() (netip.AddrPort, bool) {
+	if p == nil || p.sess == nil {
+		return netip.AddrPort{}, false
+	}
+	raw := strings.TrimSpace(p.sess.LLMProxyURL())
+	if raw == "" {
+		return netip.AddrPort{}, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(u.Host)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return ap, true
+}
+
+// refuseSupervisorListener reports a dial refused by the supervisor listener
+// guard as a denied connection and answers the client with 403.
+func (p *Proxy) refuseSupervisorListener(
+	client net.Conn,
+	commandID string,
+	host string,
+	hostPort string,
+	port int,
+	dec policy.Decision,
+	fields map[string]any,
+	dialErr error,
+	writeResponse bool,
+) {
+	denied := dec
+	denied.EffectiveDecision = types.DecisionDeny
+	denied.Rule = supervisorListenerRule
+	denied.Message = ErrSupervisorListenerTarget.Error()
+	fields["proxy_error"] = dialErr.Error()
+	ev := p.emitNetEvent(
+		context.Background(),
+		"net_connect",
+		commandID,
+		host,
+		hostPort,
+		port,
+		denied,
+		fields,
+	)
+	if writeResponse {
+		msg := ErrSupervisorListenerTarget.Error() + "\n"
+		_, _ = io.WriteString(
+			client,
+			"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: "+
+				strconv.Itoa(len(msg))+"\r\n\r\n"+msg,
+		)
+	}
+	if p.emit != nil {
+		_ = p.emit.AppendEvent(context.Background(), ev)
+		p.emit.Publish(ev)
+	}
 }
 
 func (p *Proxy) lookup(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -1005,6 +1097,20 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	)
 
 	up, err := p.dial(ctx, dialTarget.Network, dialTarget.Address)
+	if errors.Is(err, ErrSupervisorListenerTarget) {
+		p.refuseSupervisorListener(
+			client,
+			commandID,
+			host,
+			hostPort,
+			port,
+			dec,
+			eventFields,
+			err,
+			!tunnelEstablished,
+		)
+		return nil
+	}
 	if err != nil {
 		if !tunnelEstablished {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -1361,6 +1467,20 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	}
 
 	resp, err := transport.RoundTrip(req)
+	if errors.Is(err, ErrSupervisorListenerTarget) {
+		p.refuseSupervisorListener(
+			client,
+			commandID,
+			host,
+			hostPort,
+			port,
+			dec,
+			connectFields,
+			err,
+			true,
+		)
+		return nil
+	}
 	if err != nil {
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return nil
