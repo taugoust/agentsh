@@ -853,6 +853,8 @@ func TestNixDaemonSystemdRunArgs(t *testing.T) {
 		"--socket-property=SocketUser=1000",
 		"--socket-property=SocketMode=0600",
 		"--socket-property=RemoveOnStop=yes",
+		// Nix 2.35 only accepts on activated fds named nix-daemon.socket.
+		"--socket-property=FileDescriptorName=nix-daemon.socket",
 		"--property=KillMode=control-group",
 		"--property=IPAddressDeny=any",
 		"--property=IPAddressAllow=localhost",
@@ -865,6 +867,30 @@ func TestNixDaemonSystemdRunArgs(t *testing.T) {
 	}
 	if args[len(args)-4] != "--" || args[len(args)-3] != "/nix/store/x/bin/agentsh" {
 		t.Fatalf("command must follow --: %v", args)
+	}
+}
+
+// Nix 2.35 and later skip socket-activated fds whose LISTEN_FDNAMES entry is
+// not nix-daemon.socket. systemd names the fd after the socket unit unless
+// FileDescriptorName is set, so the daemon would never accept.
+func TestNixDaemonSystemdRunArgsNameSocketForNixDaemon(t *testing.T) {
+	args := systemdRunArgs(nixDaemonUnitSpec{
+		Base:       "agentsh-nixd-1000-abc-1",
+		SocketPath: "/nix/var/nix/agentsh/1000/abc/socket",
+		ExecStart:  []string{"/nix/store/x/bin/agentsh"},
+	})
+	end := slices.Index(args, "--")
+	if end < 0 {
+		t.Fatalf("systemd-run args lack --: %v", args)
+	}
+	var names []string
+	for _, arg := range args[:end] {
+		if v, ok := strings.CutPrefix(arg, "--socket-property=FileDescriptorName="); ok {
+			names = append(names, v)
+		}
+	}
+	if !slices.Equal(names, []string{"nix-daemon.socket"}) {
+		t.Fatalf("socket fd names = %q, want [nix-daemon.socket]: %v", names, args)
 	}
 }
 

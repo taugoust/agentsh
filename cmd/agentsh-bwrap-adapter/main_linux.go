@@ -138,9 +138,7 @@ func runAdapter(args []string) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for sig := range signals {
-			_ = command.Process.Signal(sig)
-		}
+		forwardSignals(signals, command.Process.Pid)
 	}()
 	waitErr := command.Wait()
 	signal.Stop(signals)
@@ -315,15 +313,39 @@ func runChild(nonce string) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for received := range signals {
-			_ = payload.Process.Signal(received)
-		}
+		forwardSignals(signals, payload.Process.Pid)
 	}()
 	waitErr := payload.Wait()
 	signal.Stop(signals)
 	close(signals)
 	<-done
 	return propagateProcessStatus(waitErr)
+}
+
+// forwardSignals forwards caught signals until signals is closed. The adapter,
+// the namespace launcher and the internal child stay in the caller's process
+// group, so every signal sent to that group (a terminal key, the
+// agentsh-unixwrap relay, a supervisor group kill) already reaches each of
+// them and the payload. Forwarding such a signal would deliver it twice, so a
+// signal is forwarded only to a child that has left this process's group
+// (bwrap --new-session), and then to the child's whole group. A signal sent to
+// one of these processes alone is not passed on; no supervisor path does that.
+func forwardSignals(signals <-chan os.Signal, childPID int) {
+	for sig := range signals {
+		forwardSignal(childPID, sig)
+	}
+}
+
+func forwardSignal(childPID int, sig os.Signal) {
+	value, ok := sig.(syscall.Signal)
+	if !ok || childPID <= 0 {
+		return
+	}
+	childGroup, err := unix.Getpgid(childPID)
+	if err != nil || childGroup <= 0 || childGroup == unix.Getpgrp() {
+		return
+	}
+	_ = unix.Kill(-childGroup, value)
 }
 
 func chdirComposedRoot(cwd string) error {

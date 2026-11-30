@@ -65,12 +65,15 @@ func ptraceExecAttach(
 		switch status.Reason {
 		case ptrace.ExitNormal:
 			if status.Signal != 0 {
-				code = -1 // matches ee.ExitCode() for signaled processes
+				// Matches commandExitCode for the untraced paths and the shell.
+				code = 128 + status.Signal
 			} else {
 				code = status.Code
 			}
 		case ptrace.ExitVanished:
-			code = -1 // process disappeared, treat like signaled
+			// The process disappeared and its wait status is unknown; there is
+			// no signal number to report.
+			code = -1
 			slog.Warn("traced process vanished (ESRCH)", "pid", pid)
 		case ptrace.ExitTracerDown:
 			code = 127 // infrastructure failure

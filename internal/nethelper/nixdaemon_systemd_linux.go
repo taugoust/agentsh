@@ -49,11 +49,18 @@ func (u systemdNixDaemonUnits) run(
 	return out, nil
 }
 
+// nixDaemonSocketFDName is the LISTEN_FDNAMES entry nix-daemon accepts.
+// Since Nix 2.35 it ignores socket-activated fds with any other name, so
+// without it the daemon never accepts a connection. Older Nix ignores the
+// name.
+const nixDaemonSocketFDName = "nix-daemon.socket"
+
 // systemdRunArgs builds the systemd-run invocation for a daemon unit pair.
 // systemd creates the socket with the session user's ownership and mode 0600
-// and passes it to the service. The service's own IP firewall allows only
-// loopback, below the AgentSH proxy-only gate, so the daemon cannot reach the
-// network directly even before that gate is attached.
+// and passes it to the service under the fd name nix-daemon expects. The
+// service's own IP firewall allows only loopback, below the AgentSH
+// proxy-only gate, so the daemon cannot reach the network directly even
+// before that gate is attached.
 func systemdRunArgs(spec nixDaemonUnitSpec) []string {
 	args := []string{
 		"--quiet",
@@ -67,6 +74,7 @@ func systemdRunArgs(spec nixDaemonUnitSpec) []string {
 		"--socket-property=SocketMode=0600",
 		"--socket-property=DirectoryMode=0755",
 		"--socket-property=RemoveOnStop=yes",
+		"--socket-property=FileDescriptorName=" + nixDaemonSocketFDName,
 		"--property=Type=exec",
 		"--property=KillMode=control-group",
 		"--property=TimeoutStopSec=10s",

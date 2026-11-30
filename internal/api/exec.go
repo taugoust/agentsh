@@ -668,11 +668,15 @@ func runCommandWithResourcesResolvedTimeout(
 	pgid := 0
 	var handlerLifecycle *wrapperHandlerLifecycle
 	defer func() { handlerLifecycle.cancelHandlers() }()
+	commandState := session.CommandRuntimeState(s)
+	if extra != nil && extra.commandState != nil {
+		commandState = extra.commandState
+	}
+	// processReaped forgets the PID as soon as the command has been reaped, so
+	// a later lookup (exec_bash signal, kill) cannot reach a reused PID while
+	// the execution lease is still held.
+	processReaped := func() { commandState.SetCurrentProcessPID(0) }
 	if cmd.Process != nil {
-		commandState := session.CommandRuntimeState(s)
-		if extra != nil && extra.commandState != nil {
-			commandState = extra.commandState
-		}
 		commandState.SetCurrentProcessPID(cmd.Process.Pid)
 		pgid = getProcessGroupID(cmd.Process.Pid)
 		if tracer == nil {
@@ -807,6 +811,7 @@ func runCommandWithResourcesResolvedTimeout(
 				cmd.Process.Pid,
 			)
 			result := waitExit()
+			processReaped()
 			completeCommandExecution(ctx, time.Now())
 			close(ptraceDone)
 			handlerCancel()
@@ -910,6 +915,7 @@ func runCommandWithResourcesResolvedTimeout(
 				cmd.Process.Pid,
 			)
 			result := waitExit()
+			processReaped()
 			completeCommandExecution(ctx, time.Now())
 			close(ptraceDone) // stop context watcher immediately after exit
 			// On tracer shutdown, force-kill child before draining pipes
@@ -1011,6 +1017,7 @@ func runCommandWithResourcesResolvedTimeout(
 		extra == nil,
 	)
 	waitErr := cmd.Wait()
+	processReaped()
 	completeCommandExecution(ctx, time.Now())
 	waitDuration := time.Since(waitStart)
 	stdout, stderr = stdoutW.Bytes(), stderrW.Bytes()
@@ -1063,7 +1070,8 @@ func runCommandWithResourcesResolvedTimeout(
 		return 0, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc, resources, err
 	}
 	if ee := (*exec.ExitError)(nil); errors.As(waitErr, &ee) {
-		return ee.ExitCode(), stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc,
+		return commandExitCode(ee.ProcessState), stdout, stderr, stdoutTotal, stderrTotal,
+			stdoutTrunc, stderrTrunc,
 			resources, err
 	}
 	return 127, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc, resources,

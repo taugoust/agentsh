@@ -284,6 +284,9 @@ func (a *App) startPTY(
 			ExtraFiles:      extraProcessFiles(extraCfg),
 			CommandBoundary: commandBoundary,
 			PreExec:         preExec,
+			// A wrapped command's session leader is an agentsh-unixwrap payload
+			// parent or jail init that relays signals to its process group.
+			SignalLeaderOnly: extraCfg != nil && extraCfg.notifyParentSock != nil,
 			FinalizePreExecFailure: func(
 				processState *os.ProcessState,
 				waitErr, cleanupErr, preExecErr error,

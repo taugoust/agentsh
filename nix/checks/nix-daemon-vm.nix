@@ -6,11 +6,11 @@
 {
   pkgs,
   self,
+  nix ? pkgs.nix,
 }:
 let
   system = pkgs.stdenv.hostPlatform.system;
   agentsh = self.packages.${system}.default;
-  nix = pkgs.nix;
   bb = pkgs.busybox;
   curl = pkgs.curl;
   secret = "TOP-SECRET-agentsh6";
@@ -521,11 +521,16 @@ pkgs.testers.runNixOSTest {
         assert set(values["IPAddressDeny"].split()) == {"0.0.0.0/0", "::/0"}, props
         assert set(values["IPAddressAllow"].split()) == {"127.0.0.0/8", "::1/128"}, props
         assert "KillMode=control-group" in props and "PartOf=agentsh-nethelper-alice.service" in props, props
+        # Nix 2.35 accepts only on activated fds named nix-daemon.socket.
+        sprops = agent.succeed(f"systemctl show -p FileDescriptorName {UNIT1.replace('.service', '.socket')}")
+        print(sprops)
+        assert "FileDescriptorName=nix-daemon.socket" in sprops, sprops
 
     with subtest("host daemon socket is denied in the session"):
         # The policy allows these sockets. AgentSH denies them anyway.
         rc, out = sx(s1, f"{NIX} store info 2>&1")
-        assert rc == 0, out
+        print(f"session daemon store info: rc={rc}\n{out}")
+        assert rc == 0 and "Version: ${nix.version}" in out, out
         host = "/nix/var/nix/daemon-socket/socket"
         for probe, paths in (
             ("unset NIX_REMOTE; " + NIX + " store info 2>&1", [host]),

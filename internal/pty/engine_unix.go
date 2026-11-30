@@ -45,6 +45,12 @@ type StartRequest struct {
 		waitErr, cleanupErr, preExecErr error,
 	) error
 	PreExecFailureGrace time.Duration
+
+	// SignalLeaderOnly makes Signal target the session leader alone. Set it
+	// when the leader relays signals to its process group itself (an
+	// agentsh-unixwrap wrapper); signalling the group too would deliver every
+	// signal twice.
+	SignalLeaderOnly bool
 }
 
 type Session struct {
@@ -54,7 +60,8 @@ type Session struct {
 	outCh   chan []byte
 	outDone chan struct{}
 
-	pid int
+	pid              int
+	signalLeaderOnly bool
 
 	cleanupOnce sync.Once
 	cleanup     func() error
@@ -101,6 +108,9 @@ func (s *Session) Signal(sig syscall.Signal) error {
 	if s == nil || s.cmd == nil || s.cmd.Process == nil {
 		return errors.New("process not started")
 	}
+	if s.signalLeaderOnly && leaderRelays(sig) {
+		return s.cmd.Process.Signal(sig)
+	}
 	// Signal the process group for job control semantics.
 	pgid, err := syscall.Getpgid(s.cmd.Process.Pid)
 	if err != nil {
@@ -123,9 +133,33 @@ func (s *Session) Wait() (exitCode int, err error) {
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		return ee.ExitCode(), cleanupErr
+		return exitStatusCode(ee.ProcessState), cleanupErr
 	}
 	return 127, errors.Join(err, cleanupErr)
+}
+
+// leaderRelays reports whether a relaying session leader passes sig on. Other
+// signals, SIGKILL in particular, still go to the whole group.
+func leaderRelays(sig syscall.Signal) bool {
+	switch sig {
+	case syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM,
+		syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH:
+		return true
+	default:
+		return false
+	}
+}
+
+// exitStatusCode reports a process ended by a signal as 128+signo, like a
+// shell and the exec paths, instead of os/exec's -1.
+func exitStatusCode(state *os.ProcessState) int {
+	if state == nil {
+		return -1
+	}
+	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return state.ExitCode()
 }
 
 type Engine struct{}
@@ -187,7 +221,10 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (*Session, error) 
 
 	outCh := make(chan []byte, 16)
 	outDone := make(chan struct{})
-	sess := &Session{cmd: cmd, master: master, outCh: outCh, outDone: outDone}
+	sess := &Session{
+		cmd: cmd, master: master, outCh: outCh, outDone: outDone,
+		signalLeaderOnly: req.SignalLeaderOnly,
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = master.Close()
