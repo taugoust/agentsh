@@ -200,9 +200,18 @@ func TestCommandTimeoutSharedAllowanceExpiresWhenPreStartWaitUsedDeadline(t *tes
 	if used < 2*timeout {
 		t.Fatalf("allowance used = %s, want at least the pre-start wait %s", used, 2*timeout)
 	}
-	// The expired timer neither spends nor accepts more of the allowance.
-	extender.cancelContext()
+	// The expired timer refuses a later extension and never arms a timer.
+	extender.mu.Lock()
+	deadline, maximum := extender.deadline, extender.maximumDeadline
+	extender.mu.Unlock()
 	allowance.extend(time.Second)
+	extender.mu.Lock()
+	defer extender.mu.Unlock()
+	if !extender.deadline.Equal(deadline) || !extender.maximumDeadline.Equal(maximum) ||
+		extender.timer != nil {
+		t.Fatalf("expired extender changed: deadline %v maximum %v timer %v",
+			extender.deadline, extender.maximumDeadline, extender.timer)
+	}
 	if got := allowanceUsed(); got != used {
 		t.Fatalf("allowance used = %s after expiry, want %s", got, used)
 	}
