@@ -65,6 +65,45 @@ A generated profile fragment selects the instance by numeric UID, exports only t
 
 The transient user service uses `Delegate=yes`, a private temporary directory/keyring, `NoNewPrivileges`, a private umask, and no core dumps. Direct launch and a missing user manager remain explicit degraded fallbacks; they are not cgroup evidence.
 
+## Per-session Nix daemons
+
+A fixed-output derivation built through the host `nix-daemon` runs outside the session's cgroup, so it can fetch anything the host can reach (agentsh#6). With `sandbox.nixDaemon.enable = true` each session gets its own root `nix-daemon` that follows the session's network policy:
+
+```nix
+services.agentsh = {
+  nethelper.enable = true; # required, see above
+  sandbox.nixDaemon = {
+    enable = true;
+    # package = config.nix.package;
+    # socketDir = "/nix/var/nix/agentsh";
+  };
+};
+```
+
+This sets `sandbox.nix_daemon.enabled` in the generated config and passes `--nix-daemon` and `--nix-daemon-socket-dir` to every nethelper instance. At session start the supervisor asks its helper to start the daemon after the session proxy is up. The helper authorizes the request like a cgroup registration and then:
+
+- starts a transient root socket and service pair, `agentsh-nixd-<uid>-<session hash>-<id>`, with `KillMode=control-group`, `IPAddressDeny=any`, `IPAddressAllow=localhost`, and `PartOf=` the helper's own unit. systemd creates the socket at `<socketDir>/<uid>/<session hash>/socket`, owned by the session user with mode `0600`;
+- attaches the session's proxy-only eBPF gate to the service cgroup and pins it, exactly as for a command cgroup. Only the session proxy's TCP endpoint is reachable;
+- only then releases the service's main process, an `agentsh nethelper nix-daemon-exec` wrapper, which execs `nix-daemon` with `http(s)_proxy` set to the session proxy and `NIX_CONFIG` forcing `trusted-users = root`, `sandbox = true`, `sandbox-fallback = false`, `use-cgroups = false` and `builders =`.
+
+The daemon shares the host store and database. Builds stay sandboxed, ignore client options from the untrusted session user, and run in the daemon's cgroup. Substituters and `builtin:fetchurl` go through the session proxy, so the session policy must allow the configured caches.
+
+Commands get `NIX_REMOTE=unix://<session socket>` whenever the feature is on, also when the daemon could not start, so Nix never falls back to the host daemon. Any setup failure means no daemon, a `nix_daemon_unavailable` event, and a session that runs without one. The socket path is available to policies as `${AGENTSH_NIX_DAEMON_SOCKET}`. Allow it and deny the host daemon and the other sessions' sockets:
+
+```yaml
+unix_socket_rules:
+  - name: allow-session-nix-daemon
+    paths: ["${AGENTSH_NIX_DAEMON_SOCKET:-/nonexistent}"]
+    operations: [connect]
+    decision: allow
+  - name: deny-other-nix-daemons
+    paths: ["/nix/var/nix/daemon-socket/socket", "/nix/var/nix/agentsh/**"]
+    operations: [connect]
+    decision: deny
+```
+
+The daemon stops when the session ends. The helper also stops it when the owning supervisor dies, when the daemon exits, and when the helper stops. A helper that crashes leaves the daemon behind its pinned gate, and the next helper start stops it before reaping stale pins. Killing commands does not affect the daemon. The ephemeral helper below does not start daemons yet.
+
 ## Ephemeral helper for remote Home Manager hosts
 
 A trusted parent `pi --ssh` workflow may create one temporary helper lease when the remote Linux host has AgentSH in an immutable Nix store path and the remote user has sudo, but no persistent helper service. This is an alternative activation lifecycle for the same fixed helper backend and authorization contract, not a weaker enforcement tier.
