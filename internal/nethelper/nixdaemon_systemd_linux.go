@@ -1,0 +1,399 @@
+//go:build linux
+
+package nethelper
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+var osGetpid = os.Getpid
+
+// systemdNixDaemonUnits runs daemon units as transient systemd units. The
+// helper talks to systemd through its private root socket, so it needs no
+// extra capabilities and never creates cgroups or socket files itself.
+type systemdNixDaemonUnits struct {
+	systemdRun string
+	systemctl  string
+}
+
+func (u systemdNixDaemonUnits) run(
+	ctx context.Context,
+	path string,
+	args ...string,
+) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=/var/empty", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return out, fmt.Errorf("%s %s: %w: %s", filepath.Base(path), args[0], err, msg)
+		}
+		return out, fmt.Errorf("%s %s: %w", filepath.Base(path), args[0], err)
+	}
+	return out, nil
+}
+
+// systemdRunArgs builds the systemd-run invocation for a daemon unit pair.
+// systemd creates the socket with the session user's ownership and mode 0600
+// and passes it to the service. The service's own IP firewall allows only
+// loopback, below the AgentSH proxy-only gate, so the daemon cannot reach the
+// network directly even before that gate is attached.
+func systemdRunArgs(spec nixDaemonUnitSpec) []string {
+	args := []string{
+		"--quiet",
+		"--collect",
+		"--no-ask-password",
+		"--unit=" + spec.Base,
+		"--description=" + spec.Description,
+		"--socket-property=ListenStream=" + spec.SocketPath,
+		"--socket-property=SocketUser=" + strconv.FormatUint(uint64(spec.SocketUID), 10),
+		"--socket-property=SocketGroup=" + strconv.FormatUint(uint64(spec.SocketGID), 10),
+		"--socket-property=SocketMode=0600",
+		"--socket-property=DirectoryMode=0755",
+		"--socket-property=RemoveOnStop=yes",
+		"--property=Type=exec",
+		"--property=KillMode=control-group",
+		"--property=TimeoutStopSec=10s",
+		"--property=Restart=no",
+		"--property=Delegate=no",
+		"--property=IPAddressDeny=any",
+		"--property=IPAddressAllow=localhost",
+	}
+	if spec.PartOf != "" {
+		args = append(args,
+			"--property=PartOf="+spec.PartOf,
+			"--socket-property=PartOf="+spec.PartOf,
+		)
+	}
+	args = append(args, "--")
+	return append(args, spec.ExecStart...)
+}
+
+func (u systemdNixDaemonUnits) Start(ctx context.Context, spec nixDaemonUnitSpec) error {
+	if _, err := u.run(ctx, u.systemdRun, systemdRunArgs(spec)...); err != nil {
+		return err
+	}
+	// systemd-run starts only the socket. Start the service now so its cgroup
+	// exists and can be gated before any client connects.
+	_, err := u.run(ctx, u.systemctl, "start", "--no-ask-password", spec.Base+".service")
+	return err
+}
+
+func (u systemdNixDaemonUnits) Inspect(ctx context.Context, base string) (int, string, error) {
+	out, err := u.run(ctx, u.systemctl,
+		"show", "--no-pager",
+		"--property=MainPID", "--property=ControlGroup", "--property=ActiveState",
+		base+".service",
+	)
+	if err != nil {
+		return 0, "", err
+	}
+	props := parseSystemdProperties(out)
+	if state := props["ActiveState"]; state != "active" && state != "activating" {
+		return 0, "", fmt.Errorf("nix daemon unit is %s", state)
+	}
+	pid, err := strconv.Atoi(props["MainPID"])
+	if err != nil {
+		return 0, "", fmt.Errorf("parse MainPID: %w", err)
+	}
+	return pid, props["ControlGroup"], nil
+}
+
+func (u systemdNixDaemonUnits) Stop(ctx context.Context, base string) error {
+	var units []string
+	for _, unit := range []string{base + ".socket", base + ".service"} {
+		out, err := u.run(ctx, u.systemctl, "show", "--no-pager", "--property=LoadState", unit)
+		if err != nil {
+			return err
+		}
+		if state := parseSystemdProperties(out)["LoadState"]; state != "" &&
+			state != "not-found" {
+			units = append(units, unit)
+		}
+	}
+	if len(units) == 0 {
+		return nil
+	}
+	// KillMode=control-group kills the daemon, its workers and builders, with
+	// SIGKILL after TimeoutStopSec. RemoveOnStop removes the socket file.
+	if _, err := u.run(ctx, u.systemctl,
+		append([]string{"stop", "--no-ask-password"}, units...)...); err != nil {
+		return err
+	}
+	_, _ = u.run(ctx, u.systemctl,
+		append([]string{"reset-failed", "--no-ask-password"}, units...)...)
+	out, err := u.run(ctx, u.systemctl,
+		"show", "--no-pager", "--property=ActiveState", base+".service")
+	if err != nil {
+		return err
+	}
+	if state := parseSystemdProperties(out)["ActiveState"]; state != "" &&
+		state != "inactive" && state != "failed" {
+		return fmt.Errorf("nix daemon unit is still %s after stop", state)
+	}
+	return nil
+}
+
+func (u systemdNixDaemonUnits) List(ctx context.Context, pattern string) ([]string, error) {
+	out, err := u.run(ctx, u.systemctl,
+		"list-units", "--all", "--plain", "--no-legend", "--no-pager",
+		"--type=service,socket", pattern+".service", pattern+".socket",
+	)
+	if err != nil {
+		return nil, err
+	}
+	return parseNixDaemonUnitList(out), nil
+}
+
+func parseNixDaemonUnitList(out []byte) []string {
+	seen := make(map[string]struct{})
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 0 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[0], "●")
+		if name == "" && len(fields) > 1 {
+			name = fields[1]
+		}
+		if !strings.HasPrefix(name, nixDaemonUnitPrefix) {
+			continue
+		}
+		base := strings.TrimSuffix(strings.TrimSuffix(name, ".service"), ".socket")
+		seen[base] = struct{}{}
+	}
+	bases := make([]string, 0, len(seen))
+	for base := range seen {
+		bases = append(bases, base)
+	}
+	sort.Strings(bases)
+	return bases
+}
+
+func parseSystemdProperties(out []byte) map[string]string {
+	props := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok {
+			props[key] = value
+		}
+	}
+	return props
+}
+
+// abstractNixDaemonGate releases a wrapper waiting on an abstract socket.
+type abstractNixDaemonGate struct{}
+
+func (abstractNixDaemonGate) Release(ctx context.Context, name string) error {
+	deadline := time.Now().Add(15 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var conn net.Conn
+	var err error
+	dialer := net.Dialer{}
+	for {
+		dialCtx, cancel := context.WithDeadline(ctx, deadline)
+		conn, err = dialer.DialContext(dialCtx, "unix", nixDaemonGateAddress(name))
+		cancel()
+		if err == nil {
+			break
+		}
+		// The wrapper may not be listening yet right after exec.
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return fmt.Errorf("connect to nix daemon gate: %w", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write([]byte("release\n")); err != nil {
+		return fmt.Errorf("write nix daemon gate: %w", err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("read nix daemon gate: %w", err)
+	}
+	if line != "ready\n" {
+		return fmt.Errorf("nix daemon gate answered %q", strings.TrimSpace(line))
+	}
+	return nil
+}
+
+// NixDaemonExecOptions configures the wrapper that runs as the daemon unit's
+// main process.
+type NixDaemonExecOptions struct {
+	Gate          string
+	HelperPID     int
+	NixDaemonPath string
+	Proxy         string
+	SocketPath    string
+	Timeout       time.Duration
+	// PeerUID is the uid the gate accepts. Production uses 0.
+	PeerUID uint32
+}
+
+// WaitNixDaemonGate blocks until the helper that started the unit releases
+// the gate, which it does only after attaching the eBPF gate to this cgroup.
+// If the gate is not released in time, nix-daemon never runs.
+func WaitNixDaemonGate(opts NixDaemonExecOptions) error {
+	if err := validateID("gate", opts.Gate); err != nil {
+		return err
+	}
+	if opts.HelperPID <= 0 {
+		return fmt.Errorf("helper pid is required")
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ln, err := net.ListenUnix(
+		"unix",
+		&net.UnixAddr{Name: nixDaemonGateAddress(opts.Gate), Net: "unix"},
+	)
+	if err != nil {
+		return fmt.Errorf("listen on nix daemon gate: %w", err)
+	}
+	defer ln.Close()
+	deadline := time.Now().Add(timeout)
+	if err := ln.SetDeadline(deadline); err != nil {
+		return err
+	}
+	for {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			return fmt.Errorf("wait for nix daemon gate: %w", err)
+		}
+		released, err := serveNixDaemonGateConn(conn, opts, deadline)
+		_ = conn.Close()
+		if err != nil {
+			return err
+		}
+		if released {
+			return nil
+		}
+	}
+}
+
+func serveNixDaemonGateConn(
+	conn *net.UnixConn,
+	opts NixDaemonExecOptions,
+	deadline time.Time,
+) (bool, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false, nil
+	}
+	var cred *unix.Ucred
+	_ = raw.Control(func(fd uintptr) {
+		cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	})
+	if cred == nil || cred.Uid != opts.PeerUID || int(cred.Pid) != opts.HelperPID {
+		// Anyone on the host can reach an abstract socket. Only the helper that
+		// started this unit may release it.
+		return false, nil
+	}
+	_ = conn.SetDeadline(deadline)
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || line != "release\n" {
+		return false, nil
+	}
+	if _, err := conn.Write([]byte("ready\n")); err != nil {
+		return false, fmt.Errorf("acknowledge nix daemon gate: %w", err)
+	}
+	return true, nil
+}
+
+// ExecNixDaemon waits for the gate and then replaces the wrapper with
+// nix-daemon, keeping the systemd-passed listening socket.
+func ExecNixDaemon(opts NixDaemonExecOptions) error {
+	if os.Getenv("LISTEN_FDS") != "1" ||
+		os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) {
+		return fmt.Errorf("nix daemon wrapper requires exactly one systemd socket")
+	}
+	if err := ValidateTrustedExecutable(opts.NixDaemonPath); err != nil {
+		return err
+	}
+	proxy, err := parseLoopbackProxy(opts.Proxy)
+	if err != nil {
+		return err
+	}
+	if err := WaitNixDaemonGate(opts); err != nil {
+		return err
+	}
+	caBundle := ""
+	if info, err := os.Stat(
+		"/etc/ssl/certs/ca-certificates.crt",
+	); err == nil &&
+		info.Mode().IsRegular() {
+		caBundle = "/etc/ssl/certs/ca-certificates.crt"
+	}
+	env := NixDaemonEnvironment(opts.NixDaemonPath, opts.SocketPath, proxy, caBundle)
+	env = append(env, "LISTEN_FDS=1", "LISTEN_PID="+strconv.Itoa(os.Getpid()))
+	if names := os.Getenv("LISTEN_FDNAMES"); names != "" {
+		env = append(env, "LISTEN_FDNAMES="+names)
+	}
+	// nix is a multi-call binary that dispatches on argv[0].
+	return syscall.Exec(opts.NixDaemonPath, []string{"nix-daemon", "--daemon"}, env)
+}
+
+// ValidateTrustedExecutable accepts only an immutable, root-owned executable
+// in the Nix store. path may be a store symlink, such as bin/nix-daemon -> nix.
+func ValidateTrustedExecutable(path string) error {
+	path = strings.TrimSpace(path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("executable path %q must be absolute and clean", path)
+	}
+	if !strings.HasPrefix(path, "/nix/store/") {
+		return fmt.Errorf("executable %q must be in the Nix store", path)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("resolve executable %q: %w", path, err)
+	}
+	if !strings.HasPrefix(resolved, "/nix/store/") {
+		return fmt.Errorf("executable %q resolves outside the Nix store", path)
+	}
+	info, err := os.Lstat(resolved)
+	if err != nil {
+		return fmt.Errorf("stat executable %q: %w", resolved, err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 ||
+		info.Mode().Perm()&0o111 == 0 || !ok || stat == nil || stat.Uid != 0 {
+		return fmt.Errorf("executable %q has unsafe type, mode, or ownership", resolved)
+	}
+	return nil
+}
+
+// HelperServiceUnit returns the systemd service unit the current process runs
+// in, or "" when it is not directly in a service cgroup.
+func HelperServiceUnit() string {
+	path, err := (kernelCgroupResolver{}).CgroupPathForPID(os.Getpid())
+	if err != nil {
+		return ""
+	}
+	base := filepath.Base(path)
+	if strings.HasSuffix(base, ".service") {
+		return base
+	}
+	return ""
+}

@@ -65,6 +65,8 @@ const (
 	OperationRenewInstance            Operation = "renew_instance"
 	OperationAttestCompositionRuntime Operation = "attest_composition_runtime"
 	OperationReleaseInstance          Operation = "release_instance"
+	OperationStartNixDaemon           Operation = "start_nix_daemon"
+	OperationStopNixDaemon            Operation = "stop_nix_daemon"
 )
 
 func (op Operation) Valid() bool {
@@ -75,7 +77,9 @@ func (op Operation) Valid() bool {
 		OperationInstanceStatus,
 		OperationRenewInstance,
 		OperationAttestCompositionRuntime,
-		OperationReleaseInstance:
+		OperationReleaseInstance,
+		OperationStartNixDaemon,
+		OperationStopNixDaemon:
 		return true
 	default:
 		return false
@@ -188,6 +192,21 @@ type InstanceController interface {
 		PeerInfo,
 		ReleaseInstanceRequest,
 	) (ReleaseInstanceResponse, error)
+}
+
+// NixDaemonController starts and stops per-session Nix daemons. It performs
+// its own supervisor authorization because it does not register a cgroup in
+// the supervisor's delegated subtree.
+type NixDaemonController interface {
+	StartNixDaemon(context.Context, PeerInfo, StartNixDaemonRequest) (StartNixDaemonResponse, error)
+	StopNixDaemon(context.Context, PeerInfo, StopNixDaemonRequest) (StopNixDaemonResponse, error)
+}
+
+// nixDaemonLifecycle is implemented by controllers that must reap daemons of
+// dead supervisors and stop every daemon when the helper stops serving.
+type nixDaemonLifecycle interface {
+	ReapNixDaemons(context.Context)
+	StopAllNixDaemons(context.Context)
 }
 
 type authorizerLifecycle interface {
@@ -303,6 +322,8 @@ type Server struct {
 	Backend            Backend
 	Authorizer         Authorizer
 	InstanceController InstanceController
+	// NixDaemons is optional. When nil, nix-daemon operations are refused.
+	NixDaemons NixDaemonController
 	// Stop is called after an authorized release_instance response write is
 	// attempted. A client disconnect must not strand an already accepted lease
 	// release. Ephemeral serve mode uses it to cancel the listener context.
@@ -412,14 +433,15 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		<-serveCtx.Done()
 		_ = ln.Close()
 	}()
+	nixDaemons, hasNixDaemons := s.NixDaemons.(nixDaemonLifecycle)
 	if s.ReapInterval > 0 {
 		registrationReaper, hasRegistrationReaper := s.Authorizer.(registrationReaper)
 		orphanReaper, hasOrphanReaper := s.Backend.(orphanResourceReaper)
-		if hasRegistrationReaper || hasOrphanReaper {
+		if hasRegistrationReaper || hasOrphanReaper || hasNixDaemons {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				s.serveReaper(serveCtx, registrationReaper, orphanReaper)
+				s.serveReaper(serveCtx, registrationReaper, orphanReaper, nixDaemons)
 			}()
 		}
 	}
@@ -448,6 +470,14 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	cancel()
 	_ = ln.Close()
 	workers.Wait()
+	if hasNixDaemons {
+		// A stopping helper cannot reap later, so its daemons stop with it. A
+		// crashed helper leaves them behind its pinned gates until the next
+		// helper start sweeps them.
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		nixDaemons.StopAllNixDaemons(stopCtx)
+		stopCancel()
+	}
 	if hasCloser {
 		closer.Close()
 	}
@@ -458,6 +488,7 @@ func (s *Server) serveReaper(
 	ctx context.Context,
 	registrations registrationReaper,
 	orphans orphanResourceReaper,
+	nixDaemons nixDaemonLifecycle,
 ) {
 	ticker := time.NewTicker(s.ReapInterval)
 	defer ticker.Stop()
@@ -471,6 +502,11 @@ func (s *Server) serveReaper(
 					resp, err := s.Backend.CleanupSession(ctx, PeerInfo{}, req)
 					registrations.CompleteCleanup(req, err == nil && resp.OK)
 				}
+			}
+			// Daemons of dead supervisors are stopped before orphaned pins are
+			// reaped, so a populated daemon cgroup never loses its gate first.
+			if nixDaemons != nil {
+				nixDaemons.ReapNixDaemons(ctx)
 			}
 			if orphans != nil {
 				_ = orphans.ReapOrphanedResources(ctx)
@@ -685,6 +721,10 @@ func (s *Server) dispatch(ctx context.Context, peer PeerInfo, data []byte) any {
 			lifecycle.CompleteCleanup(req, out.OK)
 		}
 		return out
+	case OperationStartNixDaemon:
+		return s.dispatchStartNixDaemon(ctx, peer, env.Request)
+	case OperationStopNixDaemon:
+		return s.dispatchStopNixDaemon(ctx, peer, env.Request)
 	case OperationInstanceStatus:
 		req, err := DecodeInstanceStatusRequestJSON(env.Request)
 		if err != nil {

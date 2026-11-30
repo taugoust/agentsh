@@ -31,6 +31,7 @@ func newNethelperCmd() *cobra.Command {
 	cmd.AddCommand(newNethelperRenewCmd())
 	cmd.AddCommand(newNethelperReleaseCmd())
 	cmd.AddCommand(newNethelperCleanupPinsCmd())
+	cmd.AddCommand(newNethelperNixDaemonExecCmd())
 	return cmd
 }
 
@@ -142,6 +143,8 @@ func newNethelperServeCmd() *cobra.Command {
 	var ephemeralCreatedAt string
 	var ephemeralHardExpiry string
 	var ephemeralSoftLease time.Duration
+	var nixDaemonPath string
+	var nixDaemonSocketDir string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Serve an AgentSH privileged network helper socket",
@@ -236,6 +239,17 @@ func newNethelperServeCmd() *cobra.Command {
 				TargetUID:        uint32(expectedUID),
 				EnforceTargetUID: true,
 			}
+			nixDaemonPath = strings.TrimSpace(nixDaemonPath)
+			if nixDaemonPath != "" {
+				// Daemon cgroups must be empty before their stale pins can go.
+				if err := sweepNethelperNixDaemons(
+					ctx,
+					cmd.ErrOrStderr(),
+					uint32(expectedUID),
+				); err != nil {
+					return err
+				}
+			}
 			reaped, err := nethelper.CleanupPinnedResources(nethelper.PinCleanupOptions{
 				PinRoot:          backendOpts.PinRoot,
 				TargetUID:        uint32(expectedUID),
@@ -257,10 +271,29 @@ func newNethelperServeCmd() *cobra.Command {
 			}
 
 			authorizer := nethelper.NewSupervisorAuthorizer(authOpts)
-			server := nethelper.NewServer(
-				nethelper.NewKernelBackendWithOptions(backendOpts),
-				authorizer,
-			)
+			kernelBackend := nethelper.NewKernelBackendWithOptions(backendOpts)
+			server := nethelper.NewServer(kernelBackend, authorizer)
+			if nixDaemonPath != "" {
+				manager, err := newNethelperNixDaemonManager(
+					nixDaemonPath,
+					nixDaemonSocketDir,
+					uint32(expectedUID),
+					authorizer,
+					kernelBackend,
+				)
+				if err != nil {
+					// Network enforcement keeps working. Supervisors are refused a
+					// daemon, and their sessions point NIX_REMOTE at a socket that
+					// does not exist.
+					fmt.Fprintf(
+						cmd.ErrOrStderr(),
+						"agentsh nethelper: per-session nix daemons disabled: %v\n",
+						err,
+					)
+				} else {
+					server.NixDaemons = manager
+				}
+			}
 
 			if ephemeralLease != "" {
 				listener, err := nethelper.ListenEphemeralUnixForUID(
@@ -362,6 +395,12 @@ func newNethelperServeCmd() *cobra.Command {
 	cmd.Flags().
 		StringVar(&ephemeralHardExpiry, "ephemeral-hard-expiry", "",
 			"Bootstrap hard expiry (RFC3339)")
+	cmd.Flags().
+		StringVar(&nixDaemonPath, "nix-daemon", "",
+			"Immutable nix-daemon executable for per-session daemons (empty disables them)")
+	cmd.Flags().
+		StringVar(&nixDaemonSocketDir, "nix-daemon-socket-dir", nethelper.DefaultNixDaemonSocketDir,
+			"Root-owned directory for per-session nix daemon sockets")
 	cmd.Flags().
 		DurationVar(&ephemeralSoftLease, "ephemeral-soft-lease", 0,
 			"Negotiated renewable soft lease (zero means hard-expiry-only compatibility mode)")
