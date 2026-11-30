@@ -1,0 +1,568 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/agentsh/agentsh/internal/nethelper"
+	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/pkg/types"
+)
+
+// gatedNethelperBackend counts live registrations and can hold one command's
+// registration so a test can race a rebind against an in-flight setup.
+type gatedNethelperBackend struct {
+	*strictConcurrentNethelperBackend
+
+	mu         sync.Mutex
+	live       map[string]bool
+	gateID     string
+	gateHit    chan struct{}
+	gateOpen   chan struct{}
+	registered []string
+}
+
+func newGatedNethelperBackend() *gatedNethelperBackend {
+	return &gatedNethelperBackend{
+		strictConcurrentNethelperBackend: newStrictConcurrentNethelperBackend(),
+		live:                             make(map[string]bool),
+	}
+}
+
+func (b *gatedNethelperBackend) gate(commandID string) {
+	b.mu.Lock()
+	b.gateID = commandID
+	b.gateHit = make(chan struct{})
+	b.gateOpen = make(chan struct{})
+	b.mu.Unlock()
+}
+
+func (b *gatedNethelperBackend) RegisterSessionCgroup(
+	ctx context.Context,
+	peer nethelper.PeerInfo,
+	req nethelper.RegisterSessionCgroupRequest,
+) (nethelper.RegisterSessionCgroupResponse, error) {
+	b.mu.Lock()
+	gated := req.RequestID == b.gateID
+	hit, open := b.gateHit, b.gateOpen
+	b.mu.Unlock()
+	if gated {
+		close(hit)
+		<-open
+	}
+	resp, err := b.strictConcurrentNethelperBackend.RegisterSessionCgroup(ctx, peer, req)
+	b.mu.Lock()
+	b.live[req.RequestID] = true
+	b.registered = append(b.registered, req.RequestID)
+	b.mu.Unlock()
+	return resp, err
+}
+
+func (b *gatedNethelperBackend) CleanupSession(
+	ctx context.Context,
+	peer nethelper.PeerInfo,
+	req nethelper.CleanupSessionRequest,
+) (nethelper.CleanupSessionResponse, error) {
+	b.mu.Lock()
+	delete(b.live, req.RequestID)
+	b.mu.Unlock()
+	return b.strictConcurrentNethelperBackend.CleanupSession(ctx, peer, req)
+}
+
+func (b *gatedNethelperBackend) liveCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.live)
+}
+
+func (b *gatedNethelperBackend) wasRegistered(commandID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, id := range b.registered {
+		if id == commandID {
+			return true
+		}
+	}
+	return false
+}
+
+type exclusiveOpsHarness struct {
+	app        *App
+	sess       *session.Session
+	oldBinding nethelperBinding
+	candidate  nethelperBinding
+	backend    *gatedNethelperBackend
+	stopOld    func()
+
+	mu             sync.Mutex
+	oldStatusErr   error
+	oldStatusCount func() int
+	onOldStatus    func()
+}
+
+// newExclusiveOpsHarness runs a strict session whose old helper binding is a
+// real nethelper server with a fake kernel backend; the rebind candidate and
+// helper lifecycle status are stubbed.
+func newExclusiveOpsHarness(t *testing.T) *exclusiveOpsHarness {
+	t.Helper()
+	app, sess, oldBinding, candidate := newRebindTestApp(t)
+	app.cfg.Sandbox.Cgroups.Enabled = true
+	app.cfg.Sandbox.Network.Enabled = true
+	app.cfg.Sandbox.Network.EBPF.Enabled = true
+	app.cfg.Sandbox.Network.EBPF.Enforce = true
+	app.cfg.Sandbox.Network.ProxyListenAddr = "127.0.0.1:0"
+	app.cgroupMgr = &strictConcurrentCgroupManager{root: t.TempDir()}
+
+	h := &exclusiveOpsHarness{
+		app:       app,
+		sess:      sess,
+		candidate: candidate,
+		backend:   newGatedNethelperBackend(),
+	}
+	// Unix socket paths are length-limited; long test names overflow them.
+	socketPath := filepath.Join(shortSocketDir(t), "old.sock")
+	listener, err := nethelper.ListenUnix(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	server := nethelper.NewServer(h.backend, nethelper.AllowAuthorizer{})
+	go func() {
+		defer close(served)
+		_ = server.ServeListener(ctx, listener)
+	}()
+	var stopOnce sync.Once
+	h.stopOld = func() {
+		stopOnce.Do(func() {
+			cancel()
+			_ = listener.Close()
+			<-served
+			_ = os.Remove(socketPath)
+		})
+	}
+	t.Cleanup(h.stopOld)
+
+	oldBinding.SocketPath = socketPath
+	h.oldBinding = oldBinding
+	app.nethelperBinding.replace(oldBinding)
+	h.oldStatusCount = h.backend.liveCount
+
+	candidateStatus := app.nethelperStatusForTest
+	app.nethelperStatusForTest = func(
+		ctx context.Context,
+		binding nethelperBinding,
+	) (nethelper.InstanceStatusResponse, error) {
+		if binding.LeaseID != oldBinding.LeaseID {
+			return candidateStatus(ctx, binding)
+		}
+		h.mu.Lock()
+		statusErr, count, hook := h.oldStatusErr, h.oldStatusCount, h.onOldStatus
+		h.onOldStatus = nil
+		h.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		if statusErr != nil {
+			return nethelper.InstanceStatusResponse{}, statusErr
+		}
+		resp, err := candidateStatus(ctx, binding)
+		resp.ActiveRegistrationCount = count()
+		return resp, err
+	}
+	app.nethelperRebindPreflightForTest = func(context.Context, string) *types.NetworkEnforcement {
+		return provenRebindReport(time.Now().UTC())
+	}
+	sess.SetNetworkEnforcement(provenRebindReport(time.Now().UTC()))
+	return h
+}
+
+// background admits a background lane for commandID, like exec_bash with
+// background=true.
+func (h *exclusiveOpsHarness) background(t *testing.T, commandID string) *session.ExecutionLease {
+	t.Helper()
+	lease, err := h.sess.AcquireExecution(context.Background(), session.ExecutionAdmission{
+		CommandID:   commandID,
+		LaneID:      "background:" + commandID,
+		Shared:      true,
+		SharedLimit: 4,
+		Background:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+	return lease
+}
+
+// startNetwork runs the production strict cgroup hook for commandID.
+func (h *exclusiveOpsHarness) startNetwork(t *testing.T, commandID string) (func() error, error) {
+	t.Helper()
+	return h.networkHook(t, commandID)(4242)
+}
+
+// networkHook prepares the production strict cgroup hook for commandID.
+func (h *exclusiveOpsHarness) networkHook(t *testing.T, commandID string) postStartHook {
+	t.Helper()
+	proxy, err := h.app.startCommandExplicitProxy(context.Background(), h.sess, commandID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	hook := h.app.cgroupHookWithProxyEndpoints(
+		h.sess.ID,
+		commandID,
+		policy.Limits{},
+		&networkProxyEndpoints{ProxyURL: proxy.URL()},
+	)
+	if hook == nil {
+		t.Fatal("strict cgroup hook is unavailable")
+	}
+	return hook
+}
+
+func (h *exclusiveOpsHarness) rebind() *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	authorizedRebindHandler(h.app).ServeHTTP(rr, httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/sessions/"+h.sess.ID+"/network-enforcement/helper/rebind",
+		strings.NewReader(rebindRequestBody(h.oldBinding.Generation)),
+	))
+	return rr
+}
+
+func requireNotReadyRefusal(t *testing.T, err error, what string) {
+	t.Helper()
+	var preExec *preExecEnforcementError
+	if !errors.As(err, &preExec) || preExec.code != "E_NETWORK_ENFORCEMENT_NOT_READY" {
+		t.Fatalf("%s: err = %v, want a fail-closed readiness refusal", what, err)
+	}
+}
+
+func TestBackgroundExclusiveOps_PreflightRunsAlongsideBackgroundLane(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.background(t, "cmd-bg")
+	cleanup, err := h.startNetwork(t, "cmd-bg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attachment := h.sess.NetworkAttachment("cmd-bg"); attachment == nil ||
+		attachment.HelperBindingGeneration != h.oldBinding.Generation ||
+		attachment.HelperLeaseID != h.oldBinding.LeaseID {
+		t.Fatalf("background attachment = %+v, want old binding identity", attachment)
+	}
+
+	var duringErr, backgroundErr error
+	var attachedDuring bool
+	h.app.networkPreflightInvalidatedForTest = func(string) {
+		_, duringErr = h.startNetwork(t, "cmd-during")
+		attachedDuring = h.sess.NetworkAttachment("cmd-bg") != nil
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, backgroundErr = h.sess.AcquireExecution(ctx, session.ExecutionAdmission{
+			CommandID: "cmd-bg-new", LaneID: "background:new", Shared: true,
+			SharedLimit: 4, Background: true,
+		})
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		h.app.Router().ServeHTTP(rr, httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/sessions/"+h.sess.ID+"/network-enforcement/preflight",
+			nil,
+		))
+		done <- rr
+	}()
+	select {
+	case rr := <-done:
+		if rr.Code != http.StatusOK {
+			t.Fatalf("preflight status = %d body = %s", rr.Code, rr.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("preflight waited for the background lane")
+	}
+	requireNotReadyRefusal(t, duringErr, "strict command during preflight")
+	if h.backend.wasRegistered("cmd-during") {
+		t.Fatal("a command registered with the helper while readiness was invalidated")
+	}
+	if !attachedDuring {
+		t.Fatal("preflight invalidation wiped the background attachment")
+	}
+	var queueErr *session.ExecutionQueueError
+	if !errors.As(backgroundErr, &queueErr) || queueErr.Failure != session.ExecutionQueueDeadline {
+		t.Fatalf("new background admission during preflight = %v, want queued", backgroundErr)
+	}
+	if attachment := h.sess.NetworkAttachment("cmd-bg"); attachment == nil {
+		t.Fatal("preflight result wiped the background attachment")
+	}
+
+	// The background command's cleanup still removes exactly its own entry.
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if h.sess.NetworkAttachment("cmd-bg") != nil {
+		t.Fatal("background cleanup left its attachment behind")
+	}
+	if cleaned := h.backend.cleaned(); len(cleaned) != 1 || cleaned[0] != "cmd-bg" {
+		t.Fatalf("helper cleanups = %v, want [cmd-bg]", cleaned)
+	}
+}
+
+func TestBackgroundExclusiveOps_PreflightRefusesBusyForegroundButNotBackground(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.background(t, "cmd-bg")
+	child, err := h.sess.AcquireExecution(context.Background(), session.ExecutionAdmission{
+		CommandID: "cmd-child", LaneID: "child-a", Shared: true, SharedLimit: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	h.app.Router().ServeHTTP(rr, httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/sessions/"+h.sess.ID+"/network-enforcement/preflight",
+		nil,
+	))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("preflight with an active child lane: status = %d", rr.Code)
+	}
+	child.Release()
+	rr = httptest.NewRecorder()
+	h.app.Router().ServeHTTP(rr, httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/sessions/"+h.sess.ID+"/network-enforcement/preflight",
+		nil,
+	))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("preflight with only a background lane: status = %d body = %s",
+			rr.Code, rr.Body.String())
+	}
+}
+
+func TestBackgroundExclusiveOps_RebindCommitsOnExactOldHelperCount(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.background(t, "cmd-bg")
+	cleanup, err := h.startNetwork(t, "cmd-bg")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rr := h.rebind()
+	if rr.Code != http.StatusOK {
+		t.Fatalf("rebind status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	if binding := h.app.nethelperBindingSnapshot(); binding.LeaseID != h.candidate.LeaseID ||
+		binding.Generation != h.oldBinding.Generation+1 {
+		t.Fatalf("binding after rebind = %+v", binding)
+	}
+	attachment := h.sess.NetworkAttachment("cmd-bg")
+	if attachment == nil || attachment.HelperBindingGeneration != h.oldBinding.Generation {
+		t.Fatalf("running attachment after rebind = %+v", attachment)
+	}
+	report := h.sess.NetworkEnforcement()
+	if report.Readiness != types.NetworkEnforcementStatusReady {
+		t.Fatalf("readiness after rebind = %+v", report)
+	}
+
+	// The running command's cleanup reaches its registering (old) helper.
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if cleaned := h.backend.cleaned(); len(cleaned) != 1 || cleaned[0] != "cmd-bg" {
+		t.Fatalf("old helper cleanups = %v, want [cmd-bg]", cleaned)
+	}
+	report = h.sess.NetworkEnforcement()
+	if h.sess.NetworkAttachment("cmd-bg") != nil ||
+		report.Status == types.NetworkEnforcementStatusFailed {
+		t.Fatalf("report after cleanup on the old helper = %+v", report)
+	}
+}
+
+func TestBackgroundExclusiveOps_RebindRefusesOldHelperMismatchOrUncertainty(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, h *exclusiveOpsHarness)
+	}{
+		{
+			name: "untracked registration",
+			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				h.oldStatusCount = func() int { return h.backend.liveCount() + 1 }
+			},
+		},
+		{
+			name: "fewer registrations than tracked",
+			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				h.oldStatusCount = func() int { return 0 }
+			},
+		},
+		{
+			name: "dead helper with an unpinned attachment",
+			setup: func(t *testing.T, h *exclusiveOpsHarness) {
+				report := provenActiveCommandReport(time.Now().UTC(), "cmd-unpinned")
+				report.Attachment.Pinned = false
+				report.Attachment.HelperBindingGeneration = h.oldBinding.Generation
+				report.Attachment.HelperLeaseID = h.oldBinding.LeaseID
+				h.sess.SetNetworkEnforcement(report)
+				h.oldStatusErr = fmt.Errorf("old helper is unreachable")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newExclusiveOpsHarness(t)
+			h.background(t, "cmd-bg")
+			if _, err := h.startNetwork(t, "cmd-bg"); err != nil {
+				t.Fatal(err)
+			}
+			var preflightRan atomic.Bool
+			h.app.nethelperRebindPreflightForTest = func(
+				context.Context,
+				string,
+			) *types.NetworkEnforcement {
+				preflightRan.Store(true)
+				return provenRebindReport(time.Now().UTC())
+			}
+			tc.setup(t, h)
+			rr := h.rebind()
+			if rr.Code != http.StatusConflict || preflightRan.Load() {
+				t.Fatalf("status = %d preflight_ran = %v body = %s",
+					rr.Code, preflightRan.Load(), rr.Body.String())
+			}
+			if binding := h.app.nethelperBindingSnapshot(); binding.Generation !=
+				h.oldBinding.Generation || binding.LeaseID != h.oldBinding.LeaseID {
+				t.Fatalf("refused rebind changed the binding: %+v", binding)
+			}
+			readiness, _ := h.sess.NetworkReadiness()
+			if readiness == nil || readiness.Readiness != types.NetworkEnforcementStatusReady {
+				t.Fatalf("refused rebind did not restore readiness: %+v", readiness)
+			}
+			if h.sess.NetworkAttachment("cmd-bg") == nil {
+				t.Fatal("refused rebind dropped the running attachment")
+			}
+		})
+	}
+}
+
+func TestBackgroundExclusiveOps_RebindDeadHelperPinnedCommitsAndDefersCleanup(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.background(t, "cmd-bg")
+	cleanup, err := h.startNetwork(t, "cmd-bg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attachment := h.sess.NetworkAttachment("cmd-bg"); attachment == nil || !attachment.Pinned {
+		t.Fatalf("strict attachment is not pinned: %+v", attachment)
+	}
+	h.oldStatusErr = fmt.Errorf("old helper is unreachable")
+	rr := h.rebind()
+	if rr.Code != http.StatusOK {
+		t.Fatalf("recovery rebind status = %d body = %s", rr.Code, rr.Body.String())
+	}
+
+	events := h.app.broker.Subscribe(h.sess.ID, 64)
+	defer h.app.broker.Unsubscribe(h.sess.ID, events)
+	h.stopOld()
+	if err := cleanup(); err != nil {
+		t.Fatalf("cleanup on a gone retired helper = %v, want deferred", err)
+	}
+	report := h.sess.NetworkEnforcement()
+	if h.sess.NetworkAttachment("cmd-bg") != nil ||
+		report.Status == types.NetworkEnforcementStatusFailed ||
+		report.Readiness != types.NetworkEnforcementStatusReady {
+		t.Fatalf("deferred cleanup left sticky state: %+v", report)
+	}
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == "network_enforcement_cleanup_failed" {
+				t.Fatalf("deferred cleanup was reported as failed: %+v", ev)
+			}
+			if ev.Type == "network_enforcement_cleanup_deferred" && ev.CommandID == "cmd-bg" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("no network_enforcement_cleanup_deferred event")
+		}
+	}
+}
+
+// A cleanup failure on the current helper is never deferred.
+func TestBackgroundExclusiveOps_CleanupFailureOnCurrentHelperStaysSticky(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.background(t, "cmd-bg")
+	cleanup, err := h.startNetwork(t, "cmd-bg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.stopOld()
+	if err := cleanup(); err == nil {
+		t.Fatal("cleanup on the gone current helper succeeded")
+	}
+	report := h.sess.NetworkEnforcement()
+	if report.Status != types.NetworkEnforcementStatusFailed {
+		t.Fatalf("cleanup failure on the current helper is not sticky: %+v", report)
+	}
+}
+
+func TestBackgroundExclusiveOps_RebindRacingStartingCommand(t *testing.T) {
+	t.Run("setup in flight completes on the old binding and is tracked", func(t *testing.T) {
+		h := newExclusiveOpsHarness(t)
+		h.backend.gate("cmd-race")
+		hook := h.networkHook(t, "cmd-race")
+		setupDone := make(chan error, 1)
+		var cleanup func() error
+		go func() {
+			var err error
+			cleanup, err = hook(4242)
+			setupDone <- err
+		}()
+		<-h.backend.gateHit
+		rebindDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { rebindDone <- h.rebind() }()
+		select {
+		case rr := <-rebindDone:
+			t.Fatalf("rebind passed an in-flight setup: status = %d", rr.Code)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(h.backend.gateOpen)
+		if err := <-setupDone; err != nil {
+			t.Fatal(err)
+		}
+		if rr := <-rebindDone; rr.Code != http.StatusOK {
+			t.Fatalf("rebind status = %d body = %s", rr.Code, rr.Body.String())
+		}
+		attachment := h.sess.NetworkAttachment("cmd-race")
+		if attachment == nil || attachment.HelperBindingGeneration != h.oldBinding.Generation ||
+			!h.backend.wasRegistered("cmd-race") {
+			t.Fatalf("in-flight setup is not tracked on the old binding: %+v", attachment)
+		}
+		if err := cleanup(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("setup after invalidation fails closed", func(t *testing.T) {
+		h := newExclusiveOpsHarness(t)
+		var raceErr error
+		h.onOldStatus = func() { _, raceErr = h.startNetwork(t, "cmd-race") }
+		if rr := h.rebind(); rr.Code != http.StatusOK {
+			t.Fatalf("rebind status = %d body = %s", rr.Code, rr.Body.String())
+		}
+		requireNotReadyRefusal(t, raceErr, "strict command during rebind")
+		if h.sess.NetworkAttachment("cmd-race") != nil || h.backend.wasRegistered("cmd-race") {
+			t.Fatal("a command registered on an unproven binding during rebind")
+		}
+	})
+}

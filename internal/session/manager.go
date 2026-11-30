@@ -277,19 +277,6 @@ func (s *Session) SetNetworkReadinessIfEpoch(
 	return s.setNetworkReadinessLocked(cloneNetworkEnforcement(report))
 }
 
-// ResetNetworkEnforcement replaces readiness and clears command attachment
-// history. Callers must hold exclusive execution admission.
-func (s *Session) ResetNetworkEnforcement(report *types.NetworkEnforcement) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	s.networkEnforcement = cloneNetworkEnforcement(report)
-	s.networkCommandEnforcement = nil
-	s.networkReadinessEpoch++
-	s.mu.Unlock()
-}
-
 // SetNetworkEnforcementBaseline updates session readiness without touching
 // concurrently tracked command attachments.
 func (s *Session) SetNetworkEnforcementBaseline(report *types.NetworkEnforcement) {

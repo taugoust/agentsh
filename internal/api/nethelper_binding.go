@@ -137,6 +137,11 @@ type nethelperBindingState struct {
 	mu        sync.RWMutex
 	binding   nethelperBinding
 	uncertain *uncertainCandidateCleanup
+	// retired holds bindings replaced by a rebind while commands registered
+	// on them may still be running. Their cleanup reuses the setup-time
+	// client; the record lets cleanup tell a retired, gone helper apart from
+	// a failure on the current one.
+	retired []nethelperBinding
 }
 
 func newNethelperBindingState(
@@ -198,6 +203,60 @@ func (s *nethelperBindingState) replace(binding nethelperBinding) {
 	s.mu.Lock()
 	s.binding = binding.clone()
 	s.mu.Unlock()
+}
+
+// retire records binding as replaced. It is a no-op for a binding without a
+// socket or one already retired.
+func (s *nethelperBindingState) retire(binding nethelperBinding) {
+	if s == nil || strings.TrimSpace(binding.SocketPath) == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, retired := range s.retired {
+		if retired.Generation == binding.Generation && retired.LeaseID == binding.LeaseID {
+			return
+		}
+	}
+	s.retired = append(s.retired, binding.clone())
+}
+
+// unretire undoes retire when a staged rebind is rolled back.
+func (s *nethelperBindingState) unretire(binding nethelperBinding) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.retired[:0]
+	for _, retired := range s.retired {
+		if retired.Generation != binding.Generation || retired.LeaseID != binding.LeaseID {
+			kept = append(kept, retired)
+		}
+	}
+	s.retired = kept
+}
+
+// retiredBinding returns the retired binding with generation and leaseID. A
+// binding that is current again is never reported as retired.
+func (s *nethelperBindingState) retiredBinding(
+	generation uint64,
+	leaseID string,
+) (nethelperBinding, bool) {
+	if s == nil {
+		return nethelperBinding{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.binding.Generation == generation && s.binding.LeaseID == leaseID {
+		return nethelperBinding{}, false
+	}
+	for _, retired := range s.retired {
+		if retired.Generation == generation && retired.LeaseID == leaseID {
+			return retired.clone(), true
+		}
+	}
+	return nethelperBinding{}, false
 }
 
 func (s *nethelperBindingState) recordUncertainCandidate(
@@ -326,6 +385,9 @@ func (s *nethelperBindingState) clearSecret() {
 	}
 	s.mu.Lock()
 	s.binding.Credential = ""
+	for i := range s.retired {
+		s.retired[i].Credential = ""
+	}
 	s.mu.Unlock()
 }
 

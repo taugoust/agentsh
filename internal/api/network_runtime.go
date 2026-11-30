@@ -274,11 +274,22 @@ func networkEnforcementReadyForCommand(report *types.NetworkEnforcement) bool {
 }
 
 func (a *App) refreshNetworkEnforcement(sessionID string) *types.NetworkEnforcement {
-	report := a.observedNetworkEnforcement(sessionID)
+	var sess *session.Session
+	var epoch uint64
 	if a != nil && a.sessions != nil {
-		if sess, ok := a.sessions.Get(sessionID); ok {
-			sess.SetNetworkEnforcement(report)
+		if found, ok := a.sessions.Get(sessionID); ok {
+			sess = found
+			epoch = sess.NetworkReadinessEpoch()
 		}
+	}
+	report := a.observedNetworkEnforcement(sessionID)
+	if sess != nil && report.Attachment == nil && len(report.Attachments) == 0 {
+		// Command entries are owned by their commands; a report carrying them
+		// is derived from stored state and must never re-upsert an attachment
+		// whose command ended meanwhile. Only session-level evidence is written
+		// back, and only if no preflight or rebind replaced readiness since the
+		// observation started.
+		sess.SetNetworkReadinessIfEpoch(report, epoch)
 	}
 	return report
 }
@@ -292,6 +303,8 @@ func (a *App) recordNetworkAttachment(
 	proxyEndpoints []string,
 	allowEntries, denyEntries int,
 	defaultDeny, proxyRequired, pinned, reloaded bool,
+	helperGeneration uint64,
+	helperLeaseID string,
 ) {
 	if a == nil || a.sessions == nil {
 		return
@@ -382,6 +395,8 @@ func (a *App) recordNetworkAttachment(
 		TransparentRedirect:       false,
 		Pinned:                    pinned,
 		Reloaded:                  reloaded,
+		HelperBindingGeneration:   helperGeneration,
+		HelperLeaseID:             helperLeaseID,
 		CheckedAt:                 time.Now().UTC(),
 		Detail: "helper registration, locked initial state, and exact proxy " +
 			"default-deny map update succeeded before command resume",
@@ -524,7 +539,7 @@ func (a *App) finishNetworkAttachment(sessionID, commandID string, resolveSetupR
 		return
 	}
 
-	report := sess.NetworkEnforcement()
+	report, epoch := sess.NetworkEnforcementWithEpoch()
 	if report == nil {
 		report = a.observedNetworkEnforcement(sessionID)
 	}
@@ -565,8 +580,10 @@ func (a *App) finishNetworkAttachment(sessionID, commandID string, resolveSetupR
 		}
 		report.Attachments = nil
 		report.Normalize()
-		// Preserve an attachment that may have started after the exact removal.
-		sess.SetNetworkEnforcementBaseline(report)
+		// Preserve an attachment that may have started after the exact removal,
+		// and never overwrite readiness that a preflight or rebind replaced
+		// after this report was read.
+		sess.SetNetworkReadinessIfEpoch(report, epoch)
 	}
 	current := sess.NetworkEnforcement()
 	if current == nil {
@@ -578,6 +595,48 @@ func (a *App) finishNetworkAttachment(sessionID, commandID string, resolveSetupR
 		_ = a.detachedRuntime.UpdateNetwork(current)
 	}
 	a.emitNetworkEnforcementEvidence("network_enforcement_inactive", sessionID, commandID, current)
+}
+
+// recordNetworkCleanupDeferred ends a command attachment whose helper cleanup
+// was deferred to the orphan reaper of a retired, gone helper. The pinned gate
+// keeps the command cgroup fail-closed until the reaper removes it, so this is
+// recorded as deferred instead of a sticky cleanup failure.
+func (a *App) recordNetworkCleanupDeferred(
+	sessionID, commandID string,
+	deferred *nethelperCleanupDeferredError,
+) {
+	if a == nil {
+		return
+	}
+	fields := map[string]any{
+		"phase":                   "cleanup-retired-helper",
+		"cleanup_deferred_to":     "nethelper-orphan-reaper",
+		"network_policy_enforced": false,
+	}
+	if deferred != nil {
+		fields["error"] = deferred.cause.Error()
+		fields["helper_binding_generation"] = deferred.generation
+		fields["helper_lease_id"] = deferred.leaseID
+	}
+	ev := types.Event{
+		ID:        uuid.NewString(),
+		Timestamp: time.Now().UTC(),
+		Type:      "network_enforcement_cleanup_deferred",
+		SessionID: sessionID,
+		CommandID: commandID,
+		Fields:    fields,
+	}
+	if a.store != nil {
+		_ = a.store.AppendEvent(context.Background(), ev)
+	}
+	if a.broker != nil {
+		a.broker.Publish(ev)
+	}
+	a.finishNetworkAttachment(sessionID, commandID, false)
+}
+
+func isNetworkPreflightProbeCommand(commandID string) bool {
+	return strings.HasPrefix(commandID, "cmd-network-preflight-")
 }
 
 func isNetworkPreExecFailure(err error) bool {
@@ -872,7 +931,10 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 		)
 	}
 	if acquireExec {
-		unlock, err := sess.LockExecContext(ctx)
+		// Exclusive against foreground and child lanes, but running background
+		// lanes keep their attachments and new ones wait until the preflight
+		// has committed its result.
+		unlock, err := sess.LockExecBlockingNewBackground(ctx)
 		if err != nil {
 			return a.finishNetworkEnforcementPreflight(
 				sessionID,
@@ -884,8 +946,9 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 			)
 		}
 		defer unlock()
-		// Admission may have waited for shared commands and their attachments to
-		// drain. Re-observe only after that drain before replacing readiness.
+		// Admission may have waited for foreground and child commands and
+		// their attachments to drain. Re-observe only after that drain before
+		// replacing readiness.
 		report = a.observedNetworkEnforcement(sessionID)
 	}
 
@@ -899,7 +962,7 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 	report.Attachments = nil
 	report.Warning = "runtime network preflight is in progress; previous readiness is invalid"
 	report.Normalize()
-	sess.ResetNetworkEnforcement(report)
+	a.invalidateNetworkReadiness(sess, report)
 
 	if runtime.GOOS != "linux" {
 		return a.finishNetworkEnforcementPreflight(
@@ -1174,9 +1237,6 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 	}
 	extra.extraFiles = append(extra.extraFiles, inheritedFile)
 
-	var attachment *types.NetworkAttachmentEvidence
-	var cleanupProven bool
-	var childStoppedDuringSetup bool
 	baseHook := a.cgroupHook(sessionID, commandID, policy.Limits{})
 	if baseHook == nil {
 		closePreStartProcessFiles(extra)
@@ -1189,47 +1249,8 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 			false,
 		)
 	}
-	probeHook := func(pid int) (func() error, error) {
-		_, beforeErr := os.Lstat(runtimeMarker)
-		stoppedBefore := errors.Is(beforeErr, os.ErrNotExist)
-		cleanup, setupErr := baseHook(pid)
-		wrapCleanup := func() error {
-			if cleanup == nil {
-				return fmt.Errorf("preflight cgroup/helper cleanup callback is missing")
-			}
-			cleanupErr := cleanup()
-			cleanupProven = cleanupErr == nil
-			return cleanupErr
-		}
-		if setupErr != nil {
-			return wrapCleanup, setupErr
-		}
-		active := sess.NetworkEnforcement()
-		if active == nil || active.Attachment == nil {
-			return wrapCleanup, fmt.Errorf(
-				"helper setup returned without per-command attachment evidence",
-			)
-		}
-		attachmentCopy := *active.Attachment
-		attachmentCopy.ProxyEndpointIDs = append(
-			[]string(nil),
-			active.Attachment.ProxyEndpointIDs...)
-		attachmentCopy.BlockedTrafficClasses = append(
-			[]string(nil),
-			active.Attachment.BlockedTrafficClasses...)
-		attachment = &attachmentCopy
-		_, afterErr := os.Lstat(runtimeMarker)
-		childStoppedDuringSetup = stoppedBefore && errors.Is(afterErr, os.ErrNotExist)
-		if !childStoppedDuringSetup {
-			return wrapCleanup, fmt.Errorf("disposable user code ran before helper setup completed")
-		}
-		if !cgroupContainsPID(attachment.CgroupPath, pid) {
-			return wrapCleanup, fmt.Errorf(
-				"disposable child PID was not observed in the attached command cgroup",
-			)
-		}
-		return wrapCleanup, nil
-	}
+	probe := &networkPreflightProbe{}
+	probeHook := probe.hook(sess, commandID, runtimeMarker, baseHook)
 
 	exitCode, stdout, _, _, _, _, _, _, runErr := runCommandWithResources(
 		ctx,
@@ -1247,7 +1268,9 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 	)
 	// Cleanup may have completed even when execution, exit-status, or evidence
 	// decoding fails below. Persist that proof before every post-run return.
-	captureNetworkPreflightRunEvidence(preflight, report, attachment, cleanupProven)
+	attachment := probe.attachment
+	childStoppedDuringSetup := probe.childStoppedDuringSetup
+	captureNetworkPreflightRunEvidence(preflight, report, attachment, probe.cleanupProven)
 	if runErr != nil {
 		return a.finishNetworkEnforcementPreflight(
 			sessionID,
@@ -1315,7 +1338,7 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 	preflight.DefaultDenyMapProven = attachment.DefaultDeny && attachment.AllowEntries > 0
 	preflight.InitialPolicyLocked = attachment.InitialPolicyLocked
 	preflight.PolicyUpdateFailClosed = attachment.PolicyUpdateFailClosed
-	preflight.HelperCleanupProven = cleanupProven
+	preflight.HelperCleanupProven = probe.cleanupProven
 	preflight.Pinned = attachment.Pinned
 	preflight.Reloaded = attachment.Reloaded
 	preflight.ProxyConnectProven = runtimeProbe.ProxyConnectProven
@@ -1367,6 +1390,81 @@ func (a *App) runNetworkEnforcementPreflightWithLock(
 		"disposable cgroup/helper/proxy/command-jail/bypass/cleanup preflight passed",
 		true,
 	)
+}
+
+// invalidateNetworkReadiness replaces session readiness with an in-progress,
+// unproven report. Holding the swap lock exclusively waits for strict command
+// setups that already passed the readiness check, so they finish on the
+// current binding and stay tracked; setups starting afterwards fail closed.
+// Attachments of commands that are no longer running are forgotten, which keeps
+// the historical recovery from stale command failures.
+func (a *App) invalidateNetworkReadiness(
+	sess *session.Session,
+	report *types.NetworkEnforcement,
+) uint64 {
+	if sess == nil {
+		return 0
+	}
+	a.nethelperSwapMu.Lock()
+	sess.PruneNetworkAttachments(sess.CommandActive)
+	epoch := sess.ReplaceNetworkReadiness(report)
+	a.nethelperSwapMu.Unlock()
+	if a.networkPreflightInvalidatedForTest != nil {
+		a.networkPreflightInvalidatedForTest(sess.ID)
+	}
+	return epoch
+}
+
+// networkPreflightProbe captures the disposable probe's own attachment.
+type networkPreflightProbe struct {
+	attachment              *types.NetworkAttachmentEvidence
+	cleanupProven           bool
+	childStoppedDuringSetup bool
+}
+
+// hook wraps the production cgroup hook for the disposable probe. It reads the
+// probe's own attachment by command ID: background commands may attach
+// concurrently, so the newest session attachment is not necessarily the
+// probe's.
+func (p *networkPreflightProbe) hook(
+	sess *session.Session,
+	commandID, runtimeMarker string,
+	baseHook postStartHook,
+) postStartHook {
+	return func(pid int) (func() error, error) {
+		_, beforeErr := os.Lstat(runtimeMarker)
+		stoppedBefore := errors.Is(beforeErr, os.ErrNotExist)
+		cleanup, setupErr := baseHook(pid)
+		wrapCleanup := func() error {
+			if cleanup == nil {
+				return fmt.Errorf("preflight cgroup/helper cleanup callback is missing")
+			}
+			cleanupErr := cleanup()
+			p.cleanupProven = cleanupErr == nil
+			return cleanupErr
+		}
+		if setupErr != nil {
+			return wrapCleanup, setupErr
+		}
+		attachment := sess.NetworkAttachment(commandID)
+		if attachment == nil {
+			return wrapCleanup, fmt.Errorf(
+				"helper setup returned without per-command attachment evidence",
+			)
+		}
+		p.attachment = attachment
+		_, afterErr := os.Lstat(runtimeMarker)
+		p.childStoppedDuringSetup = stoppedBefore && errors.Is(afterErr, os.ErrNotExist)
+		if !p.childStoppedDuringSetup {
+			return wrapCleanup, fmt.Errorf("disposable user code ran before helper setup completed")
+		}
+		if !cgroupContainsPID(attachment.CgroupPath, pid) {
+			return wrapCleanup, fmt.Errorf(
+				"disposable child PID was not observed in the attached command cgroup",
+			)
+		}
+		return wrapCleanup, nil
+	}
 }
 
 func captureNetworkPreflightRunEvidence(
@@ -1665,7 +1763,11 @@ func (a *App) finishNetworkEnforcementPreflight(
 	}
 	report.Normalize()
 	if sess != nil {
-		sess.ResetNetworkEnforcement(report)
+		// Commit only session readiness and drop the disposable probe's own
+		// entry; running commands keep their attachments.
+		a.nethelperSwapMu.Lock()
+		sess.ReplaceNetworkReadiness(report, preflight.CommandID)
+		a.nethelperSwapMu.Unlock()
 	}
 
 	eventType := "network_enforcement_preflight_degraded"
@@ -1731,7 +1833,9 @@ func (a *App) preflightSessionNetworkEnforcement(w http.ResponseWriter, r *http.
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
 		return
 	}
-	if sess.Snapshot().State == types.SessionStateBusy {
+	// Background lanes keep running across a preflight; only foreground, child
+	// and workspace activity make the session busy here.
+	if sess.BusyIgnoringBackground() {
 		writeJSON(
 			w,
 			http.StatusConflict,
@@ -1783,7 +1887,10 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 	if ok := decodeJSON(w, r, &req, "invalid json"); !ok {
 		return
 	}
-	unlock, err := sess.LockExecContext(r.Context())
+	// Exclusive against foreground and child lanes. Background lanes keep
+	// running on the old helper and are accounted for below; new background
+	// lanes wait until the rebind has committed or been refused.
+	unlock, err := sess.LockExecBlockingNewBackground(r.Context())
 	if err != nil {
 		writeJSON(
 			w,
@@ -1816,8 +1923,44 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	// Invalidate readiness before inspecting attachments so no strict command
+	// registers on either helper mid-swap. Setups already past the readiness
+	// check finish first and are tracked with their binding generation, so
+	// the tracked set read below can only shrink.
 	previous := sess.NetworkEnforcement()
-	if helperBindingCleanupUncertain(previous) {
+	priorReadiness, _ := sess.NetworkReadiness()
+	invalidated, _ := sess.NetworkReadiness()
+	if invalidated == nil {
+		invalidated = &types.NetworkEnforcement{}
+	}
+	invalidated.Readiness = types.NetworkEnforcementStatusDegraded
+	invalidated.Status = types.NetworkEnforcementStatusDegraded
+	invalidated.Attachment = nil
+	invalidated.Attachments = nil
+	invalidated.Detail = "nethelper rebind is in progress"
+	invalidated.Warning = "previous readiness is invalid until the rebind commits"
+	invalidated.Normalize()
+	a.nethelperSwapMu.Lock()
+	invalidatedEpoch := sess.ReplaceNetworkReadiness(invalidated)
+	tracked := sess.NetworkAttachments()
+	a.nethelperSwapMu.Unlock()
+	staged := false
+	defer func() {
+		if staged {
+			return
+		}
+		// Nothing was swapped: restore the previous readiness unless a
+		// failure was recorded meanwhile.
+		a.nethelperSwapMu.Lock()
+		sess.ReplaceNetworkReadinessIfEpoch(priorReadiness, invalidatedEpoch)
+		a.nethelperSwapMu.Unlock()
+	}()
+
+	// Re-check after invalidation: a setup that was in flight may have
+	// recorded a failure after previous was read.
+	if helperBindingCleanupUncertain(previous) ||
+		helperBindingCleanupUncertain(sess.NetworkEnforcement()) {
 		writeJSON(
 			w,
 			http.StatusConflict,
@@ -1828,34 +1971,9 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
-	if previous != nil && previous.Attachment != nil &&
-		previous.Attachment.Status == types.NetworkEnforcementStatusActive {
-		writeJSON(
-			w,
-			http.StatusConflict,
-			map[string]any{"error": "a command helper attachment is active"},
-		)
+	if refusal := a.checkOldHelperRegistrations(r.Context(), oldBinding, tracked); refusal != "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": refusal})
 		return
-	}
-	if oldBinding.LeaseID != "" {
-		oldStatus, statusErr := a.authenticatedNethelperStatus(r.Context(), oldBinding)
-		if statusErr == nil && oldStatus.ActiveRegistrationCount != 0 {
-			writeJSON(
-				w,
-				http.StatusConflict,
-				map[string]any{"error": "old helper still reports active registrations"},
-			)
-			return
-		}
-		if statusErr != nil && previous != nil &&
-			previous.Status == types.NetworkEnforcementStatusActive {
-			writeJSON(
-				w,
-				http.StatusConflict,
-				map[string]any{"error": "old helper registration state is uncertain"},
-			)
-			return
-		}
 	}
 
 	var candidate nethelperBinding
@@ -1997,9 +2115,21 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 	candidate.LastReason = status.Reason
 	candidate.LastCheckedAt = time.Now().UTC()
 
-	// Stage under the exclusive session execution slot. All production cgroup,
-	// command-jail, and preflight consumers read this synchronized snapshot.
+	// Stage under the exclusive session execution slot and the swap lock. All
+	// production cgroup, command-jail, and preflight consumers read this
+	// synchronized snapshot. The old binding is retired, not forgotten:
+	// commands still running on it clean up through their setup-time client.
+	a.nethelperSwapMu.Lock()
+	staged = true
+	a.nethelperBinding.retire(oldBinding)
 	a.nethelperBinding.replace(candidate)
+	a.nethelperSwapMu.Unlock()
+	rollback := func() {
+		a.nethelperSwapMu.Lock()
+		a.nethelperBinding.replace(oldBinding)
+		a.nethelperBinding.unretire(oldBinding)
+		a.nethelperSwapMu.Unlock()
+	}
 	var report *types.NetworkEnforcement
 	if a.nethelperRebindPreflightForTest != nil {
 		report = a.nethelperRebindPreflightForTest(r.Context(), sessionID)
@@ -2033,7 +2163,7 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 				"staged strict preflight failed",
 			)
 		}
-		a.nethelperBinding.replace(oldBinding)
+		rollback()
 		a.recordNetworkEnforcementFailure(
 			sessionID,
 			"",
@@ -2057,7 +2187,7 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 			report.Attachment,
 			"post-preflight lifecycle status was uncertain",
 		)
-		a.nethelperBinding.replace(oldBinding)
+		rollback()
 		a.recordNetworkEnforcementFailure(
 			sessionID,
 			"",
@@ -2072,7 +2202,9 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 	}
 	report.HelperLifecycle = lifecycle
 	report.Normalize()
-	sess.ResetNetworkEnforcement(report)
+	a.nethelperSwapMu.Lock()
+	sess.ReplaceNetworkReadiness(report)
+	a.nethelperSwapMu.Unlock()
 	if a.detachedRuntime != nil {
 		if err := a.detachedRuntime.UpdateNethelperBinding(
 			candidate.SocketPath,
@@ -2109,6 +2241,63 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+// checkOldHelperRegistrations decides whether a rebind may proceed while
+// commands registered on the old helper are still running. tracked must be
+// read after readiness was invalidated, so it can only shrink. It returns a
+// refusal message or "".
+//
+// A healthy old helper must report exactly as many registrations as there are
+// tracked attachments on its generation; any difference means an untracked or
+// leaked registration and the rebind is refused immediately. Session nix
+// daemon gates are registered on the kernel backend directly and are not part
+// of the authenticated registration count. A dead or unreachable old helper
+// is acceptable only when every tracked attachment on it is strict-pinned: the
+// kernel gates persist without the helper and its orphan reaper removes the
+// pins once the command cgroups are empty.
+func (a *App) checkOldHelperRegistrations(
+	ctx context.Context,
+	oldBinding nethelperBinding,
+	tracked []*types.NetworkAttachmentEvidence,
+) string {
+	var onOld []*types.NetworkAttachmentEvidence
+	for _, attachment := range tracked {
+		if attachment == nil || attachment.HelperBindingGeneration == 0 ||
+			attachment.HelperBindingGeneration != oldBinding.Generation ||
+			attachment.HelperLeaseID != oldBinding.LeaseID {
+			continue
+		}
+		if attachment.Status != types.NetworkEnforcementStatusActive {
+			return "a command attachment on the old helper is not active; its registration " +
+				"state is uncertain"
+		}
+		onOld = append(onOld, attachment)
+	}
+	if oldBinding.LeaseID == "" {
+		if len(onOld) != 0 {
+			return "commands are attached to a helper without authenticated lifecycle status"
+		}
+		return ""
+	}
+	oldStatus, statusErr := a.authenticatedNethelperStatus(ctx, oldBinding)
+	if statusErr == nil {
+		if oldStatus.ActiveRegistrationCount != len(onOld) {
+			return fmt.Sprintf(
+				"old helper reports %d active registrations but %d running commands are "+
+					"tracked on it",
+				oldStatus.ActiveRegistrationCount,
+				len(onOld),
+			)
+		}
+		return ""
+	}
+	for _, attachment := range onOld {
+		if !attachment.Pinned {
+			return "old helper registration state is uncertain"
+		}
+	}
+	return ""
 }
 
 func (a *App) policyTestRuntimeEnforcement(sessionID, op string) map[string]any {

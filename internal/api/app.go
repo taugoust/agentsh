@@ -75,6 +75,12 @@ type App struct {
 	nethelperRecoveryTokenFile string
 	sessionAbsoluteTimeout     time.Duration
 	sessionTopologyMu          sync.RWMutex
+	// nethelperSwapMu orders strict command network setup against readiness
+	// swaps. Setup holds it shared from the readiness check through helper
+	// registration and attachment recording; preflight and rebind hold it
+	// exclusively only to invalidate or commit readiness and to replace the
+	// binding, never across the disposable probe run.
+	nethelperSwapMu sync.RWMutex
 	// Deterministic lifecycle seams used only by package tests. Production leaves
 	// these nil and always performs protected-path validation, authenticated RPC,
 	// and the full disposable strict preflight.
@@ -97,8 +103,9 @@ type App struct {
 		types.NethelperRebindRequest,
 		uint64,
 	) (nethelperBinding, error)
-	nethelperRebindPreflightForTest  func(context.Context, string) *types.NetworkEnforcement
-	commandBoundarySetupErrorForTest error
+	nethelperRebindPreflightForTest    func(context.Context, string) *types.NetworkEnforcement
+	networkPreflightInvalidatedForTest func(sessionID string)
+	commandBoundarySetupErrorForTest   error
 
 	apiKeyAuth *auth.APIKeyAuth
 	oidcAuth   *auth.OIDCAuth
@@ -1656,7 +1663,15 @@ func (a *App) cgroupHookWithProxyEndpoints(
 		return nil
 	}
 	return func(pid int) (func() error, error) {
-		if commandJailRequired(a.cfg) && !strings.HasPrefix(cmdID, "cmd-network-preflight-") {
+		if commandJailRequired(a.cfg) && !isNetworkPreflightProbeCommand(cmdID) {
+			// Hold the swap lock shared across the readiness check, helper
+			// registration and attachment recording. A preflight or rebind
+			// that invalidates readiness waits for this setup to finish and be
+			// tracked on its binding; setups that start afterwards see the
+			// invalidated readiness and fail closed. The disposable preflight
+			// probe skips the lock because the preflight runs it itself.
+			a.nethelperSwapMu.RLock()
+			defer a.nethelperSwapMu.RUnlock()
 			sess, ok := a.sessions.Get(sessionID)
 			if !ok {
 				return nil, markPreExecEnforcementError(
