@@ -1156,7 +1156,8 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 		return 0, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc, resources, err
 	}
 	if ee := (*exec.ExitError)(nil); errors.As(waitErr, &ee) {
-		return ee.ExitCode(), stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc,
+		return commandExitCode(ee.ProcessState), stdout, stderr, stdoutTotal, stderrTotal,
+			stdoutTrunc, stderrTrunc,
 			resources, err
 	}
 	return 127, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc, resources,

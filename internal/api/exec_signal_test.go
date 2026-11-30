@@ -141,10 +141,9 @@ func TestExecBashSignal_UntrappedSIGTERMEndsCommand(t *testing.T) {
 		t.Fatalf("signal response = %+v", response)
 	}
 	final := awaitExecResult(t, result)
-	// A shell killed by SIGTERM reports a signalled wait status (-1); behind the
-	// strict command jail its init reports 128+SIGTERM.
-	exitCode := final["exit_code"]
-	if (exitCode != float64(-1) && exitCode != float64(143)) ||
+	// A command ended by a signal reports 128+signo, as a shell and the strict
+	// command-jail init do.
+	if final["exit_code"] != float64(143) ||
 		final["command_started"] != true || final["termination_reason"] != nil {
 		t.Fatalf("SIGTERM result = %#v", final)
 	}
