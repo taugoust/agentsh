@@ -172,36 +172,7 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	}
 	claim, capabilityErr := a.authenticateChildCapability(r.Context(), r, id)
 	if capabilityErr != nil {
-		switch {
-		case errors.Is(capabilityErr, errChildCapabilityRevoked):
-			writeToolDomainError(
-				w,
-				http.StatusForbidden,
-				toolErrorChildCapabilityRevoked,
-				"child execution capability is revoked",
-				"",
-				capabilityErr,
-			)
-		case errors.Is(capabilityErr, context.Canceled),
-			errors.Is(capabilityErr, context.DeadlineExceeded):
-			writeToolDomainError(
-				w,
-				http.StatusRequestTimeout,
-				toolErrorChildCapabilityInvalid,
-				"child capability authentication was cancelled",
-				"",
-				capabilityErr,
-			)
-		default:
-			writeToolDomainError(
-				w,
-				http.StatusForbidden,
-				toolErrorChildCapabilityInvalid,
-				"child execution capability is invalid",
-				"",
-				capabilityErr,
-			)
-		}
+		writeChildCapabilityError(w, capabilityErr)
 		return
 	}
 	if req.Background && claim != nil {

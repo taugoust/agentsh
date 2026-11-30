@@ -595,6 +595,7 @@ func (a *App) Router() http.Handler {
 		r.Post("/sessions/{id}/tools/spawn_subagent/{requestID}/cancel", a.cancelSubagentTool)
 		r.Post("/sessions/{id}/tools/request_draft_landing_approval", a.requestDraftLandingApproval)
 		r.Post("/sessions/{id}/tools/request_guest_egress_approval", a.requestGuestEgressApproval)
+		r.Post("/sessions/{id}/tools/request_approval", a.requestApprovalTool)
 
 		r.Get("/events/search", a.searchEvents)
 
