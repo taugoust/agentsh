@@ -10,6 +10,15 @@
 let
   helpers = import ./lib.nix { inherit pkgs self; };
   inherit (helpers) onLinux;
+  # The session nix daemon VM checks run Nix 2.35 or later, which accepts only
+  # socket-activated fds named nix-daemon.socket. The pinned nixpkgs has no
+  # nix_2_35 yet, but its nixVersions.git is a 2.35 prerelease with that code.
+  sessionNix =
+    let
+      nix = pkgs.nixVersions.nix_2_35 or pkgs.nixVersions.git;
+    in
+    assert pkgs.lib.versionAtLeast nix.version "2.35pre";
+    nix;
 in
 pkgs.lib.mergeAttrsList [
   (import ./go-unit-tests.nix { inherit pkgs helpers; })
@@ -60,9 +69,17 @@ pkgs.lib.mergeAttrsList [
     detached-supervisor-systemd-recovery = onLinux "agentsh-detached-supervisor-systemd-recovery" (
       import ./detached-supervisor-systemd-recovery.nix { inherit pkgs self; }
     );
-    nix-daemon-vm = onLinux "agentsh-nix-daemon-vm" (import ./nix-daemon-vm.nix { inherit pkgs self; });
+    nix-daemon-vm = onLinux "agentsh-nix-daemon-vm" (
+      import ./nix-daemon-vm.nix {
+        inherit pkgs self;
+        nix = sessionNix;
+      }
+    );
     nix-daemon-leased-vm = onLinux "agentsh-nix-daemon-leased-vm" (
-      import ./nix-daemon-leased-vm.nix { inherit pkgs self; }
+      import ./nix-daemon-leased-vm.nix {
+        inherit pkgs self;
+        nix = sessionNix;
+      }
     );
     detached-supervisor-systemd-expiry = onLinux "agentsh-detached-supervisor-systemd-expiry" (
       import ./detached-supervisor-systemd-expiry.nix { inherit pkgs self; }
