@@ -166,6 +166,33 @@ func TestCommandTimeoutSharedAllowanceChargesPreStartApproval(t *testing.T) {
 	}
 }
 
+// A pre-start approval that used up the timeout and the allowance times the
+// command out before newCommandTimeoutExtender returns, so the runner cannot
+// start it before the timer callback runs (#64).
+func TestCommandTimeoutSharedAllowanceExpiresWhenPreStartWaitUsedDeadline(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	allowance := newCommandApprovalAllowance(0)
+	allowance.preStartAt = time.Now().Add(-2 * timeout)
+
+	ctx, extender := newCommandTimeoutExtender(
+		withCommandApprovalAllowance(context.Background(), allowance),
+		timeout,
+	)
+	defer extender.cancelContext()
+
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("command context was not cancelled when the extender was created")
+	}
+	if !commandTimedOut(ctx) {
+		t.Fatalf("command context cause = %v, want the command timeout", context.Cause(ctx))
+	}
+	if completeCommandExecution(ctx, time.Now()) {
+		t.Fatal("a command whose deadline passed before it started completed")
+	}
+}
+
 // Exec, network, FUSE and pre-start approvals together stay within the one
 // allowance, and a retried attempt gets nothing more.
 func TestCommandTimeoutSharedAllowanceCapsAllSourcesCombined(t *testing.T) {

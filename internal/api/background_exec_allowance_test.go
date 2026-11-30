@@ -198,16 +198,13 @@ func TestBackgroundExec_ApprovalWaitUsesCommandAllowance(t *testing.T) {
 			}
 
 			if !tc.allowance {
-				// The wait used up the deadline before the process could start,
-				// so this is normally the buffered 408. Should the process win
-				// the race to start, the stream's done reports the same timeout.
-				ok := got.status == http.StatusRequestTimeout
-				if events != nil {
-					ok = events[len(events)-1]["ok"] == false
-				}
+				// The wait used up the deadline before the timer existed, so the
+				// command must time out without starting: a buffered 408.
 				outcome, _ := result["outcome"].(map[string]any)
 				stdout, _ := result["stdout"].(string)
-				if !ok ||
+				if got.status != http.StatusRequestTimeout || events != nil ||
+					result["command_started"] != false ||
+					outcome["command_started"] != false ||
 					result["termination_reason"] != types.TerminationReasonCommandTimeout ||
 					result["error_code"] != "E_COMMAND_TIMEOUT" ||
 					outcomeCode(result) != "E_COMMAND_TIMEOUT" ||
