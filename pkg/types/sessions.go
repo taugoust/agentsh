@@ -142,11 +142,13 @@ type Session struct {
 }
 
 // SessionBackgroundExec describes parent exec_bash background lanes for one
-// session. Reason explains why Supported is false.
+// session. Reason explains why Supported is false. Signal advertises the
+// exec_bash/{request_id}/signal operation for request_id-addressed commands.
 type SessionBackgroundExec struct {
 	Supported      bool   `json:"supported"`
 	MaxConcurrency int    `json:"max_concurrency"`
 	Reason         string `json:"reason,omitempty"`
+	Signal         bool   `json:"signal"`
 }
 
 // MountInfo describes an active mount in a session.

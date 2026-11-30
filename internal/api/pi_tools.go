@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -289,9 +290,18 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	var stream *execBashStream
 	if req.Stream {
 		stream = a.newExecBashStream(w, r.Context(), id, req.RequestID, req.Background, cancelExec)
-		opts.onCommandPrepared = stream.prepare
 		opts.onCommandStarted = stream.start
 		opts.onOutput = stream.output
+	}
+	if execEntry != nil || stream != nil {
+		// The request entry learns its command ID so the signal operation can
+		// resolve the command's process group, streamed or not.
+		opts.onCommandPrepared = func(commandID string, timeout types.CommandTimeout) {
+			execEntry.setCommandID(commandID)
+			if stream != nil {
+				stream.prepare(commandID, timeout)
+			}
+		}
 	}
 	resp, code, err := a.execInSessionCoreWithOptions(execCtx, id, execReq, opts)
 	// The lease is released and the process group is gone; teardown waiting on
@@ -376,12 +386,75 @@ type execCancellationEntry struct {
 	background bool
 	done       chan struct{}
 	once       sync.Once
+
+	// mu orders signal delivery against lease release. Once released is set,
+	// no signal can reach the command's former, possibly reused, process group.
+	mu        sync.Mutex
+	commandID string
+	released  bool
+}
+
+func (e *execCancellationEntry) setCommandID(commandID string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.commandID = commandID
+	e.mu.Unlock()
 }
 
 func (e *execCancellationEntry) markReleased() {
-	if e != nil {
-		e.once.Do(func() { close(e.done) })
+	if e == nil {
+		return
 	}
+	e.mu.Lock()
+	e.released = true
+	e.mu.Unlock()
+	e.once.Do(func() { close(e.done) })
+}
+
+const (
+	execSignalReasonUnknown     = "unknown request"
+	execSignalReasonNotStarted  = "command not started yet"
+	execSignalReasonFinished    = "command already finished"
+	execSignalReasonUnavailable = "command process group unavailable"
+)
+
+// signal sends sig to the command's process group while the request still
+// holds its execution lease. Every exec_bash command is started with Setpgid,
+// so its PID is the PGID; under the strict command jail that PID is the jail
+// init, whose group also holds the user's command tree. It never cancels the
+// request: the command decides how to react and reports its own exit status.
+func (e *execCancellationEntry) signal(
+	sess *session.Session,
+	sig syscall.Signal,
+) (bool, string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.released {
+		return false, execSignalReasonFinished
+	}
+	if e.commandID == "" || sess == nil {
+		return false, execSignalReasonNotStarted
+	}
+	pid, running := sess.CommandProcess(e.commandID)
+	if !running {
+		return false, execSignalReasonFinished
+	}
+	if pid <= 0 {
+		return false, execSignalReasonNotStarted
+	}
+	if pid == syscall.Getpgrp() {
+		// Never signal the supervisor's own process group.
+		return false, execSignalReasonUnavailable
+	}
+	if err := syscall.Kill(-pid, sig); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return false, execSignalReasonFinished
+		}
+		return false, "signal failed: " + err.Error()
+	}
+	return true, ""
 }
 
 func (a *App) registerExecCancellation(
@@ -451,6 +524,56 @@ func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
 		http.StatusAccepted,
 		map[string]any{"cancelled": entry != nil, "request_id": requestID},
 	)
+}
+
+type execSignalRequest struct {
+	Signal string `json:"signal"`
+}
+
+var execBashSignals = map[string]syscall.Signal{
+	"SIGINT":  syscall.SIGINT,
+	"SIGTERM": syscall.SIGTERM,
+}
+
+// signalExecBashTool delivers SIGINT or SIGTERM to an active exec_bash
+// request's process group without cancelling the request.
+func (a *App) signalExecBashTool(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	requestID := chi.URLParam(r, "requestID")
+	if parsed, err := uuid.Parse(requestID); err != nil || parsed.String() != requestID {
+		writeToolError(w, http.StatusBadRequest, "requestID must be a canonical UUID")
+		return
+	}
+	var req execSignalRequest
+	if ok := decodeJSON(w, r, &req, "invalid json"); !ok {
+		return
+	}
+	sig, ok := execBashSignals[req.Signal]
+	if !ok {
+		writeToolError(w, http.StatusBadRequest, "signal must be SIGINT or SIGTERM")
+		return
+	}
+	key := execCancellationKey(sessionID, requestID)
+	a.execCancellationMu.Lock()
+	entry := a.execCancellations[key]
+	a.execCancellationMu.Unlock()
+	signalled, reason := false, execSignalReasonUnknown
+	if entry != nil {
+		var sess *session.Session
+		if a.sessions != nil {
+			sess, _ = a.sessions.Get(sessionID)
+		}
+		signalled, reason = entry.signal(sess, sig)
+	}
+	response := map[string]any{
+		"signalled":  signalled,
+		"request_id": requestID,
+		"signal":     req.Signal,
+	}
+	if !signalled {
+		response["reason"] = reason
+	}
+	writeJSON(w, http.StatusAccepted, response)
 }
 
 func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {

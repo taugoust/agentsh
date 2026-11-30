@@ -3,4 +3,4 @@ set -euo pipefail
 
 go test -race ./internal/session -run '^TestExecutionLanes_(Background|DrainWaiter|ClosedBackground)'
 go test ./internal/config -run '^TestBackgroundExec_'
-go test -race ./internal/api -run '^(TestBackgroundExec_|TestSplitIncompleteUTF8$|TestPiToolExecBash|TestCancelExecBashTool|TestExecToolCommandApprovalCarriesOrigin$)'
+go test -race ./internal/api -run '^(TestBackgroundExec_|TestExecBashSignal_|TestSplitIncompleteUTF8$|TestPiToolExecBash|TestCancelExecBashTool|TestExecToolCommandApprovalCarriesOrigin$)'

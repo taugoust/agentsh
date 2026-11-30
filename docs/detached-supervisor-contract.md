@@ -262,6 +262,8 @@ Request:
 
 `request_id` is optional for foreground calls and must be a canonical UUID. While the call is active, `POST /api/v1/sessions/{id}/tools/exec_bash/{request_id}/cancel` cancels it and kills the command's whole process group. Closing the HTTP connection does the same.
 
+`POST /api/v1/sessions/{id}/tools/exec_bash/{request_id}/signal` with `{"signal":"SIGINT"}` or `{"signal":"SIGTERM"}` sends that signal to the command's process group without cancelling the request. The command decides how to react; the buffered response or stream `done` line reports its real exit status. Other signal names are HTTP 400. The response is HTTP 202 `{"signalled":true,"request_id":"...","signal":"SIGINT"}`; when nothing was signalled, `signalled` is false and `reason` says why (unknown request, command not started yet, command already finished). A signal is only sent while the request holds its execution lease, so a finished command's reused PID is never signalled. Under the strict command jail the group leader is the jail init, which also forwards the signal to its direct child.
+
 Response result:
 
 ```json
@@ -331,7 +333,7 @@ Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support 
 ```json
 {
   "exec_bash_stream": true,
-  "background_exec": {"supported": true, "max_concurrency": 4}
+  "background_exec": {"supported": true, "max_concurrency": 4, "signal": true}
 }
 ```
 
