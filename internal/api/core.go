@@ -22,6 +22,7 @@ import (
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/detached"
 	"github.com/agentsh/agentsh/internal/events"
+	"github.com/agentsh/agentsh/internal/nethelper"
 	"github.com/agentsh/agentsh/internal/pkgcheck"
 	"github.com/agentsh/agentsh/internal/platform"
 	"github.com/agentsh/agentsh/internal/policy"
@@ -505,6 +506,20 @@ func buildCommandJailConfig(
 	addHelperControl(nethelperSocket)
 	addHelperControl(nethelperCredentialFile)
 	addHelperControl(nethelperBootstrapResult)
+	nixDaemonSocketDir := ""
+	if sess != nil {
+		if socket := sessionNixDaemonSocket(cfg, sess.ID); socket != "" {
+			nixDaemonSocketDir = filepath.Dir(socket)
+		}
+	}
+	if tree, ok := nethelperRuntimeRootTree(
+		nethelperSocket,
+		compositionScratchRoot,
+		nixDaemonSocketDir,
+		existingPlainDirectory,
+	); ok {
+		jail.HideDirectoryTrees = append(jail.HideDirectoryTrees, tree)
+	}
 	if tokenFile := strings.TrimSpace(
 		recoveryTokenFile,
 	); tokenFile != "" &&
@@ -515,7 +530,14 @@ func buildCommandJailConfig(
 		jail.HideDirectories = append(jail.HideDirectories, filepath.Dir(tokenFile))
 	}
 	if cfg == nil {
-		jail.HideDirectories = cleanUniqueAbsolutePaths(jail.HideDirectories)
+		jail.HideDirectories = filterPathsOutsideHiddenTrees(
+			cleanUniqueAbsolutePaths(jail.HideDirectories),
+			jail.HideDirectoryTrees,
+		)
+		jail.HidePaths = filterPathsOutsideHiddenTrees(
+			cleanUniqueAbsolutePaths(jail.HidePaths),
+			jail.HideDirectoryTrees,
+		)
 		return jail
 	}
 	if logPath := strings.TrimSpace(cfg.Logging.Output); logPath != "" {
@@ -581,6 +603,44 @@ func buildCommandJailConfig(
 		jail.HideDirectoryTrees,
 	)
 	return jail
+}
+
+// nethelperRuntimeRootTree hides the per-UID ephemeral nethelper runtime root
+// that contains the helper socket. A rebind bootstraps a new lease below the
+// same root whose instance credential is owned by the command UID, so a jail
+// that hid only the current lease's controls would expose the next lease's
+// credential to a command that outlives the rebind. Only what jailed commands
+// use stays reachable: the current lease's composition runtime and a session
+// nix daemon socket directory configured below the root (the default socket
+// directory, /nix/var/nix/agentsh, is outside it).
+func nethelperRuntimeRootTree(
+	nethelperSocket, compositionScratchRoot, nixDaemonSocketDir string,
+	dirExists func(string) bool,
+) (commandJailDirectoryTree, bool) {
+	uidRoot, ok := nethelper.EphemeralUIDRuntimeRootForPath(nethelperSocket)
+	if !ok {
+		return commandJailDirectoryTree{}, false
+	}
+	var preserve []string
+	if root := strings.TrimSpace(compositionScratchRoot); filepath.IsAbs(root) &&
+		pathWithinRoot(root, uidRoot) {
+		preserve = append(preserve, filepath.Clean(root))
+	}
+	// The daemon socket directory exists only once the daemon started; the
+	// wrapper refuses to preserve a missing directory.
+	if dir := strings.TrimSpace(nixDaemonSocketDir); filepath.IsAbs(dir) &&
+		pathWithinRoot(dir, uidRoot) && dirExists != nil && dirExists(dir) {
+		preserve = append(preserve, filepath.Clean(dir))
+	}
+	return commandJailDirectoryTree{
+		Path:                uidRoot,
+		PreserveDirectories: cleanPreservedDirectories(uidRoot, preserve),
+	}, true
+}
+
+func existingPlainDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
 }
 
 func filterPathsOutsideHiddenTrees(paths []string, trees []commandJailDirectoryTree) []string {
