@@ -249,16 +249,17 @@ func newNethelperServeCmd() *cobra.Command {
 			if ephemeralLease != "" {
 				helperUnit = ephemeralUnit
 			}
+			// Daemon cgroups must be empty before their stale pins can go. A
+			// daemon that did not stop keeps its populated cgroup, so the reaper
+			// below keeps its pinned gate.
+			var sweepErr error
 			if nixDaemonPath != "" {
-				// Daemon cgroups must be empty before their stale pins can go.
-				if err := sweepNethelperNixDaemons(
+				sweepErr = sweepNethelperNixDaemons(
 					ctx,
 					cmd.ErrOrStderr(),
 					uint32(expectedUID),
 					helperUnit,
-				); err != nil {
-					return err
-				}
+				)
 			}
 			reaped, err := nethelper.CleanupPinnedResources(nethelper.PinCleanupOptions{
 				PinRoot:          backendOpts.PinRoot,
@@ -284,27 +285,23 @@ func newNethelperServeCmd() *cobra.Command {
 			kernelBackend := nethelper.NewKernelBackendWithOptions(backendOpts)
 			server := nethelper.NewServer(kernelBackend, authorizer)
 			if nixDaemonPath != "" {
-				manager, err := newNethelperNixDaemonManager(
-					nethelperNixDaemonOptions{
-						Path:         nixDaemonPath,
-						SocketDir:    nixDaemonSocketDir,
-						UID:          uint32(expectedUID),
-						HelperUnit:   helperUnit,
-						BindToHelper: ephemeralLease != "",
+				if manager := enableNethelperNixDaemons(
+					cmd.ErrOrStderr(),
+					sweepErr,
+					func() (*nethelper.NixDaemonManager, error) {
+						return newNethelperNixDaemonManager(
+							nethelperNixDaemonOptions{
+								Path:         nixDaemonPath,
+								SocketDir:    nixDaemonSocketDir,
+								UID:          uint32(expectedUID),
+								HelperUnit:   helperUnit,
+								BindToHelper: ephemeralLease != "",
+							},
+							authorizer,
+							kernelBackend,
+						)
 					},
-					authorizer,
-					kernelBackend,
-				)
-				if err != nil {
-					// Network enforcement keeps working. Supervisors are refused a
-					// daemon, and their sessions point NIX_REMOTE at a socket that
-					// does not exist.
-					fmt.Fprintf(
-						cmd.ErrOrStderr(),
-						"agentsh nethelper: per-session nix daemons disabled: %v\n",
-						err,
-					)
-				} else {
+				); manager != nil {
 					server.NixDaemons = manager
 				}
 			}

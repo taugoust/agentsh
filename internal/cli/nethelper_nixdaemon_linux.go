@@ -37,6 +37,30 @@ func sweepNethelperNixDaemons(
 	return nil
 }
 
+// enableNethelperNixDaemons returns the helper's daemon manager, or nil when
+// session daemons stay off for this helper. A failed startup sweep turns them
+// off: a daemon left by an earlier helper may still hold its unit and socket
+// path, so no new daemon may start next to it. That daemon keeps its pinned
+// gate because its cgroup is still populated. The helper keeps serving
+// network enforcement. Supervisors are refused a daemon, and their sessions
+// point NIX_REMOTE at a socket that does not exist.
+func enableNethelperNixDaemons(
+	stderr io.Writer,
+	sweepErr error,
+	build func() (*nethelper.NixDaemonManager, error),
+) *nethelper.NixDaemonManager {
+	err := sweepErr
+	var manager *nethelper.NixDaemonManager
+	if err == nil {
+		manager, err = build()
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "agentsh nethelper: per-session nix daemons disabled: %v\n", err)
+		return nil
+	}
+	return manager
+}
+
 // nethelperNixDaemonOptions are the operator-selected settings for a helper's
 // per-session daemons.
 type nethelperNixDaemonOptions struct {
