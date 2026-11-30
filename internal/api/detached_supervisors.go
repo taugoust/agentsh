@@ -336,6 +336,25 @@ func (a *App) resolveDetachedControlApproval(
 	}
 	relay := candidates[0]
 	relay.mu.Lock()
+	if request, ok := relay.pending[id]; ok {
+		target := approvals.Scope{
+			Kind:      resolution.ScopeKind,
+			Key:       resolution.ScopeKey,
+			Label:     resolution.ScopeLabel,
+			Operation: resolution.ScopeOperation,
+			Path:      resolution.ScopePath,
+			Rule:      resolution.ScopeRule,
+			Prefix:    resolution.ScopePrefix,
+		}
+		if err := approvals.CheckResolutionForKind(
+			request.Kind,
+			resolution.Scope,
+			target,
+		); err != nil {
+			relay.mu.Unlock()
+			return http.StatusBadRequest, map[string]any{"error": err.Error()}, true
+		}
+	}
 	if relay.legacy {
 		supervisor := relay.supervisor
 		relay.mu.Unlock()

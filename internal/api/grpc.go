@@ -1308,6 +1308,14 @@ func (s *grpcServer) ResolveApproval(
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := s.app.approvals.CheckResolution(
+		"",
+		id,
+		scope,
+		approvals.Scope{},
+	); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if ok := s.app.approvals.ResolveWithScope(id, approved, reason, scope); !ok {
 		return nil, status.Error(codes.NotFound, "approval not found")
 	}

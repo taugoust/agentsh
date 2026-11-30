@@ -2316,6 +2316,9 @@ func (a *App) resolveApprovalLocal(id string, raw []byte) (int, map[string]any, 
 		Rule:      strings.TrimSpace(req.ScopeRule),
 		Prefix:    req.ScopePrefix,
 	}
+	if err := a.approvals.CheckResolution("", id, scope, target); err != nil {
+		return http.StatusBadRequest, map[string]any{"error": err.Error()}, true
+	}
 	if ok := a.approvals.ResolveWithScopeTarget(id, approved, req.Reason, scope, target); !ok {
 		return 0, nil, false
 	}
