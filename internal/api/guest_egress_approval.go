@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/agentsh/agentsh/internal/approvals"
@@ -15,6 +16,9 @@ import (
 )
 
 const guestEgressApprovalHeader = "X-AgentSH-Guest-Egress-Approval"
+
+// maxGuestEgressApprovalTimeout bounds the rule timeout a Draft may forward.
+const maxGuestEgressApprovalTimeout = time.Hour
 
 type guestEgressApprovalDelegation struct {
 	digest         [32]byte
@@ -38,6 +42,9 @@ type guestEgressApprovalRequest struct {
 	Target         string `json:"target"`
 	Rule           string `json:"rule"`
 	Message        string `json:"message,omitempty"`
+	// TimeoutMS is the Draft rule's approval timeout. Zero uses the host
+	// approvals.timeout.
+	TimeoutMS int64 `json:"timeout_ms,omitempty"`
 }
 
 func (a *App) mintGuestEgressApprovalDelegation(
@@ -145,7 +152,9 @@ func validateGuestEgressApprovalRequest(req guestEgressApprovalRequest) (approva
 		!utf8.ValidString(req.Rule) ||
 		!utf8.ValidString(req.Message) ||
 		strings.TrimSpace(req.Target) != req.Target ||
-		req.Target == "" {
+		req.Target == "" ||
+		req.TimeoutMS < 0 ||
+		req.TimeoutMS > maxGuestEgressApprovalTimeout.Milliseconds() {
 		return approvals.Scope{}, fmt.Errorf("invalid guest egress approval identity")
 	}
 	scope, ok := guestEgressApprovalScope(req)
@@ -214,7 +223,8 @@ func (a *App) requestGuestEgressApproval(w http.ResponseWriter, r *http.Request)
 			"guest_kind":       req.Kind,
 			"subagent_request": delegation.requestID,
 		},
-		Origin: &approvals.Origin{Actor: delegation.actor},
+		Origin:  &approvals.Origin{Actor: delegation.actor},
+		Timeout: time.Duration(req.TimeoutMS) * time.Millisecond,
 	}
 	resolution, err := a.approvals.RequestApprovalScoped(ctx, request, scope)
 	if err != nil {
