@@ -8,11 +8,11 @@
 {
   pkgs,
   self,
+  nix ? pkgs.nix,
 }:
 let
   system = pkgs.stdenv.hostPlatform.system;
   agentsh = self.packages.${system}.default;
-  nix = pkgs.nix;
   bb = pkgs.busybox;
   curl = pkgs.curl;
   yaml = pkgs.formats.yaml { };
@@ -538,9 +538,12 @@ pkgs.testers.runNixOSTest {
         print(props)
         assert f"BindsTo={A['unit']}" in props and f"PartOf={A['unit']}" in props, props
         assert "KillMode=control-group" in props, props
-        sprops = agent.succeed(f"systemctl show -p BindsTo -p ExecStartPre {UNIT1.replace('.service', '.socket')}")
+        sprops = agent.succeed(
+            f"systemctl show -p BindsTo -p ExecStartPre -p FileDescriptorName {UNIT1.replace('.service', '.socket')}")
         print(sprops)
         assert f"BindsTo={A['unit']}" in sprops and "nix-daemon-prepare" in sprops, sprops
+        # Nix 2.35 accepts only on activated fds named nix-daemon.socket.
+        assert "FileDescriptorName=nix-daemon.socket" in sprops, sprops
         # The daemon is the host's own nix-daemon, picked by the root helper.
         host_nix = agent.succeed("readlink -f /run/current-system/sw/bin/nix-daemon").strip()
         assert agent.succeed(f"readlink /proc/{DPID1}/exe").strip() == host_nix, host_nix
@@ -567,7 +570,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the host daemon socket is denied in the session"):
         rc, out = sx(s1, f"{NIX} store info 2>&1")
-        assert rc == 0, out
+        print(f"session daemon store info: rc={rc}\n{out}")
+        assert rc == 0 and "Version: ${nix.version}" in out, out
         # The policy allows these sockets. The socket guard denies them anyway.
         host = "/nix/var/nix/daemon-socket/socket"
         for probe, paths in (
