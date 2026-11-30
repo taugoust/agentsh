@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/pmezard/go-difflib/difflib"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -63,6 +65,13 @@ type fileToolRequest struct {
 	OldText    string      `json:"oldText,omitempty"`
 	NewText    string      `json:"newText,omitempty"`
 	Actor      piToolActor `json:"actor,omitempty"`
+
+	// ByteOffset selects read_file byte-range mode when present.
+	ByteOffset *int64 `json:"byte_offset,omitempty"`
+	// ExpectDevice and ExpectInode, given together in byte mode, must match
+	// the identity of the file actually opened.
+	ExpectDevice *uint64 `json:"expect_device,omitempty"`
+	ExpectInode  *uint64 `json:"expect_inode,omitempty"`
 }
 
 type toolResponse struct {
@@ -88,6 +97,7 @@ const (
 	toolErrorChildCapabilityInvalid = "child_capability_invalid"
 	toolErrorChildCapabilityRevoked = "child_capability_revoked"
 	toolErrorInternal               = "internal_error"
+	toolErrorFileIdentityChanged    = "file_identity_changed"
 
 	toolErrorBackgroundExecUnsupported = "background_exec_unsupported"
 	toolErrorBackgroundExecForbidden   = "background_exec_forbidden"
@@ -245,11 +255,16 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	defer cleanupCapabilityContext()
 	var execEntry *execCancellationEntry
 	if req.RequestID != "" {
+		ownerLane := ""
+		if claim != nil {
+			ownerLane = claim.laneID
+		}
 		if execEntry = a.registerExecRequest(
 			id,
 			req.RequestID,
 			cancelExec,
 			req.Background,
+			ownerLane,
 		); execEntry == nil {
 			writeToolDomainError(
 				w,
@@ -300,9 +315,23 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	var stream *execBashStream
 	if req.Stream {
 		stream = a.newExecBashStream(w, r.Context(), id, req.RequestID, req.Background, cancelExec)
-		opts.onCommandPrepared = stream.prepare
-		opts.onCommandStarted = stream.start
 		opts.onOutput = stream.output
+	}
+	if execEntry != nil || stream != nil {
+		// The request entry learns its command ID, and later that the command
+		// was released, so the signal operation can find the command's process.
+		opts.onCommandPrepared = func(commandID string, timeout types.CommandTimeout) {
+			execEntry.setCommandID(commandID)
+			if stream != nil {
+				stream.prepare(commandID, timeout)
+			}
+		}
+		opts.onCommandStarted = func(relaysSignals bool) {
+			execEntry.markStarted(relaysSignals)
+			if stream != nil {
+				stream.start()
+			}
+		}
 	}
 	resp, code, err := a.execInSessionCoreWithOptions(execCtx, id, execReq, opts)
 	// The lease is released and the process group is gone; teardown waiting on
@@ -387,27 +416,136 @@ type execCancellationEntry struct {
 	background bool
 	done       chan struct{}
 	once       sync.Once
+
+	// ownerLane is the child execution lane that registered the request, or
+	// empty for the parent. It never changes after registration.
+	ownerLane string
+
+	// mu orders signal delivery against command release and lease release.
+	// Signals are sent only between started and released.
+	mu            sync.Mutex
+	commandID     string
+	started       bool
+	relaysSignals bool
+	released      bool
+}
+
+// controllableBy reports whether a caller may cancel or signal the request. A
+// child (claim non-nil) controls only requests of its own lane. A caller
+// without a child capability acts for the parent and controls every request:
+// child Pi processes send their capability only on exec_bash itself, so their
+// own cancel requests arrive without it.
+func (e *execCancellationEntry) controllableBy(claim *childCapabilityClaim) bool {
+	if claim == nil {
+		return true
+	}
+	return e.ownerLane != "" && e.ownerLane == claim.laneID
+}
+
+func (e *execCancellationEntry) setCommandID(commandID string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.commandID = commandID
+	e.mu.Unlock()
+}
+
+// markStarted records that the pre-exec barrier released the command. Before
+// that, a signal could reach a wrapper that has not installed its handlers.
+func (e *execCancellationEntry) markStarted(relaysSignals bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.started = true
+	e.relaysSignals = relaysSignals
+	e.mu.Unlock()
 }
 
 func (e *execCancellationEntry) markReleased() {
-	if e != nil {
-		e.once.Do(func() { close(e.done) })
+	if e == nil {
+		return
 	}
+	e.mu.Lock()
+	e.released = true
+	e.mu.Unlock()
+	e.once.Do(func() { close(e.done) })
+}
+
+const (
+	execSignalReasonUnknown     = "unknown request"
+	execSignalReasonNotStarted  = "command not started yet"
+	execSignalReasonFinished    = "command already finished"
+	execSignalReasonUnavailable = "command process group unavailable"
+)
+
+// signal delivers sig once to every process of the command's process group,
+// like a terminal interrupt to a foreground job, while the command is
+// released and its process not yet reaped. Every exec_bash command is started
+// with Setpgid, so its PID is the PGID. A plain command's group is signalled
+// with kill(-pgid). A wrapped command's group leader is an agentsh-unixwrap
+// payload parent or jail init that relays signals; it is signalled alone and
+// relays to its group once (internal/signalrelay), because signalling its
+// group as well would deliver everything twice. It never cancels the request:
+// the command decides how to react and reports its own exit status.
+func (e *execCancellationEntry) signal(
+	sess *session.Session,
+	sig syscall.Signal,
+) (bool, string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.released {
+		return false, execSignalReasonFinished
+	}
+	if !e.started || e.commandID == "" || sess == nil {
+		return false, execSignalReasonNotStarted
+	}
+	pid, running := sess.CommandProcess(e.commandID)
+	if !running || pid <= 0 {
+		// The PID is cleared once the command has been reaped.
+		return false, execSignalReasonFinished
+	}
+	// Both targets (the group, or the relaying wrapper that leads it) require
+	// the process to still lead its own group, never the supervisor's.
+	pgid, err := unix.Getpgid(pid)
+	if err != nil {
+		if errors.Is(err, unix.ESRCH) {
+			return false, execSignalReasonFinished
+		}
+		return false, execSignalReasonUnavailable
+	}
+	if pgid != pid || pgid == unix.Getpgrp() || pid == os.Getpid() {
+		return false, execSignalReasonUnavailable
+	}
+	target := -pgid
+	if e.relaysSignals {
+		target = pid
+	}
+	if err := syscall.Kill(target, sig); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return false, execSignalReasonFinished
+		}
+		return false, "signal failed: " + err.Error()
+	}
+	return true, ""
 }
 
 func (a *App) registerExecCancellation(
 	sessionID, requestID string,
 	cancel context.CancelFunc,
 ) bool {
-	return a.registerExecRequest(sessionID, requestID, cancel, false) != nil
+	return a.registerExecRequest(sessionID, requestID, cancel, false, "") != nil
 }
 
-// registerExecRequest publishes a request_id for cancellation. It returns nil
-// when the identity is already active.
+// registerExecRequest publishes a request_id for cancellation and signals,
+// owned by ownerLane (empty for the parent). It returns nil when the identity
+// is already active.
 func (a *App) registerExecRequest(
 	sessionID, requestID string,
 	cancel context.CancelFunc,
 	background bool,
+	ownerLane string,
 ) *execCancellationEntry {
 	if a == nil || cancel == nil {
 		return nil
@@ -425,6 +563,7 @@ func (a *App) registerExecRequest(
 		sessionID:  sessionID,
 		cancel:     cancel,
 		background: background,
+		ownerLane:  ownerLane,
 		done:       make(chan struct{}),
 	}
 	a.execCancellations[key] = entry
@@ -450,10 +589,10 @@ func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
 		writeToolError(w, http.StatusBadRequest, "requestID must be a canonical UUID")
 		return
 	}
-	key := execCancellationKey(sessionID, requestID)
-	a.execCancellationMu.Lock()
-	entry := a.execCancellations[key]
-	a.execCancellationMu.Unlock()
+	entry, ok := a.controllableExecRequest(w, r, sessionID, requestID)
+	if !ok {
+		return
+	}
 	if entry != nil {
 		entry.cancel()
 	}
@@ -464,11 +603,124 @@ func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
 	)
 }
 
+// controllableExecRequest authenticates an optional child capability and
+// returns the active request the caller may cancel or signal. A request the
+// caller may not control is reported as nil, exactly like an unknown one. It
+// writes the error response and returns false for an invalid capability.
+func (a *App) controllableExecRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	sessionID, requestID string,
+) (*execCancellationEntry, bool) {
+	claim, capabilityErr := a.authenticateChildCapability(r.Context(), r, sessionID)
+	if capabilityErr != nil {
+		status, message := http.StatusForbidden, "child execution capability is invalid"
+		code := toolErrorChildCapabilityInvalid
+		if errors.Is(capabilityErr, errChildCapabilityRevoked) {
+			code, message = toolErrorChildCapabilityRevoked, "child execution capability is revoked"
+		}
+		writeToolDomainError(w, status, code, message, "", capabilityErr)
+		return nil, false
+	}
+	key := execCancellationKey(sessionID, requestID)
+	a.execCancellationMu.Lock()
+	entry := a.execCancellations[key]
+	a.execCancellationMu.Unlock()
+	if entry != nil && !entry.controllableBy(claim) {
+		entry = nil
+	}
+	return entry, true
+}
+
+type execSignalRequest struct {
+	Signal string `json:"signal"`
+}
+
+var execBashSignals = map[string]syscall.Signal{
+	"SIGINT":  syscall.SIGINT,
+	"SIGTERM": syscall.SIGTERM,
+}
+
+// signalExecBashTool delivers SIGINT or SIGTERM to an active exec_bash
+// request's process group without cancelling the request.
+func (a *App) signalExecBashTool(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	requestID := chi.URLParam(r, "requestID")
+	if parsed, err := uuid.Parse(requestID); err != nil || parsed.String() != requestID {
+		writeToolError(w, http.StatusBadRequest, "requestID must be a canonical UUID")
+		return
+	}
+	var req execSignalRequest
+	if ok := decodeJSON(w, r, &req, "invalid json"); !ok {
+		return
+	}
+	sig, ok := execBashSignals[req.Signal]
+	if !ok {
+		writeToolError(w, http.StatusBadRequest, "signal must be SIGINT or SIGTERM")
+		return
+	}
+	entry, ok := a.controllableExecRequest(w, r, sessionID, requestID)
+	if !ok {
+		return
+	}
+	signalled, reason := false, execSignalReasonUnknown
+	if entry != nil {
+		var sess *session.Session
+		if a.sessions != nil {
+			sess, _ = a.sessions.Get(sessionID)
+		}
+		signalled, reason = entry.signal(sess, sig)
+	}
+	response := map[string]any{
+		"signalled":  signalled,
+		"request_id": requestID,
+		"signal":     req.Signal,
+	}
+	if !signalled {
+		response["reason"] = reason
+	}
+	writeJSON(w, http.StatusAccepted, response)
+}
+
 func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var req fileToolRequest
 	if ok := decodeJSON(w, r, &req, "invalid json"); !ok {
 		return
+	}
+	if req.ByteOffset != nil {
+		if *req.ByteOffset < 0 {
+			writeToolError(w, http.StatusBadRequest, "byte_offset must not be negative")
+			return
+		}
+		if req.Offset != 0 || req.Limit != 0 {
+			writeToolError(
+				w,
+				http.StatusBadRequest,
+				"byte_offset cannot be combined with offset or limit",
+			)
+			return
+		}
+	}
+	if (req.ExpectDevice == nil) != (req.ExpectInode == nil) {
+		writeToolError(
+			w,
+			http.StatusBadRequest,
+			"expect_device and expect_inode must be given together",
+		)
+		return
+	}
+	var expected *fileIdentity
+	if req.ExpectDevice != nil {
+		if req.ByteOffset == nil {
+			writeToolError(
+				w,
+				http.StatusBadRequest,
+				"expect_device and expect_inode require byte_offset",
+			)
+			return
+		}
+		expected = &fileIdentity{device: *req.ExpectDevice, inode: *req.ExpectInode}
 	}
 	s, rp, code, err := a.resolveToolFileRequest(
 		r.Context(),
@@ -513,6 +765,20 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if req.ByteOffset != nil {
+		result, status, err := readFileByteRange(f, rp, *req.ByteOffset, maxBytes, expected)
+		var changed *fileIdentityChangedError
+		if errors.As(err, &changed) {
+			writeFileIdentityChanged(w, rp.Virtual, changed.actual)
+			return
+		}
+		if err != nil {
+			writeToolDomainError(w, status, "", err.Error(), rp.Virtual, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, toolResponse{OK: true, Result: result})
+		return
+	}
 	window, err := readTextLineWindow(f, req.Offset, req.Limit, maxBytes)
 	if err != nil {
 		writeToolDomainError(
@@ -546,6 +812,91 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		result["content"] = base64.StdEncoding.EncodeToString(window.Content)
 	}
 	writeJSON(w, http.StatusOK, toolResponse{OK: true, Result: result})
+}
+
+// readFileByteRange reads up to maxBytes raw bytes at offset from an already
+// opened and policy-checked file. Device and inode come from the open fd so a
+// tailing caller can detect rotation; size lets it detect truncation.
+type fileIdentity struct {
+	device uint64
+	inode  uint64
+}
+
+// fileIdentityChangedError reports that the opened file is not the one the
+// caller expected, for example after log rotation or a swap.
+type fileIdentityChangedError struct {
+	actual fileIdentity
+}
+
+func (e *fileIdentityChangedError) Error() string {
+	return "file identity changed"
+}
+
+// writeFileIdentityChanged refuses a byte-range read whose file identity did
+// not match. It reports the actual identity and never any content.
+func writeFileIdentityChanged(w http.ResponseWriter, path string, actual fileIdentity) {
+	writeJSON(w, http.StatusConflict, toolResponse{
+		OK:      false,
+		Code:    toolErrorFileIdentityChanged,
+		Error:   "file identity changed",
+		Path:    path,
+		ErrorID: "error-" + uuid.NewString(),
+		Result: map[string]any{
+			"path":   path,
+			"device": actual.device,
+			"inode":  actual.inode,
+		},
+	})
+}
+
+func readFileByteRange(
+	f *os.File,
+	rp resolvedToolPath,
+	offset, maxBytes int64,
+	expected *fileIdentity,
+) (map[string]any, int, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, http.StatusBadRequest, errors.New("byte_offset requires a regular file")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, http.StatusInternalServerError, errors.New("file identity unavailable")
+	}
+	actual := fileIdentity{device: uint64(stat.Dev), inode: stat.Ino}
+	if expected != nil && *expected != actual {
+		return nil, http.StatusConflict, &fileIdentityChangedError{actual: actual}
+	}
+	size := info.Size()
+	var content []byte
+	eof := true
+	if offset < size {
+		// Read only what the stat snapshot holds so size, eof and
+		// next_byte_offset describe the same view of a growing file.
+		buf := make([]byte, min(maxBytes, size-offset))
+		n, readErr := f.ReadAt(buf, offset)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, http.StatusInternalServerError, readErr
+		}
+		content = buf[:n]
+		eof = errors.Is(readErr, io.EOF) || offset+int64(n) >= size
+	}
+	return map[string]any{
+		"path":             rp.Virtual,
+		"real_path":        rp.Real,
+		"size":             size,
+		"byte_offset":      offset,
+		"next_byte_offset": offset + int64(len(content)),
+		"eof":              eof,
+		"device":           actual.device,
+		"inode":            actual.inode,
+		"max_bytes":        maxBytes,
+		"encoding":         "base64",
+		"content":          base64.StdEncoding.EncodeToString(content),
+	}, http.StatusOK, nil
 }
 
 func (a *App) writeFileTool(w http.ResponseWriter, r *http.Request) {

@@ -27,9 +27,20 @@ static void fail(const char *operation) {
   _exit(125);
 }
 
+/*
+ * A child still in the launcher's process group has already received every
+ * signal sent to the group (a terminal key, the agentsh-unixwrap relay, a
+ * supervisor group kill); forwarding would deliver it twice. Only a child that
+ * left the group (bwrap --new-session) gets a copy, sent to its group.
+ */
 static void forward_signal(int signal_number) {
-  if (child_pid > 0)
-    (void)kill(child_pid, signal_number);
+  int saved_errno = errno;
+  if (child_pid > 0) {
+    pid_t child_group = getpgid(child_pid);
+    if (child_group > 0 && child_group != getpgrp())
+      (void)kill(-child_group, signal_number);
+  }
+  errno = saved_errno;
 }
 
 static void receive_challenge(char nonce[33]) {

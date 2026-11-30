@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"os/signal"
 	"syscall"
 	"time"
 
@@ -134,33 +132,14 @@ func waitPayloadAndServeBroker(
 	if payloadPID <= 0 {
 		return 127, errors.New("invalid payload pid")
 	}
-	signals := make(chan os.Signal, 16)
-	signal.Notify(
-		signals,
-		syscall.SIGHUP,
-		syscall.SIGINT,
-		syscall.SIGQUIT,
-		syscall.SIGTERM,
-		syscall.SIGUSR1,
-		syscall.SIGUSR2,
-		syscall.SIGWINCH,
-	)
-	defer signal.Stop(signals)
+	// The trusted parent leads the payload's process group. It relays only the
+	// signals the payload has not already received (see internal/signalrelay).
+	if err := installSignalRelay(); err != nil {
+		log.Printf("signal relay unavailable: %v", err)
+	}
+	defer relayTo(payloadPID)()
 
 	for {
-		for {
-			select {
-			case received := <-signals:
-				if received != nil {
-					if value, ok := received.(syscall.Signal); ok {
-						_ = unix.Kill(payloadPID, value)
-					}
-				}
-			default:
-				goto signalsDrained
-			}
-		}
-	signalsDrained:
 		var status syscall.WaitStatus
 		waited, err := syscall.Wait4(payloadPID, &status, syscall.WNOHANG, nil)
 		if waited == payloadPID {
