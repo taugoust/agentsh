@@ -83,4 +83,5 @@ in
   child-execution-lane-tests.script = ./child-execution-lane-tests.sh;
   background-exec-tests.script = ./background-exec-tests.sh;
   adoption-approval-tests.script = ./adoption-approval-tests.sh;
+  read-file-tool-tests.script = ./read-file-tool-tests.sh;
 }

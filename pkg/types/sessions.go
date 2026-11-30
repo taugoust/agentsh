@@ -141,6 +141,8 @@ type Session struct {
 	BackgroundExec *SessionBackgroundExec `json:"background_exec,omitempty"`
 	// Approvals advertises tools/request_approval support.
 	Approvals *SessionApprovals `json:"approvals,omitempty"`
+	// ReadFile advertises optional read_file tool features.
+	ReadFile *SessionReadFile `json:"read_file,omitempty"`
 }
 
 // SessionApprovals describes the approvals a client may raise through
@@ -149,12 +151,23 @@ type SessionApprovals struct {
 	RequestKinds []string `json:"request_kinds"`
 }
 
+// SessionReadFile describes optional read_file tool features. ByteRange
+// advertises the byte_offset raw byte-range mode. ExpectIdentity advertises
+// that byte mode enforces expect_device and expect_inode; older supervisors
+// ignore those fields.
+type SessionReadFile struct {
+	ByteRange      bool `json:"byte_range"`
+	ExpectIdentity bool `json:"expect_identity"`
+}
+
 // SessionBackgroundExec describes parent exec_bash background lanes for one
-// session. Reason explains why Supported is false.
+// session. Reason explains why Supported is false. Signal advertises the
+// exec_bash/{request_id}/signal operation for request_id-addressed commands.
 type SessionBackgroundExec struct {
 	Supported      bool   `json:"supported"`
 	MaxConcurrency int    `json:"max_concurrency"`
 	Reason         string `json:"reason,omitempty"`
+	Signal         bool   `json:"signal"`
 }
 
 // MountInfo describes an active mount in a session.

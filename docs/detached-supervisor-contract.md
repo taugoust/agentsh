@@ -263,6 +263,19 @@ Request:
 
 `request_id` is optional for foreground calls and must be a canonical UUID. While the call is active, `POST /api/v1/sessions/{id}/tools/exec_bash/{request_id}/cancel` cancels it and kills the command's whole process group. Closing the HTTP connection does the same.
 
+`POST /api/v1/sessions/{id}/tools/exec_bash/{request_id}/signal` with `{"signal":"SIGINT"}` or `{"signal":"SIGTERM"}` delivers that signal once to every process in the command's process group, like a terminal Ctrl-C to a foreground job, without cancelling the request. The command decides how to react; the buffered response or stream `done` line reports its real exit status. Other signal names are HTTP 400. The response is HTTP 202 `{"signalled":true,"request_id":"...","signal":"SIGINT"}`; when nothing was signalled, `signalled` is false and `reason` says why (unknown request, command not started yet, command already finished). `signalled` means the signal was sent; whether the command reacts is up to it.
+
+What is guaranteed:
+
+- The signal is sent only after the command has been released past its pre-exec barrier and before its process is reaped. Earlier requests get "command not started yet", later ones "command already finished". The recorded PID is cleared when the process is reaped, while the execution lease is still held, so a reused PID is never signalled.
+- Processes that left the command's process group (for example a job started by an interactive shell with job control) are not reached.
+- A plain command's group is signalled with `kill(-pgid)`. A command run through `agentsh-unixwrap` (seccomp wrapper or strict command jail) has the wrapper as its group leader; the supervisor signals the wrapper alone and the wrapper relays the signal to its group once. The wrapper also relays signals sent to its PID directly (the `agentsh wrap` CLI forwarding, a manual `kill`), does not relay terminal-generated SIGINT/SIGQUIT/SIGWINCH or signals sent from inside its group, and relays to the child's group if the child left the wrapper's group. A signal sent to the wrapper's whole group from outside it, such as `kill -INT -<pgid>` by hand, cannot be told apart from one sent to the wrapper alone and reaches group members twice.
+- Every relaying process follows one rule: a signal already delivered to its process group is not passed to a child that is still in that group. In a composed (bwrap) command the adapter, the namespace launcher and the internal child stay in the caller's group, so a group signal reaches the payload once; they forward only to a child that left the group (`--new-session`), and a signal sent to one of them alone is not passed on. No supervisor path signals them alone.
+- Before signalling, the supervisor checks that the recorded process still leads its own process group (`getpgid(pid) == pid`) and that this group is not the supervisor's; otherwise nothing is sent.
+- Signal and cancel authenticate an optional child capability. A request is owned by the caller that registered it: the parent, or a child Pi's execution lane. A child Pi (with its capability header) can signal and cancel only its own lane's requests; the parent's and other children's look unknown to it (`signalled`/`cancelled` false). A caller without a child capability acts for the parent and can signal and cancel every request of the session, including children's: Pi's child processes send their capability only on `exec_bash` itself and cancel their own requests without it. An invalid or revoked capability is HTTP 403. Request IDs are scoped to their session.
+
+A command ended by a signal reports `exit_code` 128 plus the signal number (143 for SIGTERM), on the plain, ptrace and PTY paths and behind the strict command jail.
+
 Response result:
 
 ```json
@@ -332,12 +345,13 @@ Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support 
 ```json
 {
   "exec_bash_stream": true,
-  "background_exec": {"supported": true, "max_concurrency": 4},
+  "background_exec": {"supported": true, "max_concurrency": 4, "signal": true},
+  "read_file": {"byte_range": true, "expect_identity": true},
   "approvals": {"request_kinds": ["pane", "process"]}
 }
 ```
 
-`background_exec.reason` explains why `supported` is false. `approvals.request_kinds` lists the kinds [`request_approval`](#request_approval) accepts; it is absent when the supervisor has no approval manager. Supervisors that predate these features omit the fields.
+`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit the fields. `background_exec.signal` advertises the `exec_bash` signal operation, `read_file.byte_range` the `read_file` `byte_offset` mode and `read_file.expect_identity` that byte mode enforces `expect_device`/`expect_inode`; older supervisors omit them. A supervisor without `expect_identity` ignores those fields, so a client that relies on them must check it. `approvals.request_kinds` lists the kinds [`request_approval`](#request_approval) accepts; it is absent when the supervisor has no approval manager.
 
 ### `request_approval`
 
@@ -460,6 +474,34 @@ Response result:
 ```
 
 If the bytes are not valid UTF-8, `encoding` is `base64` and `content` is base64 text. The default read limit is 1 MiB; the hard cap is 4 MiB.
+
+#### Byte-range reads
+
+A request with `byte_offset` (a non-negative integer) selects byte-range mode, for example to tail a log. It reads up to `max_bytes` raw bytes starting at `byte_offset`, after the same path resolution, file policy and approval checks as a normal read. `offset` and `limit` cannot be combined with it (HTTP 400), and the path must be a regular file.
+
+```json
+{
+  "path": "/workspace/app.log",
+  "real_path": "/.../app.log",
+  "size": 10,
+  "byte_offset": 2,
+  "next_byte_offset": 6,
+  "eof": false,
+  "device": 2049,
+  "inode": 1234567,
+  "max_bytes": 4,
+  "encoding": "base64",
+  "content": "MjM0NQ=="
+}
+```
+
+`content` is always base64. `size`, `device` and `inode` come from the opened file, so a change of `inode` or `device` shows that the path was rotated. When `byte_offset` is beyond `size`, `content` is empty, `eof` is true and `next_byte_offset` equals `byte_offset`; a `size` smaller than the caller's offset shows that the file was truncated.
+
+Optional `expect_device` and `expect_inode` (unsigned integers, both or neither, byte mode only; anything else is HTTP 400) pin the read to one file. They are compared with the identity of the file actually opened, after the same path resolution, file policy and approval checks. On a mismatch the response is HTTP 409 with `code: "file_identity_changed"` and `result` holding `path` and the actual `device` and `inode`; no content is returned. A watcher therefore never reads a rotated or swapped file under a grant made for another one:
+
+```json
+{"ok": false, "code": "file_identity_changed", "error": "file identity changed", "path": "/workspace/app.log", "result": {"path": "/workspace/app.log", "device": 2049, "inode": 7654321}}
+```
 
 ### `write_file`
 
