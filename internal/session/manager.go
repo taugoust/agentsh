@@ -261,7 +261,10 @@ func (s *Session) ReplaceNetworkReadinessIfEpoch(
 
 // SetNetworkReadinessIfEpoch writes session-level readiness only if no other
 // readiness write happened since epoch was read. Like SetNetworkEnforcement it
-// never erases a sticky failure. Command attachments are untouched.
+// never erases a sticky failure. Command attachments are untouched. It is for
+// observations derived from current state, so a write that keeps Status and
+// Readiness unchanged does not advance the epoch; it must not make a
+// concurrent preflight or rebind lose its own compare-and-set.
 func (s *Session) SetNetworkReadinessIfEpoch(
 	report *types.NetworkEnforcement,
 	epoch uint64,
@@ -274,7 +277,13 @@ func (s *Session) SetNetworkReadinessIfEpoch(
 	if s.networkReadinessEpoch != epoch {
 		return false
 	}
-	return s.setNetworkReadinessLocked(cloneNetworkEnforcement(report))
+	cloned := cloneNetworkEnforcement(report)
+	if current := s.networkEnforcement; current != nil && cloned != nil &&
+		current.Status == cloned.Status && current.Readiness == cloned.Readiness {
+		s.networkEnforcement = cloned
+		return true
+	}
+	return s.setNetworkReadinessLocked(cloned)
 }
 
 // SetNetworkEnforcementBaseline updates session readiness without touching

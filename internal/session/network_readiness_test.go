@@ -137,3 +137,22 @@ func TestNetworkReadiness_PruneKeepsRunningCommands(t *testing.T) {
 		t.Fatalf("remaining attachments = %+v", attachments)
 	}
 }
+
+func TestNetworkReadiness_DerivedWriteKeepsEpochWhenStatusUnchanged(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	epoch := sess.ReplaceNetworkReadiness(readinessReport(types.NetworkEnforcementStatusDegraded))
+	refreshed := readinessReport(types.NetworkEnforcementStatusDegraded)
+	refreshed.Detail = "observed again"
+	if !sess.SetNetworkReadinessIfEpoch(refreshed, epoch) {
+		t.Fatal("derived write was rejected")
+	}
+	if got := sess.NetworkReadinessEpoch(); got != epoch {
+		t.Fatalf("derived write with unchanged status moved the epoch %d -> %d", epoch, got)
+	}
+	if _, ok := sess.ReplaceNetworkReadinessIfEpoch(
+		readinessReport(types.NetworkEnforcementStatusReady),
+		epoch,
+	); !ok {
+		t.Fatal("restore after an unchanged derived write was rejected")
+	}
+}

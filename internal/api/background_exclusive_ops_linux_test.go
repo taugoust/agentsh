@@ -455,6 +455,25 @@ func TestBackgroundExclusiveOps_RebindRefusesOldHelperMismatchOrUncertainty(t *t
 	}
 }
 
+// A status refresh while a rebind has invalidated readiness must not keep a
+// refused rebind from restoring the previous readiness.
+func TestBackgroundExclusiveOps_RefusedRebindRestoresReadinessAfterRefresh(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	h.oldStatusCount = func() int { return 1 }
+	var refreshed *types.NetworkEnforcement
+	h.onOldStatus = func() { refreshed = h.app.refreshNetworkEnforcement(h.sess.ID) }
+	if rr := h.rebind(); rr.Code != http.StatusConflict {
+		t.Fatalf("rebind with an untracked registration: status = %d body = %s",
+			rr.Code, rr.Body.String())
+	}
+	if refreshed == nil || refreshed.Readiness == types.NetworkEnforcementStatusReady {
+		t.Fatalf("refresh during the rebind observed %+v, want invalidated readiness", refreshed)
+	}
+	if report := h.sess.NetworkEnforcement(); !networkEnforcementReadyForCommand(report) {
+		t.Fatalf("refused rebind left readiness invalidated: %+v", report)
+	}
+}
+
 func TestBackgroundExclusiveOps_RebindDeadHelperPinnedCommitsAndDefersCleanup(t *testing.T) {
 	h := newExclusiveOpsHarness(t)
 	h.background(t, "cmd-bg")
