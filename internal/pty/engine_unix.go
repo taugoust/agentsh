@@ -133,7 +133,7 @@ func (s *Session) Wait() (exitCode int, err error) {
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		return ee.ExitCode(), cleanupErr
+		return exitStatusCode(ee.ProcessState), cleanupErr
 	}
 	return 127, errors.Join(err, cleanupErr)
 }
@@ -148,6 +148,18 @@ func leaderRelays(sig syscall.Signal) bool {
 	default:
 		return false
 	}
+}
+
+// exitStatusCode reports a process ended by a signal as 128+signo, like a
+// shell and the exec paths, instead of os/exec's -1.
+func exitStatusCode(state *os.ProcessState) int {
+	if state == nil {
+		return -1
+	}
+	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return state.ExitCode()
 }
 
 type Engine struct{}

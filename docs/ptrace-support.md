@@ -1805,7 +1805,7 @@ Phase 4 brings ptrace mode to full feature parity with seccomp+FUSE for redirect
 - Explicit `os.Pipe()` + `WaitGroup` draining (replaces `os/exec` internal pipe sync)
 - `exec.Command` (not `CommandContext`) with context watcher goroutine gated by done channel
 - `resourcesFromRusage` for resource usage from `Wait4` rusage (replaces `cmd.ProcessState`)
-- Exit code mapping: signaled → `-1`, `ExitVanished` → `-1`, `ExitTracerDown` → `127`, timeout → `124`, cancelled → `127`
+- Exit code mapping: signaled → 128 + signal number (as on the untraced exec paths and in a shell), `ExitVanished` → `-1` (no wait status is known), `ExitTracerDown` → `127`, timeout → `124`, cancelled → `127`
 - Force-kill child on `ExitTracerDown` before pipe drain; pre-start `ctx.Err()` fail-fast
 
 **Deliverable:** ptrace exec paths complete reliably without `cmd.Wait()` hangs. Exit codes, signals, and resource usage preserved.
