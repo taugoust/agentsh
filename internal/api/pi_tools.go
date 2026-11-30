@@ -24,6 +24,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/pmezard/go-difflib/difflib"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -495,11 +496,19 @@ func (e *execCancellationEntry) signal(
 		// The PID is cleared once the command has been reaped.
 		return false, execSignalReasonFinished
 	}
-	if pid == syscall.Getpgrp() || pid == os.Getpid() {
-		// Never signal the supervisor or its own process group.
+	// Both targets (the group, or the relaying wrapper that leads it) require
+	// the process to still lead its own group, never the supervisor's.
+	pgid, err := unix.Getpgid(pid)
+	if err != nil {
+		if errors.Is(err, unix.ESRCH) {
+			return false, execSignalReasonFinished
+		}
 		return false, execSignalReasonUnavailable
 	}
-	target := -pid
+	if pgid != pid || pgid == unix.Getpgrp() || pid == os.Getpid() {
+		return false, execSignalReasonUnavailable
+	}
+	target := -pgid
 	if e.relaysSignals {
 		target = pid
 	}
