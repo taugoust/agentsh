@@ -101,9 +101,10 @@ type App struct {
 	apiKeyAuth *auth.APIKeyAuth
 	oidcAuth   *auth.OIDCAuth
 
-	approvals      *approvals.Manager
-	commandOrigins commandOriginRegistry
-	sessionEvents  *sessionEventStore
+	approvals         *approvals.Manager
+	commandOrigins    commandOriginRegistry
+	commandAllowances commandApprovalAllowances
+	sessionEvents     *sessionEventStore
 
 	detachedRouteMu     sync.Mutex
 	detachedRoutes      map[string]detachedSupervisor
@@ -330,6 +331,7 @@ func NewApp(
 
 	if approvalsMgr != nil {
 		approvalsMgr.SetOriginResolver(app.resolveApprovalOrigin)
+		approvalsMgr.SetCommandTimeoutLookup(app.commandTimeoutExtension)
 	}
 
 	app.initPtraceTracer()

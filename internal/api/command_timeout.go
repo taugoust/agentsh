@@ -27,9 +27,10 @@ const (
 type commandTimeoutControllerKey struct{}
 
 // commandTimeoutExtender serializes process completion, timer expiry, caller
-// cancellation, and approval extensions under one mutex. The first positive
-// extension fixes the cumulative extension cap; later extensions may not move
-// the deadline past that cap.
+// cancellation, and approval extensions under one mutex. When the command has
+// an approval allowance, the allowance fixes the cumulative extension cap.
+// Otherwise the first positive extension fixes it. Later extensions may not
+// move the deadline past that cap.
 type commandTimeoutExtender struct {
 	mu sync.Mutex
 
@@ -43,6 +44,7 @@ type commandTimeoutExtender struct {
 	maximumDeadline time.Time
 	terminal        commandTerminalState
 	stopped         bool
+	allowance       *commandApprovalAllowance
 }
 
 func withExtendableCommandTimeout(
@@ -70,16 +72,22 @@ func newCommandTimeoutExtender(
 	if deadline, ok := parent.Deadline(); ok {
 		extender.parentDeadline = deadline
 	}
+	now := time.Now()
 	if timeout > 0 {
-		extender.initialDeadline = time.Now().Add(timeout)
+		extender.initialDeadline = now.Add(timeout)
 		extender.deadline = extender.initialDeadline
 	}
 
 	// Hold the mutex until callbacks are installed. Even an unusually short
 	// timeout or an already-cancelled parent therefore sees complete state.
+	// Approvals that reach the extender through the shared allowance also wait
+	// here until the timer exists.
 	extender.mu.Lock()
+	if allowance := commandApprovalAllowanceFrom(parent); allowance != nil {
+		allowance.attach(extender, now)
+	}
 	if timeout > 0 {
-		extender.timer = time.AfterFunc(timeout, extender.expire)
+		extender.timer = time.AfterFunc(time.Until(extender.deadline), extender.expire)
 	}
 	extender.parentStop = context.AfterFunc(parent, extender.cancelFromParent)
 	extender.mu.Unlock()
@@ -246,6 +254,9 @@ func (e *commandTimeoutExtender) finishLocked(state commandTerminalState, cause 
 	}
 	e.stopped = true
 	e.terminal = state
+	if e.allowance != nil && !e.initialDeadline.IsZero() {
+		e.allowance.spend(e.deadline.Sub(e.initialDeadline))
+	}
 	if e.timer != nil {
 		// A false result means the callback has fired or is running. It still
 		// has to acquire mu and will observe stopped before doing any work.

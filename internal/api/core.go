@@ -2264,6 +2264,11 @@ func (a *App) execInSessionCoreWithOptions(
 	engine := a.policyEngineFor(s)
 	limits := engine.Limits()
 	timeoutResolution := a.resolveParsedCommandTimeout(parsedTimeout, limits.CommandTimeout)
+	// Every approval for this command, including the policy approval below,
+	// draws from one allowance that the command timer later attaches to.
+	approvalAllowance, releaseApprovalAllowance := a.trackCommandApprovalAllowance(id, cmdID)
+	defer releaseApprovalAllowance()
+	ctx = withCommandApprovalAllowance(ctx, approvalAllowance)
 	if opts.evaluationTimeout > 0 {
 		var cancelEval context.CancelFunc
 		ctx, cancelEval = context.WithTimeout(ctx, opts.evaluationTimeout)
