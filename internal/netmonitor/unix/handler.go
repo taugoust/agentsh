@@ -90,7 +90,11 @@ func ServeNotify(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				dec := pol.CheckUnixSocket(path, op)
+				var resolved []string
+				if pol.HasUnixSocketGuard() {
+					resolved = resolveUnixSocketPaths(int(ctxReq.PID), path, abstract)
+				}
+				dec := pol.CheckUnixSocketResolved(path, resolved, op)
 				allow = dec.EffectiveDecision == types.DecisionAllow
 				if !allow {
 					errno = int32(unix.EACCES)
@@ -432,7 +436,11 @@ func ServeNotifyWithExecve(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				dec := pol.CheckUnixSocket(path, op)
+				var resolved []string
+				if pol.HasUnixSocketGuard() {
+					resolved = resolveUnixSocketPaths(int(ctxReq.PID), path, abstract)
+				}
+				dec := pol.CheckUnixSocketResolved(path, resolved, op)
 				allow = dec.EffectiveDecision == types.DecisionAllow
 				if !allow {
 					errno = int32(unix.EACCES)

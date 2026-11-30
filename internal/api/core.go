@@ -983,6 +983,7 @@ func (a *App) createSessionWithProfile(
 		}
 		s.ProjectRoot = policyVars["PROJECT_ROOT"]
 		s.GitRoot = policyVars["GIT_ROOT"]
+		a.guardNixDaemonSockets(engine, s.ID)
 		s.SetPolicyEngine(engine)
 		if err := a.startSessionDBProxy(ctx, s, dbRuleSet, dbStateDir); err != nil {
 			a.cleanupCreatedSession(s)
@@ -1877,6 +1878,7 @@ func (a *App) createSessionCore(
 	// Store roots and session-specific policy engine
 	s.ProjectRoot = policyVars["PROJECT_ROOT"]
 	s.GitRoot = policyVars["GIT_ROOT"]
+	a.guardNixDaemonSockets(engine, s.ID)
 	s.SetPolicyEngine(engine)
 
 	// Apply real-paths mode if requested

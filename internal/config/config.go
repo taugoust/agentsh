@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/nethelper"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	seccompPkg "github.com/agentsh/agentsh/internal/seccomp"
 	"gopkg.in/yaml.v3"
@@ -658,9 +659,9 @@ type SandboxEBPFConfig struct {
 	DNSMaxTTLSeconds int `yaml:"dns_max_ttl_seconds"`
 }
 
-// DefaultNixDaemonSocketDir matches the privileged helper's default
-// per-session Nix daemon socket directory.
-const DefaultNixDaemonSocketDir = "/nix/var/nix/agentsh"
+// DefaultNixDaemonSocketDir is the privileged helper's default per-session
+// Nix daemon socket directory.
+const DefaultNixDaemonSocketDir = nethelper.DefaultNixDaemonSocketDir
 
 // SandboxNixDaemonConfig opts sessions into a per-session root nix-daemon that
 // the privileged network helper runs behind the session's network policy.

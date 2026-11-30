@@ -253,3 +253,59 @@ func TestStartSessionNixDaemon(t *testing.T) {
 		}
 	})
 }
+
+func TestStartSessionNixDaemonAfterCloseStopsDaemon(t *testing.T) {
+	launcher := &fakeNixDaemonLauncher{}
+	app := &App{cfg: nixDaemonTestConfig(true), nixDaemonLauncherForTest: launcher}
+	sess := nixDaemonTestSession(t)
+	sess.SetProxy("http://127.0.0.1:41000", nil)
+	// Teardown ran before the start finished.
+	if err := sess.CloseNixDaemon(); err != nil {
+		t.Fatal(err)
+	}
+	app.startSessionNixDaemon(context.Background(), sess)
+	if sess.HasNixDaemon() || launcher.stops != 1 {
+		t.Fatalf("daemon leaked after teardown: stops=%d", launcher.stops)
+	}
+}
+
+func TestGuardNixDaemonSocketsOverridesPolicy(t *testing.T) {
+	cfg := nixDaemonTestConfig(true)
+	app := &App{cfg: cfg}
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "allow-sockets",
+		UnixRules: []policy.UnixSocketRule{{
+			Name:       "allow-all",
+			Paths:      []string{"/**"},
+			Operations: []string{"connect"},
+			Decision:   "allow",
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.guardNixDaemonSockets(engine, "s1")
+	own := sessionNixDaemonSocket(cfg, "s1")
+	other := sessionNixDaemonSocket(cfg, "s2")
+	for path, want := range map[string]string{
+		"/nix/var/nix/daemon-socket/socket": "deny",
+		"/run/nix/daemon-socket/socket":     "deny",
+		other:                               "deny",
+		own:                                 "allow",
+	} {
+		dec := engine.CheckUnixSocketResolved(path, nil, "connect")
+		if string(dec.EffectiveDecision) != want {
+			t.Errorf("%s = %s, want %s", path, dec.EffectiveDecision, want)
+		}
+	}
+
+	disabled, err := policy.NewEngine(&policy.Policy{Version: 1, Name: "x"}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&App{cfg: nixDaemonTestConfig(false)}).guardNixDaemonSockets(disabled, "s1")
+	if disabled.HasUnixSocketGuard() {
+		t.Fatal("guard installed while the feature is disabled")
+	}
+}

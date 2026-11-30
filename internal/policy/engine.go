@@ -62,6 +62,7 @@ type Engine struct {
 	compiledNetworkRules  []compiledNetworkRule
 	compiledCommandRules  []compiledCommandRule
 	compiledUnixRules     []compiledUnixRule
+	unixGuard             *UnixSocketGuard
 	compiledRegistryRules []compiledRegistryRule
 
 	// hasRestrictiveCommandRule is true iff any compiled command rule has

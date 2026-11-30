@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/limits"
 	"github.com/agentsh/agentsh/internal/nethelper"
+	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/google/uuid"
@@ -86,6 +88,45 @@ func addNixDaemonPolicyVar(cfg *config.Config, sessionID string, vars map[string
 	}
 }
 
+// hostNixDaemonSockets are the host daemon's sockets on NixOS and elsewhere.
+var hostNixDaemonSockets = []string{
+	"/nix/var/nix/daemon-socket/socket",
+	"/run/nix/daemon-socket/socket",
+}
+
+// nixDaemonUnixSocketGuard keeps commands off the host daemon and the other
+// sessions' daemons whatever the policy allows. Unsetting NIX_REMOTE or
+// passing --store therefore cannot bypass the session daemon.
+func nixDaemonUnixSocketGuard(cfg *config.Config, sessionID string) *policy.UnixSocketGuard {
+	if !nixDaemonEnabled(cfg) {
+		return nil
+	}
+	dir := filepath.Clean(cfg.Sandbox.NixDaemon.SocketDir)
+	return &policy.UnixSocketGuard{
+		Rule:         "agentsh-nix-daemon-isolation",
+		Allow:        []string{sessionNixDaemonSocket(cfg, sessionID)},
+		DenyPaths:    append([]string(nil), hostNixDaemonSockets...),
+		DenyPrefixes: []string{dir},
+		DenyGlobs:    []string{filepath.Join(dir, "*", "*", "socket")},
+	}
+}
+
+// guardNixDaemonSockets installs the guard on a session's own engine. The
+// process-global engine is shared and is never modified.
+func (a *App) guardNixDaemonSockets(engine *policy.Engine, sessionID string) {
+	if engine == nil || !nixDaemonEnabled(a.cfg) {
+		return
+	}
+	if engine == a.Policy() {
+		slog.Warn(
+			"session nix daemon socket guard needs a per-session policy",
+			"session_id", sessionID,
+		)
+		return
+	}
+	engine.SetUnixSocketGuard(nixDaemonUnixSocketGuard(a.cfg, sessionID))
+}
+
 // startSessionNixDaemon starts the session daemon after the session proxy is
 // ready. Any failure leaves the session running without a daemon: NIX_REMOTE
 // still names the session socket, so Nix fails instead of using the host
@@ -142,7 +183,7 @@ func (a *App) startSessionNixDaemon(ctx context.Context, s *session.Session) {
 		return
 	}
 	sessionID := s.ID
-	s.SetNixDaemon(func() error {
+	installed := s.SetNixDaemon(func() error {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), nixDaemonStopTimeout)
 		defer stopCancel()
 		err := handle.Stop(stopCtx)
@@ -155,6 +196,14 @@ func (a *App) startSessionNixDaemon(ctx context.Context, s *session.Session) {
 		a.emitNixDaemonEvent(context.Background(), sessionID, eventType, fields)
 		return err
 	})
+	if !installed {
+		// The session was torn down while the daemon was starting.
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), nixDaemonStopTimeout)
+		stopErr := handle.Stop(stopCtx)
+		stopCancel()
+		fail("the session ended while the daemon was starting", stopErr)
+		return
+	}
 	fields := handle.Fields()
 	fields["socket_path"] = socket
 	a.emitNixDaemonEvent(ctx, s.ID, "nix_daemon_started", fields)
