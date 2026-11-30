@@ -146,7 +146,7 @@ func awaitRequestApproval(
 func paneApprovalBody() map[string]any {
 	return map[string]any{
 		"kind":    "pane",
-		"summary": "Adopt tmux pane %3 running\n`nix build`",
+		"summary": "Adopt tmux pane %3 running `nix build`",
 		"subject": map[string]any{
 			"tmux_socket": "/tmp/tmux-1000/default",
 			"pane_id":     "%3",
@@ -173,14 +173,15 @@ func TestRequestApprovalTool_ApproveAndDenyRoundTrip(t *testing.T) {
 			origin, _ := listed["origin"].(map[string]any)
 			wantSubject := paneApprovalBody()["subject"]
 			if listed["kind"] != "pane" || listed["session_id"] != tt.sess.ID ||
-				listed["target"] != "Adopt tmux pane %3 running `nix build`" ||
-				listed["message"] != "Adopt tmux pane %3 running\n`nix build`" ||
+				listed["target"] != "pane %3 on default: nix build" ||
+				listed["message"] != "Adopt tmux pane %3 running `nix build`" ||
 				listed["rule"] != requestApprovalRule || listed["command_id"] != nil {
 				t.Fatalf("listed approval = %s", encoded)
 			}
 			if !reflect.DeepEqual(fields["subject"], wantSubject) ||
-				fields["summary"] != "Adopt tmux pane %3 running\n`nix build`" ||
-				fields["once_only"] != true {
+				fields["summary"] != "Adopt tmux pane %3 running `nix build`" ||
+				fields["once_only"] != true || fields["pid"] != float64(os.Getpid()) ||
+				fields["subagent_id"] != nil {
 				t.Fatalf("fields = %#v", fields)
 			}
 			for key := range fields {
@@ -204,6 +205,8 @@ func TestRequestApprovalTool_ApproveAndDenyRoundTrip(t *testing.T) {
 				"approved":    decision == "approve",
 				"approval_id": id,
 				"reason":      "operator " + decision,
+				"kind":        "pane",
+				"subject":     wantSubject,
 			}
 			if code != http.StatusOK || !reflect.DeepEqual(body, want) {
 				t.Fatalf("response = %d %#v, want %#v", code, body, want)
@@ -270,6 +273,7 @@ func TestRequestApprovalTool_StoredDecisionsDoNotApply(t *testing.T) {
 	for _, kind := range []string{"pane", "process"} {
 		body := paneApprovalBody()
 		body["kind"] = kind
+		body["subject"].(map[string]any)["pid"] = "42"
 		result := tt.start(body)
 		id, _ := tt.waitListed(t)["id"].(string)
 		select {
@@ -300,6 +304,18 @@ func TestRequestApprovalTool_ChildCapabilityUsesChildLane(t *testing.T) {
 	origin, _ := listed["origin"].(map[string]any)
 	if origin["subagent_id"] != "lane-child-1" || origin["pid"] != float64(os.Getpid()) {
 		t.Fatalf("child approval origin = %#v", origin)
+	}
+	fields, _ := listed["fields"].(map[string]any)
+	if fields["subagent_id"] != "lane-child-1" || fields["pid"] != float64(os.Getpid()) {
+		t.Fatalf("child approval fields = %#v", fields)
+	}
+	for name, actor := range map[string]any{
+		"fields.actor": fields["actor"], "origin.actor": origin["actor"],
+	} {
+		if actor, _ := actor.(map[string]any); actor["subagent_id"] != "lane-child-1" ||
+			actor["kind"] != "subagent" {
+			t.Fatalf("%s = %#v, want the lane as subagent_id", name, actor)
+		}
 	}
 	id, _ := listed["id"].(string)
 	if rec := tt.resolve(id, map[string]any{"decision": "approve"}); rec.Code != http.StatusOK {
@@ -391,12 +407,15 @@ func TestRequestApprovalTool_InvalidInput(t *testing.T) {
 	}
 
 	// Boundary values are accepted.
-	boundary := withSubject(map[string]any{"cmdline": strings.Repeat("x", 4096)})
+	boundary := withSubject(map[string]any{
+		"pane_id": "%1", "command": strings.Repeat("x", 4096),
+	})
 	boundary["summary"] = strings.Repeat("y", 500)
 	result := tt.start(boundary)
 	listed := tt.waitListed(t)
-	if target, _ := listed["target"].(string); len(target) > requestApprovalMaxTargetBytes {
-		t.Fatalf("target is %d bytes", len(target))
+	if target, _ := listed["target"].(string); len(target) > requestApprovalMaxTargetBytes ||
+		!strings.HasPrefix(target, "pane %1: xxx") || !strings.HasSuffix(target, "...") {
+		t.Fatalf("target is %d bytes: %q", len(target), target)
 	}
 	id, _ := listed["id"].(string)
 	tt.resolve(id, map[string]any{"decision": "deny"})
