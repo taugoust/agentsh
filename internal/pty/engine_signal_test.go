@@ -89,8 +89,10 @@ func TestEngine_SignalLeaderOnlyTargetsLeader(t *testing.T) {
 				Args: []string{
 					"-c",
 					// The member ignores the SIGHUP the terminal sends when the
-					// leader exits, so only the tested signal can end it.
-					"(trap '' HUP; exec sleep 30) & echo $! > " + pidFile + "; wait",
+					// leader exits, so only the tested signal can end it. It
+					// writes its PID only after the trap is in place.
+					"sh -c 'trap \"\" HUP; echo $$ > " + pidFile +
+						"; exec sleep 30' & wait",
 				},
 				SignalLeaderOnly: tc.leaderOnly,
 			})
