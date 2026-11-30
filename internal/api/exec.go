@@ -1329,6 +1329,8 @@ func buildCommandEnvironment(
 		// default. Apply every spelling after request, inherited, direnv, policy,
 		// service, and wrapper environment construction.
 		env = overlayTrustedEnv(env, explicitProxyEnvironment(s.ProxyURL()))
+		// Nix must reach only the session daemon, never the host daemon.
+		env = overlayTrustedEnv(env, nixDaemonEnvironment(cfg, s))
 	}
 	if extra != nil && (s == nil || !s.ExternalProxy()) {
 		// A command-local proxy is even narrower for ordinary sessions. A

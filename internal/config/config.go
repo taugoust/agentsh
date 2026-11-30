@@ -494,6 +494,7 @@ type SandboxConfig struct {
 	MCP         SandboxMCPConfig         `yaml:"mcp"`
 	Ptrace      SandboxPtraceConfig      `yaml:"ptrace"`
 	Composition SandboxCompositionConfig `yaml:"composition"`
+	NixDaemon   SandboxNixDaemonConfig   `yaml:"nix_daemon"`
 
 	// EnvInject specifies environment variables to inject into every command execution.
 	// These bypass policy filtering as they are operator-configured (trusted).
@@ -655,6 +656,20 @@ type SandboxEBPFConfig struct {
 	DNSRefreshSeconds int `yaml:"dns_refresh_seconds"`
 	// cap TTL used for caching/refresh (0 uses default 60s)
 	DNSMaxTTLSeconds int `yaml:"dns_max_ttl_seconds"`
+}
+
+// DefaultNixDaemonSocketDir matches the privileged helper's default
+// per-session Nix daemon socket directory.
+const DefaultNixDaemonSocketDir = "/nix/var/nix/agentsh"
+
+// SandboxNixDaemonConfig opts sessions into a per-session root nix-daemon that
+// the privileged network helper runs behind the session's network policy.
+// Commands get NIX_REMOTE pointing at it, also when it failed to start, so
+// Nix never falls back to the host daemon.
+type SandboxNixDaemonConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// SocketDir must match the helper's --nix-daemon-socket-dir.
+	SocketDir string `yaml:"socket_dir"`
 }
 
 type SandboxCgroupsConfig struct {
@@ -2040,6 +2055,9 @@ func applyDefaultsWithSource(cfg *Config, source ConfigSource, configPath string
 	if cfg.Sandbox.Network.ProxyListenAddr == "" {
 		cfg.Sandbox.Network.ProxyListenAddr = "127.0.0.1:0"
 	}
+	if cfg.Sandbox.NixDaemon.SocketDir == "" {
+		cfg.Sandbox.NixDaemon.SocketDir = DefaultNixDaemonSocketDir
+	}
 	// Resource limits defaults
 	if cfg.Sandbox.Limits.MaxMemoryMB == 0 {
 		cfg.Sandbox.Limits.MaxMemoryMB = 2048
@@ -2580,6 +2598,13 @@ func isSafeFeedName(name string) bool {
 }
 
 func validateConfig(cfg *Config) error {
+	if dir := cfg.Sandbox.NixDaemon.SocketDir; cfg.Sandbox.NixDaemon.Enabled &&
+		(!filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == string(filepath.Separator)) {
+		return fmt.Errorf(
+			"sandbox.nix_daemon.socket_dir must be an absolute, clean, non-root path: %q",
+			dir,
+		)
+	}
 	bwComposition := cfg.Sandbox.Composition.Bubblewrap
 	if bwComposition.Dialect != "0.11.2" {
 		return fmt.Errorf(

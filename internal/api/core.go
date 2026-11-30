@@ -967,6 +967,7 @@ func (a *App) createSessionWithProfile(
 	if agentTmp := s.RuntimeTmpPath(); agentTmp != "" {
 		policyVars["AGENT_TMP"] = agentTmp
 	}
+	addNixDaemonPolicyVar(a.cfg, s.ID, policyVars)
 	if basePolicyDoc != nil {
 		enforceApprovals := a.cfg.Approvals.Enabled && a.cfg.Approvals.Mode != ""
 		engine, dbRuleSet, dbStateDir, err := a.compileDBPolicyForSession(
@@ -1058,6 +1059,7 @@ func (a *App) createSessionWithProfile(
 			}
 		}
 	}
+	a.startSessionNixDaemon(ctx, s)
 	if a.cfg.Proxy.Mode == "embedded" || a.cfg.Proxy.IsMCPOnly() {
 		a.startLLMProxy(ctx, s)
 	}
@@ -1506,6 +1508,7 @@ func (a *App) buildPolicyVarsForSession(
 	if agentTmp := s.RuntimeTmpPath(); agentTmp != "" {
 		policyVars["AGENT_TMP"] = agentTmp
 	}
+	addNixDaemonPolicyVar(a.cfg, s.ID, policyVars)
 	return policyVars
 }
 
@@ -1993,6 +1996,7 @@ func (a *App) createSessionCore(
 			}
 		}
 	}
+	a.startSessionNixDaemon(ctx, s)
 
 	// Start embedded LLM proxy if configured
 	if a.cfg.Proxy.Mode == "embedded" || a.cfg.Proxy.IsMCPOnly() {

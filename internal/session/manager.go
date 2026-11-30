@@ -114,6 +114,9 @@ type Session struct {
 	proxyClose    func() error
 	proxyExternal bool // immutable launcher-owned relay; never replace with an in-session proxy
 
+	// nixDaemonClose stops the session's helper-run nix-daemon.
+	nixDaemonClose func() error
+
 	llmProxyURL   string // LLM proxy URL (for ANTHROPIC_BASE_URL, OPENAI_BASE_URL)
 	llmProxyClose func() error
 	llmProxy      interface{} // *proxy.Proxy - stored as interface to avoid import cycle
@@ -1118,6 +1121,33 @@ func (s *Session) ProxyURL() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.proxyURL
+}
+
+// SetNixDaemon records the stop function of the session's nix-daemon.
+func (s *Session) SetNixDaemon(closeFn func() error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nixDaemonClose = closeFn
+}
+
+// HasNixDaemon reports whether a session nix-daemon is running.
+func (s *Session) HasNixDaemon() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nixDaemonClose != nil
+}
+
+// CloseNixDaemon stops the session's nix-daemon. Teardown calls it before
+// CloseProxy so the daemon never outlives the proxy it is restricted to.
+func (s *Session) CloseNixDaemon() error {
+	s.mu.Lock()
+	fn := s.nixDaemonClose
+	s.nixDaemonClose = nil
+	s.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
 }
 
 func (s *Session) CloseProxy() error {

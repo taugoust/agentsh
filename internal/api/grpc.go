@@ -989,6 +989,7 @@ func (s *grpcServer) DestroySession(
 	}
 	_ = sess.CloseDBProxy()
 	_ = sess.CloseNetNS()
+	_ = sess.CloseNixDaemon()
 	_ = sess.CloseProxy()
 	_ = sess.CloseRuntime()
 	s.app.purgeTrashForSession(sess)
