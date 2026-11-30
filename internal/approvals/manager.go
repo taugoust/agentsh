@@ -94,6 +94,8 @@ type Manager struct {
 	terminalObserver func(context.Context, Request, Resolution) error
 	originResolver   OriginResolver
 
+	commandTimeoutLookup CommandTimeoutLookup
+
 	mu      sync.Mutex
 	pending map[string]*pending
 	// sessionID -> scopeKey -> decision
@@ -926,7 +928,7 @@ func (m *Manager) requestApproval(
 	}
 	defer decrementRate()
 
-	ExtendCommandTimeoutForApproval(ctx, m.timeout)
+	m.extendCommandTimeout(ctx, req, m.timeout)
 
 	m.emitEvent(ctx, "approval_requested", req, nil)
 	if observerErr := m.notifyDetachedRequest(ctx, req); observerErr != nil {
