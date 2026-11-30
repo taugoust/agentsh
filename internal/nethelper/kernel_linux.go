@@ -1559,6 +1559,13 @@ func CleanupPinnedResources(opts PinCleanupOptions) (PinCleanupResult, error) {
 		if attachment != nil {
 			closeAttachmentRefs(attachment)
 		}
+		if validateErr != nil && !opts.Force &&
+			malformedPinTreeOfRemovedCgroup(reg, findCgroupPathByID) {
+			// The kernel detaches the links of a removed cgroup, so its pin tree
+			// no longer validates. A removed cgroup has no processes left that
+			// the gate could restrict, so its pins can go.
+			validateErr = nil
+		}
 		if validateErr != nil && !opts.Force {
 			result.Warnings = append(
 				result.Warnings,
@@ -1839,6 +1846,18 @@ func (b *KernelBackend) ReapOrphanedResources(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// malformedPinTreeOfRemovedCgroup reports whether the cgroup a pin tree names
+// is no longer in the cgroup hierarchy. Cgroup v2 refuses to remove a
+// populated cgroup and ids are not reused, so no process can run behind such
+// a tree. Any lookup error keeps the tree.
+func malformedPinTreeOfRemovedCgroup(
+	reg pinnedRegistrationPath,
+	lookup func(uint64) (string, bool, error),
+) bool {
+	_, found, err := lookup(reg.CgroupID)
+	return err == nil && !found
 }
 
 func findCgroupPathByID(cgroupID uint64) (string, bool, error) {

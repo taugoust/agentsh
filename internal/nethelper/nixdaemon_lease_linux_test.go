@@ -116,6 +116,32 @@ func TestNixDaemonLeasedStopRetriedByReaperAndAtLeaseEnd(t *testing.T) {
 	}
 }
 
+func TestMalformedPinTreeOfRemovedCgroup(t *testing.T) {
+	reg := pinnedRegistrationPath{CgroupID: 0x18c7}
+	for _, tc := range []struct {
+		name  string
+		found bool
+		err   error
+		want  bool
+	}{
+		{name: "removed cgroup", want: true},
+		{name: "live cgroup", found: true},
+		{name: "lookup error", err: errors.New("scan failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := malformedPinTreeOfRemovedCgroup(reg, func(id uint64) (string, bool, error) {
+				if id != reg.CgroupID {
+					t.Fatalf("looked up cgroup %x", id)
+				}
+				return "/sys/fs/cgroup/x", tc.found, tc.err
+			})
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNixDaemonPersistentHelperIsNotBound(t *testing.T) {
 	f := newNixDaemonFixture(t)
 	if _, err := f.manager.StartNixDaemon(
