@@ -22,6 +22,9 @@ func extractLegacyFileArgs(args SyscallArgs) FileArgs { return FileArgs{} }
 // legacySyscallToOperation returns empty string on non-amd64 architectures.
 func legacySyscallToOperation(nr int32, flags uint32) string { return "" }
 
+// legacyFollowsFinalSymlink returns false on non-amd64 architectures.
+func legacyFollowsFinalSymlink(nr int32, args FileArgs) bool { return false }
+
 // eligibleLegacyMissingLookup rejects unsupported legacy architecture forms.
 func eligibleLegacyMissingLookup(req FileLookupRequest) bool { return false }
 

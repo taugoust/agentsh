@@ -76,6 +76,12 @@ const (
 	FilePolicySecondPath              FilePolicyAttribution = "second_path"
 	FilePolicyCompositionSource       FilePolicyAttribution = "composition_source"
 	FilePolicyCompositionSourceSecond FilePolicyAttribution = "composition_source_second_path"
+
+	// The resolved targets are the files a syscall reaches through symlinks.
+	FilePolicyResolvedTarget             FilePolicyAttribution = "resolved_target"
+	FilePolicyResolvedTargetSecond       FilePolicyAttribution = "resolved_target_second_path"
+	FilePolicyResolvedTargetSource       FilePolicyAttribution = "resolved_source"
+	FilePolicyResolvedTargetSourceSecond FilePolicyAttribution = "resolved_source_second_path"
 )
 
 // FilePolicyObligation is one independent visible or composition-source policy
@@ -135,6 +141,15 @@ type FileRequest struct {
 	Operation                 string
 	Flags                     uint32
 	Mode                      uint32
+	// ResolvedPath and ResolvedPath2 are Path and Path2 with their symlinks
+	// resolved in the tracee's view: the files the syscall reaches. Empty when
+	// not resolved. Policy is checked on them as well as on the visible paths.
+	ResolvedPath  string
+	ResolvedPath2 string
+	// ResolvedExact is false when resolution stopped at a procfs link.
+	ResolvedExact bool
+	// ResolvedInfo identifies the file at ResolvedPath, if it existed.
+	ResolvedInfo *sysunix.Stat_t
 	// exact raw lookup context; nil for synthetic/test requests
 	Lookup    *FileLookupRequest
 	SessionID string
@@ -273,7 +288,9 @@ func (h *FileHandler) internalControlAccessAllowed(req FileRequest) bool {
 		return false
 	}
 	seen := false
-	for _, path := range []string{req.Path, req.Path2, req.SourcePath, req.SourcePath2} {
+	for _, path := range []string{
+		req.Path, req.Path2, req.SourcePath, req.SourcePath2, req.ResolvedPath, req.ResolvedPath2,
+	} {
 		if path == "" {
 			continue
 		}
@@ -344,6 +361,8 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 			req.Path2 = resolved
 		}
 	}
+	req.ResolvedPath = normalizeResolvedTarget(req.PID, req.ResolvedPath, req.Path)
+	req.ResolvedPath2 = normalizeResolvedTarget(req.PID, req.ResolvedPath2, req.Path2)
 
 	if h.internalControlAccessAllowed(req) {
 		dec := FilePolicyDecision{
@@ -392,8 +411,10 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 
 	// FUSE owns enforcement only for an actual resolved mount path. A raw cache
 	// check is safe for audit attribution, but an approval must never be created.
+	// A symlink that leads out of the FUSE mount is enforced here.
 	if !compositionCovered && h.registry != nil &&
-		h.registry.IsUnderFUSEMount(req.SessionID, req.Path) {
+		h.registry.IsUnderFUSEMount(req.SessionID, req.Path) &&
+		(req.ResolvedPath == "" || h.registry.IsUnderFUSEMount(req.SessionID, req.ResolvedPath)) {
 		obligations := []FilePolicyObligation{
 			newFilePolicyObligation(
 				req.Path,
@@ -494,6 +515,12 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 			),
 		)
 	}
+
+	targetObligations, failure := h.resolvedTargetObligations(ctx, req, freshWritableDecision)
+	if failure != nil {
+		return *failure
+	}
+	obligations = append(obligations, targetObligations...)
 
 	if h.enforce && isReadOnlyFileOp(req.Syscall, req.Flags) {
 		for i := range obligations {
@@ -663,6 +690,67 @@ func (h *FileHandler) Resolve(
 	return prepared.result, h.preparedFileEvent(prepared), resolutionErr
 }
 
+// normalizeResolvedTarget returns the resolved target of a visible path that
+// file policy must also be checked on, or "" when there is none.
+func normalizeResolvedTarget(pid int, resolved, visible string) string {
+	if resolved == "" {
+		return ""
+	}
+	if fdTarget, wasProcFD := resolveProcFD(pid, resolved); wasProcFD {
+		resolved = fdTarget
+	}
+	if !strings.HasPrefix(resolved, "/") || resolved == visible {
+		return ""
+	}
+	return resolved
+}
+
+// resolvedTargetObligations checks policy on the symlink targets of the
+// request paths, the files the syscall actually reaches. A target in a
+// composed namespace is also checked under its source path.
+func (h *FileHandler) resolvedTargetObligations(
+	ctx context.Context,
+	req FileRequest,
+	freshWritable FilePolicyDecision,
+) ([]FilePolicyObligation, *PreparedFileDecision) {
+	var obligations []FilePolicyObligation
+	for _, target := range []struct {
+		path                string
+		attribution, source FilePolicyAttribution
+	}{
+		{req.ResolvedPath, FilePolicyResolvedTarget, FilePolicyResolvedTargetSource},
+		{req.ResolvedPath2, FilePolicyResolvedTargetSecond, FilePolicyResolvedTargetSourceSecond},
+	} {
+		if target.path == "" {
+			continue
+		}
+		var resolution CompositionPathResolution
+		if h.compositionPaths != nil {
+			var err error
+			resolution, err = h.compositionPaths.ResolveDetails(req.PID, target.path)
+			if err != nil {
+				failure := h.compositionAttributionFailure(req, err)
+				return nil, &failure
+			}
+		}
+		dec := freshWritable
+		if !resolution.FreshWritable {
+			dec = h.preparePolicyDecision(ctx, target.path, req.Operation)
+		}
+		obligations = append(obligations,
+			newFilePolicyObligation(target.path, req.Operation, target.attribution, dec))
+		if resolution.Covered && resolution.Path != "" && resolution.Path != target.path {
+			obligations = append(obligations, newFilePolicyObligation(
+				resolution.Path,
+				req.Operation,
+				target.source,
+				h.preparePolicyDecision(ctx, resolution.Path, req.Operation),
+			))
+		}
+	}
+	return obligations, nil
+}
+
 func (h *FileHandler) preparePolicyDecision(
 	ctx context.Context,
 	target, operation string,
@@ -735,9 +823,13 @@ func newFilePolicyObligation(
 		Operation:          operation,
 		Attribution:        attribution,
 		Secondary: attribution == FilePolicySecondPath ||
-			attribution == FilePolicyCompositionSourceSecond,
+			attribution == FilePolicyCompositionSourceSecond ||
+			attribution == FilePolicyResolvedTargetSecond ||
+			attribution == FilePolicyResolvedTargetSourceSecond,
 		CompositionSource: attribution == FilePolicyCompositionSource ||
-			attribution == FilePolicyCompositionSourceSecond,
+			attribution == FilePolicyCompositionSourceSecond ||
+			attribution == FilePolicyResolvedTargetSource ||
+			attribution == FilePolicyResolvedTargetSourceSecond,
 	}
 }
 
@@ -848,6 +940,12 @@ func (h *FileHandler) buildFileEvent(
 	}
 	if req.Path2 != "" {
 		fields["path2"] = req.Path2
+	}
+	if req.ResolvedPath != "" {
+		fields["resolved_path"] = req.ResolvedPath
+	}
+	if req.ResolvedPath2 != "" {
+		fields["resolved_path2"] = req.ResolvedPath2
 	}
 	if req.SourcePath != "" {
 		fields["composition_source_path"] = req.SourcePath
