@@ -335,6 +335,7 @@ func (t *TransparentTCP) maybeApprove(
 		Rule:      dec.Rule,
 		Message:   dec.Message,
 		Fields:    fields,
+		Timeout:   dec.ApprovalTimeout,
 	}
 	res, err := t.approvals.RequestApproval(ctx, req)
 	if dec.Approval != nil {

@@ -295,6 +295,7 @@ func (d *DNSInterceptor) maybeApprove(
 		Rule:      dec.Rule,
 		Message:   dec.Message,
 		Fields:    fields,
+		Timeout:   dec.ApprovalTimeout,
 	}
 	res, err := d.approvals.RequestApproval(ctx, req)
 	if dec.Approval != nil {

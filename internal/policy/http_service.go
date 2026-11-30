@@ -64,7 +64,7 @@ type HTTPServiceRule struct {
 	Paths    []string `yaml:"paths"`             // gobwas/glob patterns, '/' separator
 	Decision string   `yaml:"decision"`          // allow | deny | approve | audit
 	Message  string   `yaml:"message,omitempty"`
-	Timeout  duration `yaml:"timeout,omitempty"` // parsed but not wired in v1
+	Timeout  duration `yaml:"timeout,omitempty"` // approval wait for approve rules
 }
 
 var envVarNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

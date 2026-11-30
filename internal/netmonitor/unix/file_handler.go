@@ -61,6 +61,10 @@ type FilePolicyDecision struct {
 	// exact cache lookup performed during Prepare.
 	ApprovalScopeKey  string
 	ApprovalCommandID string
+
+	// ApprovalTimeout is the matched rule's approval timeout. Zero lets the
+	// approval manager apply its default.
+	ApprovalTimeout time.Duration
 }
 
 // FilePolicyAttribution identifies the independent path obligation represented

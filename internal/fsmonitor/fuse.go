@@ -742,6 +742,7 @@ func (n *node) maybeApprove(
 		Fields: map[string]any{
 			"operation": op,
 		},
+		Timeout: dec.ApprovalTimeout,
 	}
 	if n.hooks.Session != nil {
 		req.CommandID = n.hooks.Session.CurrentCommandID()

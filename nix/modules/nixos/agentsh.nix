@@ -624,7 +624,7 @@ in
           approvalTimeout = mkOption {
             type = types.str;
             default = "10s";
-            description = "How long seccomp execve interception waits for approval before applying approvalTimeoutAction.";
+            description = "How long seccomp execve interception waits for approval before applying approvalTimeoutAction. An approve rule that sets its own timeout uses that value instead.";
           };
           approvalTimeoutAction = mkOption {
             type = types.enum [

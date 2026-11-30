@@ -171,6 +171,7 @@ func (w *policyEngineWrapper) toUnixPolicyDecision(dec policy.Decision) unixmon.
 		Rule:              dec.Rule,
 		Message:           dec.Message,
 		Redirect:          dec.Redirect,
+		ApprovalTimeout:   dec.ApprovalTimeout,
 	}
 }
 
@@ -229,6 +230,7 @@ func (a *approvalRequesterAdapter) RequestExecApproval(
 		Rule:      req.Rule,
 		Message:   req.Reason,
 		Fields:    fields,
+		Timeout:   req.Timeout,
 	}
 	if req.PID > 0 {
 		apr.Origin = &approvals.Origin{PID: req.PID}

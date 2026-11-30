@@ -4,11 +4,13 @@ package unix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/netmonitor"
 	"github.com/agentsh/agentsh/pkg/types"
 	"golang.org/x/sys/unix"
@@ -107,6 +109,9 @@ type PolicyDecision struct {
 	Rule              string
 	Message           string
 	Redirect          *types.RedirectInfo
+	// ApprovalTimeout is the matched rule's approval timeout. Zero means
+	// the rule sets none.
+	ApprovalTimeout time.Duration
 }
 
 // ApprovalRequester requests approval for exec operations.
@@ -125,6 +130,9 @@ type ApprovalRequest struct {
 	Rule           string
 	// PID is the process calling execve, when known.
 	PID int
+	// Timeout is the matched rule's approval timeout. Zero lets the approval
+	// manager apply its default.
+	Timeout time.Duration
 }
 
 // ExecveEmitter interface for emitting execve events.
@@ -427,9 +435,9 @@ func (h *ExecveHandler) Handle(
 			})
 			cancel()
 			if err != nil {
-				// Only treat context deadline/cancellation as timeout;
-				// other errors (transport, auth) always fail-secure.
-				isTimeout := err == context.DeadlineExceeded || err == context.Canceled
+				// Only treat expiry and cancellation as timeout. Other errors
+				// (transport, auth) fail secure.
+				isTimeout := isExecveApprovalTimeout(err)
 				if isTimeout && h.cfg.ApprovalTimeoutAction == "allow" {
 					break // fall through to policy check
 				}
@@ -678,6 +686,15 @@ func (h *ExecveHandler) Handle(
 	}
 }
 
+// isExecveApprovalTimeout reports whether an approval wait ended by expiry or
+// cancellation. The handler deadline and the approval manager expiry can fire
+// at the same moment, so both outcomes count as a timeout.
+func isExecveApprovalTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, approvals.ErrTimeout)
+}
+
 func execveApprovalIdentity(ctx ExecveContext) (command, source string) {
 	source = ctx.SourceFilename
 	if source == "" {
@@ -726,7 +743,13 @@ func (h *ExecveHandler) handlePolicyApprovalForCommand(
 		return result, h.buildEvent(ctx, result, decision.Rule)
 	}
 
-	timeout := h.cfg.ApprovalTimeout
+	// A rule timeout replaces the execve approval_timeout default for this
+	// wait. The approval manager receives the same value so the request's
+	// expires_at matches the deadline enforced here.
+	timeout := decision.ApprovalTimeout
+	if timeout <= 0 {
+		timeout = h.cfg.ApprovalTimeout
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
@@ -740,10 +763,11 @@ func (h *ExecveHandler) handlePolicyApprovalForCommand(
 		Reason:         decision.Message,
 		Rule:           decision.Rule,
 		PID:            ctx.PID,
+		Timeout:        decision.ApprovalTimeout,
 	})
 	cancel()
 	if err != nil {
-		isTimeout := err == context.DeadlineExceeded || err == context.Canceled
+		isTimeout := isExecveApprovalTimeout(err)
 		if isTimeout && h.cfg.ApprovalTimeoutAction == "allow" {
 			if h.depthTracker != nil {
 				h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)

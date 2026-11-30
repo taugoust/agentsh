@@ -982,7 +982,8 @@ approvals:
   # - "totp": TOTP code from authenticator app (per-session secret)
   mode: local_tty
 
-  # How long approvals are valid
+  # How long an approval request waits for a decision. A policy approve rule
+  # that sets its own `timeout` uses that value instead.
   timeout: 5m
 
   # Verification methods (in order of preference) - for "api" mode

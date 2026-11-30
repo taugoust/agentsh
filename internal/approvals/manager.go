@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -32,7 +33,15 @@ type Request struct {
 	Message   string         `json:"message,omitempty"`
 	Fields    map[string]any `json:"fields,omitempty"`
 	Origin    *Origin        `json:"origin,omitempty"`
+
+	// Timeout overrides the manager default wait for this request, usually
+	// with the matched policy rule's timeout. Zero uses the manager default.
+	// ExpiresAt carries the resulting deadline to clients.
+	Timeout time.Duration `json:"-"`
 }
+
+// ErrTimeout reports that an approval request expired without a decision.
+var ErrTimeout = errors.New("approval timeout")
 
 type Resolution struct {
 	Approved bool      `json:"approved"`
@@ -732,7 +741,7 @@ func terminalError(ctx context.Context, cause terminalCause) error {
 	case terminalCauseCanceled:
 		return ctx.Err()
 	case terminalCauseTimedOut:
-		return fmt.Errorf("approval timeout")
+		return ErrTimeout
 	default:
 		panic("unknown approval terminal cause")
 	}
@@ -830,7 +839,7 @@ func (m *Manager) requestApproval(
 		req.ID = "approval-" + uuid.NewString()
 	}
 	req.CreatedAt = now
-	req.ExpiresAt = now.Add(m.timeout)
+	req.ExpiresAt = m.requestExpiry(ctx, req, now)
 	p := &pending{req: req, ctx: ctx, done: make(chan struct{})}
 
 	// Cache lookup, rate-slot acquisition, and pending insertion are one
@@ -961,6 +970,21 @@ func (m *Manager) requestApproval(
 	_ = m.notifyDetachedTerminal(req, res)
 	m.emitEvent(ctx, "approval_resolved", req, &res)
 	return res, terminalError(ctx, terminal.cause)
+}
+
+// requestExpiry returns when req stops waiting. The request timeout takes
+// precedence over the manager default. An earlier caller deadline ends the
+// wait first, so ExpiresAt reports it instead of a later nominal expiry.
+func (m *Manager) requestExpiry(ctx context.Context, req Request, now time.Time) time.Time {
+	timeout := m.timeout
+	if req.Timeout > 0 {
+		timeout = req.Timeout
+	}
+	expiresAt := now.Add(timeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expiresAt) {
+		expiresAt = deadline.UTC()
+	}
+	return expiresAt
 }
 
 func resolutionFromScopedDecision(cached ScopedDecision, eventType string) Resolution {
