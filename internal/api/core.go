@@ -107,6 +107,22 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		return &wrapperSetupResult{wrappedReq: req, extraCfg: nil}
 	}
 
+	// skipMonitoring is earlyReturn for the paths that run a command without
+	// the Unix-socket monitor. The session nix daemon relies on that monitor to
+	// keep commands off the host daemon, so those commands are refused.
+	skipMonitoring := func(reason string) *wrapperSetupResult {
+		if nixDaemonEnabled(a.cfg) {
+			return &wrapperSetupResult{
+				wrappedReq: req,
+				setupErr: fmt.Errorf(
+					"sandbox.nix_daemon needs Unix socket monitoring, but %s",
+					reason,
+				),
+			}
+		}
+		return earlyReturn()
+	}
+
 	jailRequired := commandJailRequired(a.cfg)
 	// The proxy-required tier depends on the fixed Linux namespace/seccomp
 	// command boundary. Non-Linux platforms must reject strict execution here;
@@ -144,7 +160,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 	// Hybrid mode (execve-only ptrace): fall through to use wrapper for
 	// socket/file monitoring and Landlock — ptrace only handles execve.
 	if a.ptraceTracer != nil && !a.cfg.Sandbox.Ptrace.IsExecveOnly() {
-		return earlyReturn()
+		return skipMonitoring("ptrace runs the command without the wrapper")
 	}
 
 	origCommand := req.Command
@@ -152,7 +168,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 
 	unixEnabled := a.cfg.Sandbox.UnixSockets.Enabled != nil && *a.cfg.Sandbox.UnixSockets.Enabled
 	if !unixEnabled && !jailRequired {
-		return earlyReturn()
+		return skipMonitoring("sandbox.unix_sockets is disabled")
 	}
 
 	wrapperBin := strings.TrimSpace(a.cfg.Sandbox.UnixSockets.WrapperBin)
@@ -181,7 +197,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			"session_id",
 			sessionID,
 		)
-		return earlyReturn()
+		return skipMonitoring("the wrapper binary is missing")
 	}
 
 	sp := createUnixSocketPair()
@@ -196,7 +212,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		slog.Warn("seccomp wrapper disabled: failed to create notify socket pair",
 			"session_id", sessionID,
 			"command", origCommand)
-		return earlyReturn()
+		return skipMonitoring("the notify socket pair failed")
 	}
 
 	wrappedReq := req
@@ -249,7 +265,8 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		// Strict mode forces a notify handoff even when ordinary Unix-socket
 		// monitoring is disabled. Every strict command therefore reaches the
 		// same ACK barrier before command-jail entry.
-		UnixSocketEnabled:         a.cfg.Sandbox.UnixSocketNotifyEnabled() || jailRequired,
+		UnixSocketEnabled: a.cfg.Sandbox.UnixSocketNotifyEnabled() || jailRequired ||
+			nixDaemonEnabled(a.cfg),
 		SignalFilterEnabled:       signalFilterActive,
 		ExecveEnabled:             execveEnabled,
 		CompositionSelectionBound: true,
@@ -967,6 +984,7 @@ func (a *App) createSessionWithProfile(
 	if agentTmp := s.RuntimeTmpPath(); agentTmp != "" {
 		policyVars["AGENT_TMP"] = agentTmp
 	}
+	addNixDaemonPolicyVar(a.cfg, s.ID, policyVars)
 	if basePolicyDoc != nil {
 		enforceApprovals := a.cfg.Approvals.Enabled && a.cfg.Approvals.Mode != ""
 		engine, dbRuleSet, dbStateDir, err := a.compileDBPolicyForSession(
@@ -982,6 +1000,7 @@ func (a *App) createSessionWithProfile(
 		}
 		s.ProjectRoot = policyVars["PROJECT_ROOT"]
 		s.GitRoot = policyVars["GIT_ROOT"]
+		a.guardNixDaemonSockets(engine, s.ID)
 		s.SetPolicyEngine(engine)
 		if err := a.startSessionDBProxy(ctx, s, dbRuleSet, dbStateDir); err != nil {
 			a.cleanupCreatedSession(s)
@@ -990,6 +1009,10 @@ func (a *App) createSessionWithProfile(
 				err,
 			)
 		}
+	}
+	if err := a.requireNixDaemonGuard(s); err != nil {
+		a.cleanupCreatedSession(s)
+		return types.Session{}, http.StatusInternalServerError, err
 	}
 
 	// Generate TOTP secret if TOTP approval mode is enabled
@@ -1058,6 +1081,7 @@ func (a *App) createSessionWithProfile(
 			}
 		}
 	}
+	a.startSessionNixDaemon(ctx, s)
 	if a.cfg.Proxy.Mode == "embedded" || a.cfg.Proxy.IsMCPOnly() {
 		a.startLLMProxy(ctx, s)
 	}
@@ -1506,6 +1530,7 @@ func (a *App) buildPolicyVarsForSession(
 	if agentTmp := s.RuntimeTmpPath(); agentTmp != "" {
 		policyVars["AGENT_TMP"] = agentTmp
 	}
+	addNixDaemonPolicyVar(a.cfg, s.ID, policyVars)
 	return policyVars
 }
 
@@ -1874,7 +1899,12 @@ func (a *App) createSessionCore(
 	// Store roots and session-specific policy engine
 	s.ProjectRoot = policyVars["PROJECT_ROOT"]
 	s.GitRoot = policyVars["GIT_ROOT"]
+	a.guardNixDaemonSockets(engine, s.ID)
 	s.SetPolicyEngine(engine)
+	if err := a.requireNixDaemonGuard(s); err != nil {
+		a.cleanupCreatedSession(s)
+		return types.Session{}, http.StatusInternalServerError, err
+	}
 
 	// Apply real-paths mode if requested
 	a.applyRealPaths(s, req.RealPaths)
@@ -1993,6 +2023,7 @@ func (a *App) createSessionCore(
 			}
 		}
 	}
+	a.startSessionNixDaemon(ctx, s)
 
 	// Start embedded LLM proxy if configured
 	if a.cfg.Proxy.Mode == "embedded" || a.cfg.Proxy.IsMCPOnly() {

@@ -479,6 +479,7 @@ func (a *App) cleanupCreatedSession(s *session.Session) {
 	a.revokeChildCapabilitiesForSession(s.ID, errChildCapabilityRevoked)
 	_ = s.CloseDBProxy()
 	_ = s.CloseNetNS()
+	_ = s.CloseNixDaemon()
 	_ = s.CloseProxy()
 	_ = s.CloseLLMProxy()
 	_ = s.UnmountWorkspace()

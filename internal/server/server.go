@@ -1377,6 +1377,7 @@ func (s *Server) Close() error {
 		for _, sess := range s.sessions.List() {
 			_ = sess.CloseDBProxy()
 			_ = sess.CloseNetNS()
+			_ = sess.CloseNixDaemon()
 			_ = sess.CloseProxy()
 			closeErr = errors.Join(closeErr, sess.UnmountWorkspace())
 			closeErr = errors.Join(closeErr, sess.CloseRuntime())
@@ -1410,6 +1411,7 @@ func (s *Server) reapOnce(now time.Time) bool {
 	for _, sess := range result.Sessions {
 		_ = sess.CloseDBProxy()
 		_ = sess.CloseNetNS()
+		_ = sess.CloseNixDaemon()
 		_ = sess.CloseProxy()
 		_ = sess.UnmountWorkspace()
 		_ = sess.CloseRuntime()

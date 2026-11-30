@@ -315,54 +315,21 @@ func (a *SupervisorAuthorizer) authorizeRegisteredPeer(
 	if reg == nil {
 		return fmt.Errorf("session cgroup is not registered with this helper")
 	}
-	if err := a.authorizePeer(peer, reg.SupervisorPID); err != nil {
+	if err := a.verifySupervisorPeer(peer, supervisorIdentity{
+		PID:        reg.SupervisorPID,
+		UID:        reg.SupervisorUID,
+		GID:        reg.SupervisorGID,
+		Identity:   reg.Identity,
+		CgroupPath: reg.SupervisorCgroupPath,
+		CgroupID:   reg.SupervisorCgroupID,
+	}); err != nil {
 		return err
-	}
-	if peer.UID != reg.SupervisorUID {
-		return fmt.Errorf("peer uid does not match registered supervisor")
-	}
-	if peer.GID != reg.SupervisorGID {
-		return fmt.Errorf("peer gid does not match registered supervisor")
-	}
-	if a.stableProcessIdentityRequired() {
-		if reg.Identity == nil {
-			return fmt.Errorf("registered supervisor has no stable process identity")
-		}
-		if err := reg.Identity.validate(); err != nil {
-			return err
-		}
-		if peer.identity == nil || peer.ProcessStartTime == 0 {
-			return fmt.Errorf("current peer stable process identity is unavailable")
-		}
-		if peer.ProcessStartTime != reg.Identity.startTime {
-			return fmt.Errorf("peer process lifetime does not match registered supervisor")
-		}
 	}
 	if a.opts.RequireKernelCgroupChecks {
 		resolver := a.resolver()
-		peerPath, err := resolver.CgroupPathForPID(peer.PID)
-		if err != nil {
-			return fmt.Errorf("read peer cgroup: %w", err)
-		}
-		if ok, err := peerInSupervisorCgroup(
-			resolver,
-			peerPath,
-			reg.SupervisorCgroupPath,
-		); err != nil {
-			return fmt.Errorf("verify peer cgroup: %w", err)
-		} else if !ok {
-			return fmt.Errorf("peer cgroup does not match registered supervisor cgroup")
-		}
 		identityResolver, ok := resolver.(cgroupIdentityResolver)
 		if !ok {
 			return fmt.Errorf("kernel cgroup identity checks are unavailable")
-		}
-		currentSupervisorID, err := identityResolver.CgroupID(reg.SupervisorCgroupPath)
-		if err != nil {
-			return fmt.Errorf("revalidate supervisor cgroup id: %w", err)
-		}
-		if currentSupervisorID != reg.SupervisorCgroupID {
-			return fmt.Errorf("supervisor cgroup id changed after registration")
 		}
 		currentTarget, err := resolver.CanonicalCgroupPath(reg.CgroupPath)
 		if err != nil {
@@ -377,6 +344,73 @@ func (a *SupervisorAuthorizer) authorizeRegisteredPeer(
 		}
 		if currentID != reg.CgroupID {
 			return fmt.Errorf("target cgroup id changed after registration")
+		}
+	}
+	return nil
+}
+
+// supervisorIdentity is the authenticated supervisor a registration or a
+// session nix daemon belongs to.
+type supervisorIdentity struct {
+	PID        int
+	UID        uint32
+	GID        uint32
+	Identity   *processIdentity
+	CgroupPath string
+	CgroupID   uint64
+}
+
+// verifySupervisorPeer checks that peer is the same live supervisor process,
+// still running in the same supervisor cgroup.
+func (a *SupervisorAuthorizer) verifySupervisorPeer(peer PeerInfo, owner supervisorIdentity) error {
+	if err := a.authorizePeer(peer, owner.PID); err != nil {
+		return err
+	}
+	if peer.UID != owner.UID {
+		return fmt.Errorf("peer uid does not match registered supervisor")
+	}
+	if peer.GID != owner.GID {
+		return fmt.Errorf("peer gid does not match registered supervisor")
+	}
+	if a.stableProcessIdentityRequired() {
+		if owner.Identity == nil {
+			return fmt.Errorf("registered supervisor has no stable process identity")
+		}
+		if err := owner.Identity.validate(); err != nil {
+			return err
+		}
+		if peer.identity == nil || peer.ProcessStartTime == 0 {
+			return fmt.Errorf("current peer stable process identity is unavailable")
+		}
+		if peer.ProcessStartTime != owner.Identity.startTime {
+			return fmt.Errorf("peer process lifetime does not match registered supervisor")
+		}
+	}
+	if a.opts.RequireKernelCgroupChecks {
+		resolver := a.resolver()
+		peerPath, err := resolver.CgroupPathForPID(peer.PID)
+		if err != nil {
+			return fmt.Errorf("read peer cgroup: %w", err)
+		}
+		if ok, err := peerInSupervisorCgroup(
+			resolver,
+			peerPath,
+			owner.CgroupPath,
+		); err != nil {
+			return fmt.Errorf("verify peer cgroup: %w", err)
+		} else if !ok {
+			return fmt.Errorf("peer cgroup does not match registered supervisor cgroup")
+		}
+		identityResolver, ok := resolver.(cgroupIdentityResolver)
+		if !ok {
+			return fmt.Errorf("kernel cgroup identity checks are unavailable")
+		}
+		currentSupervisorID, err := identityResolver.CgroupID(owner.CgroupPath)
+		if err != nil {
+			return fmt.Errorf("revalidate supervisor cgroup id: %w", err)
+		}
+		if currentSupervisorID != owner.CgroupID {
+			return fmt.Errorf("supervisor cgroup id changed after registration")
 		}
 	}
 	return nil

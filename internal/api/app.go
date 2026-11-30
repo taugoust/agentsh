@@ -78,7 +78,9 @@ type App struct {
 	// Deterministic lifecycle seams used only by package tests. Production leaves
 	// these nil and always performs protected-path validation, authenticated RPC,
 	// and the full disposable strict preflight.
-	nethelperStatusForTest func(
+	// nixDaemonLauncherForTest replaces the nethelper nix-daemon backend.
+	nixDaemonLauncherForTest nixDaemonLauncher
+	nethelperStatusForTest   func(
 		context.Context,
 		nethelperBinding,
 	) (nethelper.InstanceStatusResponse, error)
@@ -1452,6 +1454,7 @@ func (a *App) destroySession(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.CloseDBProxy()
 	_ = s.CloseNetNS()
+	_ = s.CloseNixDaemon()
 	_ = s.CloseProxy()
 	_ = s.CloseRuntime()
 	a.purgeTrashForSession(s)

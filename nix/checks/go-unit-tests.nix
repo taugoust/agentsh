@@ -79,5 +79,6 @@ in
   detached-supervisor-expiry-tests.script = ./detached-supervisor-expiry-tests.sh;
   nethelper-lifecycle-tests.script = ./nethelper-lifecycle-tests.sh;
   nethelper-rebind-tests.script = ./nethelper-rebind-tests.sh;
+  nix-daemon-tests.script = ./nix-daemon-tests.sh;
   child-execution-lane-tests.script = ./child-execution-lane-tests.sh;
 }

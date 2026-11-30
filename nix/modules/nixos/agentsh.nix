@@ -162,7 +162,9 @@ let
       };
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${lib.getExe cfg.package} nethelper serve --socket ${nethelperSocketPath instance} --uid ${toString instance.uid} --pin-root ${nethelperPinRoot instance}";
+        ExecStart =
+          "${lib.getExe cfg.package} nethelper serve --socket ${nethelperSocketPath instance} --uid ${toString instance.uid} --pin-root ${nethelperPinRoot instance}"
+          + lib.optionalString cfg.sandbox.nixDaemon.enable " --nix-daemon ${lib.getExe' cfg.sandbox.nixDaemon.package "nix-daemon"} --nix-daemon-socket-dir ${cfg.sandbox.nixDaemon.socketDir}";
         User = "root";
         Group = "root";
         LoadCredential = "agentsh-nethelper-instance-credential:${instance.credentialFile}";
@@ -346,6 +348,10 @@ let
           device_ioctl_paths = cfg.sandbox.composition.bubblewrap.deviceIOCTLPaths;
         };
         env_inject = cfg.sandbox.envInject;
+        nix_daemon = {
+          enabled = cfg.sandbox.nixDaemon.enable;
+          socket_dir = cfg.sandbox.nixDaemon.socketDir;
+        };
       };
 
       policies = {
@@ -775,6 +781,28 @@ in
           BASH_ENV = "${cfg.package}/lib/agentsh/bash_startup.sh";
         };
       };
+
+      nixDaemon = {
+        enable = mkEnableOption ''
+          a per-session root nix-daemon behind the session's network policy.
+          Each nethelper instance starts the daemon for its user's sessions in a
+          transient unit with the session's proxy-only eBPF gate, and commands get
+          NIX_REMOTE pointing at it. Policies should allow the session socket with
+          ''${AGENTSH_NIX_DAEMON_SOCKET:-/nonexistent} and deny the host daemon
+          socket and the other sessions' sockets
+        '';
+        package = mkOption {
+          type = types.package;
+          default = config.nix.package;
+          defaultText = lib.literalExpression "config.nix.package";
+          description = "Nix package whose nix-daemon runs the session daemons.";
+        };
+        socketDir = mkOption {
+          type = types.str;
+          default = "/nix/var/nix/agentsh";
+          description = "Root-owned directory for per-session daemon sockets. It must stay visible inside session jails.";
+        };
+      };
     };
 
     policies = {
@@ -954,6 +982,23 @@ in
         message = "services.agentsh.sandbox.composition.bubblewrap requires the complete source-aware file monitor contract.";
       }
       {
+        assertion = !cfg.sandbox.nixDaemon.enable || cfg.nethelper.enable;
+        message = "services.agentsh.sandbox.nixDaemon requires services.agentsh.nethelper, which starts the session daemons.";
+      }
+      {
+        assertion = !cfg.sandbox.nixDaemon.enable || cfg.sandbox.unixSockets.enable;
+        message = "services.agentsh.sandbox.nixDaemon requires sandbox.unixSockets.enable, which keeps commands off the host daemon socket.";
+      }
+      {
+        assertion =
+          !cfg.sandbox.nixDaemon.enable
+          || (
+            safeAbsolutePath cfg.sandbox.nixDaemon.socketDir
+            && lib.hasPrefix "/nix/var/nix/" cfg.sandbox.nixDaemon.socketDir
+          );
+        message = "services.agentsh.sandbox.nixDaemon.socketDir must be an absolute traversal-free path below /nix/var/nix.";
+      }
+      {
         assertion = !cfg.nethelper.enable || cfg.nethelper.instances != { };
         message = "services.agentsh.nethelper.instances must contain at least one per-user helper when nethelper.enable is true.";
       }
@@ -1019,10 +1064,15 @@ in
     # children here. Deny directory listing/inotify discovery while permitting
     # randomized mkdir, and use the sticky bit to protect distinct users.
     systemd = {
-      tmpfiles.rules = lib.optional (
-        cfg.sandbox.composition.bubblewrap.enable
-        && cfg.sandbox.composition.bubblewrap.scratchRoot != "auto"
-      ) "d ${cfg.sandbox.composition.bubblewrap.scratchRoot} 1733 root root -";
+      tmpfiles.rules =
+        lib.optional (
+          cfg.sandbox.composition.bubblewrap.enable
+          && cfg.sandbox.composition.bubblewrap.scratchRoot != "auto"
+        ) "d ${cfg.sandbox.composition.bubblewrap.scratchRoot} 1733 root root -"
+        # systemd creates per-session sockets below this directory and the
+        # helper removes them on stop. Plain "d" so a switch does not remove
+        # the sockets of running sessions.
+        ++ lib.optional cfg.sandbox.nixDaemon.enable "d ${cfg.sandbox.nixDaemon.socketDir} 0755 root root -";
 
       services = {
         agentsh = {
