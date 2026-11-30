@@ -58,9 +58,9 @@ const nixDaemonSocketFDName = "nix-daemon.socket"
 // systemdRunArgs builds the systemd-run invocation for a daemon unit pair.
 // systemd creates the socket with the session user's ownership and mode 0600
 // and passes it to the service under the fd name nix-daemon expects. The
-// service's own IP firewall allows only
-// loopback, below the AgentSH proxy-only gate, so the daemon cannot reach the
-// network directly even before that gate is attached.
+// service's own IP firewall allows only loopback, below the AgentSH
+// proxy-only gate, so the daemon cannot reach the network directly even
+// before that gate is attached.
 func systemdRunArgs(spec nixDaemonUnitSpec) []string {
 	args := []string{
 		"--quiet",
