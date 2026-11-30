@@ -470,8 +470,10 @@ pkgs.testers.runNixOSTest {
         assert_gated(CG1)
         props = agent.succeed(f"systemctl show -p IPAddressDeny -p IPAddressAllow -p KillMode -p PartOf {UNIT1}")
         print(props)
-        assert "IPAddressDeny=0.0.0.0/0 ::/0" in props, props
-        assert "127.0.0.0/8" in props and "::1/128" in props, props
+        # systemd lists the prefixes in no fixed order.
+        values = dict(line.split("=", 1) for line in props.splitlines() if "=" in line)
+        assert set(values["IPAddressDeny"].split()) == {"0.0.0.0/0", "::/0"}, props
+        assert set(values["IPAddressAllow"].split()) == {"127.0.0.0/8", "::1/128"}, props
         assert "KillMode=control-group" in props and "PartOf=agentsh-nethelper-alice.service" in props, props
 
     with subtest("host daemon socket is denied in the session"):
