@@ -2599,6 +2599,14 @@ func isSafeFeedName(name string) bool {
 }
 
 func validateConfig(cfg *Config) error {
+	if cfg.Sandbox.NixDaemon.Enabled {
+		if strings.TrimSpace(cfg.Policies.Dir) == "" {
+			return fmt.Errorf("sandbox.nix_daemon requires policies.dir for its socket guard")
+		}
+		if cfg.Sandbox.UnixSockets.Enabled == nil || !*cfg.Sandbox.UnixSockets.Enabled {
+			return fmt.Errorf("sandbox.nix_daemon requires sandbox.unix_sockets.enabled")
+		}
+	}
 	if dir := cfg.Sandbox.NixDaemon.SocketDir; cfg.Sandbox.NixDaemon.Enabled &&
 		(!filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == string(filepath.Separator)) {
 		return fmt.Errorf(

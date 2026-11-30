@@ -39,11 +39,46 @@ func TestNixDaemonRejectsUnsafeSocketDir(t *testing.T) {
 	for _, dir := range []string{"relative/dir", "/nix/var/../tmp", "/"} {
 		cfg := &Config{}
 		applyDefaults(cfg)
-		cfg.Sandbox.NixDaemon.Enabled = true
+		enableNixDaemon(cfg)
 		cfg.Sandbox.NixDaemon.SocketDir = dir
 		err := validateConfig(cfg)
 		if err == nil || !strings.Contains(err.Error(), "sandbox.nix_daemon.socket_dir") {
 			t.Fatalf("socket_dir %q: err = %v", dir, err)
 		}
+	}
+}
+
+func enableNixDaemon(cfg *Config) {
+	enabled := true
+	cfg.Sandbox.NixDaemon.Enabled = true
+	cfg.Sandbox.UnixSockets.Enabled = &enabled
+	cfg.Policies.Dir = "/etc/agentsh/policies"
+}
+
+func TestNixDaemonRequiresPoliciesDirAndUnixSockets(t *testing.T) {
+	cfg := &Config{}
+	applyDefaults(cfg)
+	enableNixDaemon(cfg)
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("complete config rejected: %v", err)
+	}
+
+	noPolicies := &Config{}
+	applyDefaults(noPolicies)
+	enableNixDaemon(noPolicies)
+	noPolicies.Policies.Dir = ""
+	if err := validateConfig(noPolicies); err == nil ||
+		!strings.Contains(err.Error(), "policies.dir") {
+		t.Fatalf("missing policies.dir: %v", err)
+	}
+
+	noSockets := &Config{}
+	applyDefaults(noSockets)
+	enableNixDaemon(noSockets)
+	disabled := false
+	noSockets.Sandbox.UnixSockets.Enabled = &disabled
+	if err := validateConfig(noSockets); err == nil ||
+		!strings.Contains(err.Error(), "sandbox.unix_sockets.enabled") {
+		t.Fatalf("unix sockets disabled: %v", err)
 	}
 }

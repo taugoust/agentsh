@@ -127,6 +127,40 @@ func (a *App) guardNixDaemonSockets(engine *policy.Engine, sessionID string) {
 	engine.SetUnixSocketGuard(nixDaemonUnixSocketGuard(a.cfg, sessionID))
 }
 
+// nixDaemonStopRetryDelays spaces out session-end stop attempts. A helper
+// that accepted a stop but could not finish it retries from its reaper; these
+// retries cover a helper that was briefly unreachable.
+var nixDaemonStopRetryDelays = []time.Duration{time.Second, 3 * time.Second, 10 * time.Second}
+
+func stopNixDaemonWithRetry(handle nixDaemonHandle, delays []time.Duration) error {
+	var err error
+	for attempt := 0; ; attempt++ {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), nixDaemonStopTimeout)
+		err = handle.Stop(stopCtx)
+		stopCancel()
+		if err == nil || attempt >= len(delays) {
+			return err
+		}
+		time.Sleep(delays[attempt])
+	}
+}
+
+// requireNixDaemonGuard refuses a session whose policy engine does not carry
+// the socket guard, for example because it uses the shared global engine.
+// Without the guard a command could reach the host daemon.
+func (a *App) requireNixDaemonGuard(s *session.Session) error {
+	if a == nil || s == nil || !nixDaemonEnabled(a.cfg) {
+		return nil
+	}
+	if engine := s.PolicyEngine(); engine == nil || !engine.HasUnixSocketGuard() {
+		return fmt.Errorf(
+			"sandbox.nix_daemon requires a per-session policy from policies.dir; " +
+				"refusing a session without the nix daemon socket guard",
+		)
+	}
+	return nil
+}
+
 // startSessionNixDaemon starts the session daemon after the session proxy is
 // ready. Any failure leaves the session running without a daemon: NIX_REMOTE
 // still names the session socket, so Nix fails instead of using the host
@@ -184,9 +218,7 @@ func (a *App) startSessionNixDaemon(ctx context.Context, s *session.Session) {
 	}
 	sessionID := s.ID
 	installed := s.SetNixDaemon(func() error {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), nixDaemonStopTimeout)
-		defer stopCancel()
-		err := handle.Stop(stopCtx)
+		err := stopNixDaemonWithRetry(handle, nixDaemonStopRetryDelays)
 		fields := map[string]any{"socket_path": socket}
 		eventType := "nix_daemon_stopped"
 		if err != nil {

@@ -6,11 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/pkg/types"
 )
 
 type fakeNixDaemonLauncher struct {
@@ -294,7 +297,7 @@ func TestGuardNixDaemonSocketsOverridesPolicy(t *testing.T) {
 		other:                               "deny",
 		own:                                 "allow",
 	} {
-		dec := engine.CheckUnixSocketResolved(path, nil, "connect")
+		dec := engine.CheckUnixSocketTarget(path, nil, nil, "connect")
 		if string(dec.EffectiveDecision) != want {
 			t.Errorf("%s = %s, want %s", path, dec.EffectiveDecision, want)
 		}
@@ -307,5 +310,90 @@ func TestGuardNixDaemonSocketsOverridesPolicy(t *testing.T) {
 	(&App{cfg: nixDaemonTestConfig(false)}).guardNixDaemonSockets(disabled, "s1")
 	if disabled.HasUnixSocketGuard() {
 		t.Fatal("guard installed while the feature is disabled")
+	}
+}
+
+type flakyNixDaemonHandle struct {
+	failures int
+	calls    int
+}
+
+func (h *flakyNixDaemonHandle) SocketPath() string     { return "" }
+func (h *flakyNixDaemonHandle) Fields() map[string]any { return nil }
+func (h *flakyNixDaemonHandle) Stop(context.Context) error {
+	h.calls++
+	if h.calls <= h.failures {
+		return errors.New("helper unreachable")
+	}
+	return nil
+}
+
+func TestStopNixDaemonWithRetry(t *testing.T) {
+	delays := []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	h := &flakyNixDaemonHandle{failures: 2}
+	if err := stopNixDaemonWithRetry(h, delays); err != nil || h.calls != 3 {
+		t.Fatalf("err=%v calls=%d", err, h.calls)
+	}
+	h = &flakyNixDaemonHandle{failures: 10}
+	if err := stopNixDaemonWithRetry(h, delays); err == nil || h.calls != 4 {
+		t.Fatalf("err=%v calls=%d", err, h.calls)
+	}
+}
+
+func TestRequireNixDaemonGuard(t *testing.T) {
+	cfg := nixDaemonTestConfig(true)
+	app := &App{cfg: cfg}
+	sess := nixDaemonTestSession(t)
+	if err := app.requireNixDaemonGuard(sess); err == nil {
+		t.Fatal("session without a per-session engine accepted")
+	}
+	global, err := policy.NewEngine(&policy.Policy{Version: 1, Name: "global"}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.policy = global
+	app.guardNixDaemonSockets(global, sess.ID)
+	sess.SetPolicyEngine(global)
+	if global.HasUnixSocketGuard() {
+		t.Fatal("guard installed on the shared global engine")
+	}
+	if err := app.requireNixDaemonGuard(sess); err == nil {
+		t.Fatal("session on the global engine accepted")
+	}
+	own, err := policy.NewEngine(&policy.Policy{Version: 1, Name: "own"}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.guardNixDaemonSockets(own, sess.ID)
+	sess.SetPolicyEngine(own)
+	if err := app.requireNixDaemonGuard(sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&App{cfg: nixDaemonTestConfig(false)}).requireNixDaemonGuard(
+		nixDaemonTestSession(t),
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSeccompWrapperRefusesUnmonitoredCommandsWithNixDaemon(t *testing.T) {
+	cfg := nixDaemonTestConfig(true)
+	disabled := false
+	cfg.Sandbox.UnixSockets.Enabled = &disabled
+	app := &App{cfg: cfg}
+	sess := nixDaemonTestSession(t)
+	res := app.setupSeccompWrapperWithPolicyAndState(
+		types.ExecRequest{Command: "true"}, sess.ID, sess, nil, sess,
+	)
+	if res == nil || res.setupErr == nil ||
+		!strings.Contains(res.setupErr.Error(), "sandbox.nix_daemon needs Unix socket monitoring") {
+		t.Fatalf("result = %+v", res)
+	}
+	cfg.Sandbox.NixDaemon.Enabled = false
+	res = app.setupSeccompWrapperWithPolicyAndState(
+		types.ExecRequest{Command: "true"}, sess.ID, sess, nil, sess,
+	)
+	if res == nil || res.setupErr != nil {
+		t.Fatalf("disabled feature changed behaviour: %+v", res)
 	}
 }
