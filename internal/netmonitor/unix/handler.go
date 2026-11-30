@@ -577,8 +577,10 @@ func handleExecveNotification(
 	// as a path-only alias, so it can match ${PROJECT_ROOT}/** without satisfying
 	// basename allow rules such as "rm".
 	rawFilename := filename
+	filenameCanonical := false
 	if resolved, err := filepath.EvalSymlinks(filename); err == nil {
 		filename = resolved
+		filenameCanonical = true
 	}
 	// rawFilename preserved for audit; filename is now canonical
 
@@ -595,17 +597,22 @@ func handleExecveNotification(
 	parentPID := getParentPID(pid)
 
 	ectx := ExecveContext{
-		PID:         pid,
-		ParentPID:   parentPID,
-		Filename:    filename,
-		RawFilename: rawFilename,
-		Argv:        argv,
-		Truncated:   truncated,
-		SessionID:   sessID,
+		PID:               pid,
+		ParentPID:         parentPID,
+		Filename:          filename,
+		FilenameCanonical: filenameCanonical,
+		RawFilename:       rawFilename,
+		Argv:              argv,
+		Truncated:         truncated,
+		SessionID:         sessID,
 	}
 
 	result, ev := h.Handle(goCtx, ectx)
 	if h.shouldCompose(ectx, result) {
+		// The process runs the composition adapter, not the recorded image.
+		if h.depthTracker != nil {
+			h.depthTracker.ClearImage(pid)
+		}
 		result.Action = ActionComposition
 		result.Reason = "Bubblewrap 0.11.2 semantic composition"
 		if ev != nil {

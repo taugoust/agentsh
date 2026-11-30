@@ -110,6 +110,56 @@ This is the right middle ground for tools you occasionally use but don't want
 the agent reaching for unattended. Approvals are cheap; unrestricted allows
 are not.
 
+Approving a command **for the session** covers later runs of the same
+executable under the same rule, whatever its arguments. For an executable
+inside a Nix store path (`/nix/store/<hash>-<name>/...`) the session approval
+covers every executable in that store path under the same rule, shown as
+"executables in /nix/store/<hash>-<name>". An approval for one rule never
+covers another rule, and "this exact invocation" approvals stay exact.
+
+## Recipe: let Nix wrappers run their own package
+
+Nix `makeWrapper` turns `/nix/store/<hash>-pytest/bin/pytest` into a script
+that runs `exec /nix/store/<hash>-pytest/bin/.pytest-wrapped` in the same
+process. Allowing `pytest` by basename does not cover `.pytest-wrapped`, so a
+catch-all approve rule for store executables would ask again. Put a rule with
+`context.same_store_path: true` above the catch-all:
+
+```yaml
+command_rules:
+  - name: allow-pytest
+    commands: [pytest]
+    decision: allow
+  - name: allow-same-store-path
+    commands: ["/nix/store/*/bin/*", "/nix/store/*/libexec/**"]
+    decision: allow
+    context:
+      same_store_path: true
+  - name: approve-unknown-nix-store-executables
+    commands: ["/nix/store/*/bin/*", "/nix/store/*/libexec/**"]
+    decision: approve
+```
+
+A `same_store_path` rule matches an execve only when agentsh knows the image
+of the calling process and both are in the same `/nix/store/<hash>-<name>`
+path. The caller image is the executable agentsh last allowed the process to
+exec (a same-process `exec`, as in the wrapper above) or, for a new child,
+its parent's. Paths are compared after resolving symlinks, so:
+
+- Tools reached through one profile or `buildEnv`
+  (`/nix/store/<hash>-home-manager-path/bin/*`) count as their own store
+  paths, not as one package.
+- A file executing itself never matches, so multicall binaries such as
+  coreutils or busybox keep their per-applet rules.
+- Environments whose `bin/` holds real wrapper files, such as
+  `python3.withPackages`, are one store path and count as one package.
+
+The rule never matches the top-level command pre-check, an exec whose caller
+image is unknown, or paths outside `/nix/store`. It needs seccomp execve
+interception; under the ptrace backend it does not match. Rules are still
+evaluated in order, so an explicit rule above it wins. `same_store_path` can
+be combined with `min_depth` and `max_depth`.
+
 ## Recipe: running long-lived / GUI / Electron agents — use `wrap`, not `exec`
 
 `agentsh exec` and `agentsh wrap` are not interchangeable. Reaching for `exec`

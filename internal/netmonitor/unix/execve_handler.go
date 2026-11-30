@@ -39,6 +39,7 @@ type ExecveContext struct {
 	PID                  int
 	ParentPID            int
 	Filename             string
+	FilenameCanonical    bool   // Filename is the symlink-resolved executable
 	RawFilename          string // Original filename before canonicalization
 	SourceFilename       string // Broker-attributed original source for Filename
 	SourceRawFilename    string // Broker-attributed original source for RawFilename
@@ -51,6 +52,9 @@ type ExecveContext struct {
 	SourcePayloadCommand string // Broker-attributed source for PayloadCommand
 
 	compositionPathCovered bool
+	// callerImage is the canonical image of the calling process, read from the
+	// depth tracker by Handle before this execve is recorded.
+	callerImage string
 }
 
 // ExecveResult holds the result of handling an execve.
@@ -99,6 +103,27 @@ type PolicyCheckerWithAliasesAndProvenance interface {
 		argv []string,
 		depth int,
 		provenance string,
+	) PolicyDecision
+}
+
+// ExecveMatchContext carries facts about the calling process that command
+// rule conditions such as same_store_path depend on.
+type ExecveMatchContext struct {
+	// CallerImage is the canonical executable of the calling process, or ""
+	// when unknown.
+	CallerImage string
+}
+
+// PolicyCheckerWithMatchContext is implemented by policy checkers that can
+// evaluate rule conditions about the calling process.
+type PolicyCheckerWithMatchContext interface {
+	CheckExecveWithMatchContext(
+		filename string,
+		aliases []string,
+		argv []string,
+		depth int,
+		provenance string,
+		match ExecveMatchContext,
 	) PolicyDecision
 }
 
@@ -363,6 +388,8 @@ func (h *ExecveHandler) Handle(
 				ctx.SessionID = firstNonEmptyString(selfState.SessionID, ctx.SessionID)
 			}
 		}
+		// Read the caller image before any path below records this execve.
+		ctx.callerImage = h.depthTracker.CallerImage(ctx.PID, ctx.ParentPID)
 	}
 
 	if err := h.attributeCompositionPaths(&ctx); err != nil {
@@ -381,9 +408,7 @@ func (h *ExecveHandler) Handle(
 	// source at an internal-looking destination must still pass command policy.
 	if !hasCompositionSourceAlias(ctx) && h.isInternalBypass(ctx.Filename) {
 		// Record for depth tracking so children inherit correct depth
-		if h.depthTracker != nil {
-			h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
-		}
+		h.recordAllowedExecve(ctx)
 		result := ExecveResult{
 			Allow:    true,
 			Action:   ActionContinue,
@@ -559,9 +584,7 @@ func (h *ExecveHandler) Handle(
 
 		switch effectiveDecision {
 		case "allow":
-			if h.depthTracker != nil {
-				h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
-			}
+			h.recordAllowedExecve(ctx)
 			result := ExecveResult{
 				Allow:    true,
 				Action:   ActionContinue,
@@ -586,8 +609,9 @@ func (h *ExecveHandler) Handle(
 			}
 			return h.handlePolicyApproval(goCtx, ctx, chosenDecision)
 		case "redirect":
+			// The process will run the redirect target, not ctx.Filename.
 			if h.depthTracker != nil {
-				h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
+				h.depthTracker.RecordExecveImage(ctx.PID, ctx.ParentPID, ctx.SessionID, "")
 			}
 			result := ExecveResult{
 				Allow:    false,
@@ -612,9 +636,7 @@ func (h *ExecveHandler) Handle(
 			Decision: "allow",
 		}
 		// Record for depth tracking even without policy
-		if h.depthTracker != nil {
-			h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
-		}
+		h.recordAllowedExecve(ctx)
 		// Log every execve per design doc, including when no policy
 		return result, h.buildEvent(ctx, result, "no_policy")
 	}
@@ -636,9 +658,7 @@ func (h *ExecveHandler) Handle(
 	case "allow":
 		// Allowed by effective decision (includes shadow approve/audit/redirect)
 		// Record this PID for depth tracking
-		if h.depthTracker != nil {
-			h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
-		}
+		h.recordAllowedExecve(ctx)
 		result := ExecveResult{
 			Allow:    true,
 			Action:   ActionContinue,
@@ -662,7 +682,11 @@ func (h *ExecveHandler) Handle(
 		return h.handlePolicyApproval(goCtx, ctx, decision)
 
 	case "redirect":
-		// Redirect execve to agentsh-stub
+		// Redirect execve to agentsh-stub. The process no longer runs the image
+		// recorded for it, if any.
+		if h.depthTracker != nil {
+			h.depthTracker.ClearImage(ctx.PID)
+		}
 		result := ExecveResult{
 			Allow:    false,
 			Action:   ActionRedirect,
@@ -769,9 +793,7 @@ func (h *ExecveHandler) handlePolicyApprovalForCommand(
 	if err != nil {
 		isTimeout := isExecveApprovalTimeout(err)
 		if isTimeout && h.cfg.ApprovalTimeoutAction == "allow" {
-			if h.depthTracker != nil {
-				h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
-			}
+			h.recordAllowedExecve(ctx)
 			result := ExecveResult{
 				Allow:    true,
 				Action:   ActionContinue,
@@ -807,9 +829,7 @@ func (h *ExecveHandler) handlePolicyApprovalForCommand(
 		return result, h.buildEvent(ctx, result, decision.Rule)
 	}
 
-	if h.depthTracker != nil {
-		h.depthTracker.RecordExecveWithSession(ctx.PID, ctx.ParentPID, ctx.SessionID)
-	}
+	h.recordAllowedExecve(ctx)
 	result := ExecveResult{
 		Allow:    true,
 		Action:   ActionContinue,
@@ -818,6 +838,30 @@ func (h *ExecveHandler) handlePolicyApprovalForCommand(
 		Decision: decision.Decision,
 	}
 	return result, h.buildEvent(ctx, result, decision.Rule)
+}
+
+// recordAllowedExecve records an execve that will run ctx.Filename in place.
+// The image is recorded only when Filename is the canonical executable, so
+// same_store_path never compares a symlink or alias path. A composition bind
+// destination is not the file's identity, so it is not recorded either.
+func (h *ExecveHandler) recordAllowedExecve(ctx ExecveContext) {
+	if h.depthTracker == nil {
+		return
+	}
+	image := ""
+	if ctx.FilenameCanonical && !hasCompositionSourceAlias(ctx) {
+		image = filepath.Clean(ctx.Filename)
+	}
+	h.depthTracker.RecordExecveImage(ctx.PID, ctx.ParentPID, ctx.SessionID, image)
+}
+
+// execveMatchContext returns the caller facts for a policy check of filename.
+// They are withheld unless filename is this execve's canonical target.
+func execveMatchContext(ctx ExecveContext, filename string) ExecveMatchContext {
+	if !ctx.FilenameCanonical || filename != ctx.Filename {
+		return ExecveMatchContext{}
+	}
+	return ExecveMatchContext{CallerImage: ctx.callerImage}
 }
 
 func (h *ExecveHandler) checkExecve(depth int, filename string, argv []string) PolicyDecision {
@@ -831,8 +875,19 @@ func (h *ExecveHandler) checkExecveIdentity(
 	depth int,
 	filename, rawFilename string,
 	argv []string,
+	match ExecveMatchContext,
 ) PolicyDecision {
 	aliases := trustedExecveAliases(filename, rawFilename, argv)
+	if checker, ok := h.policy.(PolicyCheckerWithMatchContext); ok {
+		return checker.CheckExecveWithMatchContext(
+			filename,
+			aliases,
+			argv,
+			depth,
+			h.provenance,
+			match,
+		)
+	}
 	if checker, ok := h.policy.(PolicyCheckerWithAliasesAndProvenance); ok {
 		return checker.CheckExecveWithAliasesAndProvenance(
 			filename,
@@ -857,7 +912,13 @@ func (h *ExecveHandler) checkExecveWithAliases(
 		return h.checkExecve(ctx.Depth, filename, argv)
 	}
 
-	visible := h.checkExecveIdentity(ctx.Depth, ctx.Filename, ctx.RawFilename, argv)
+	visible := h.checkExecveIdentity(
+		ctx.Depth,
+		ctx.Filename,
+		ctx.RawFilename,
+		argv,
+		execveMatchContext(ctx, filename),
+	)
 	sourceFilename := ctx.SourceFilename
 	sourceRawFilename := ctx.SourceRawFilename
 	if sourceFilename == "" {
@@ -874,7 +935,15 @@ func (h *ExecveHandler) checkExecveWithAliases(
 	// Passing it as one more alias would preserve first-match rule ordering and
 	// could therefore let an early destination allow rule hide a later source
 	// deny. Both sides must authorize the execution; the stricter result wins.
-	source := h.checkExecveIdentity(ctx.Depth, sourceFilename, sourceRawFilename, argv)
+	// The source is checked without caller facts, so same_store_path rules
+	// cannot authorize it.
+	source := h.checkExecveIdentity(
+		ctx.Depth,
+		sourceFilename,
+		sourceRawFilename,
+		argv,
+		ExecveMatchContext{},
+	)
 	return moreRestrictiveExecveDecision(visible, source)
 }
 

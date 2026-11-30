@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/agentsh/agentsh/internal/pathutil"
 )
 
 const (
@@ -114,12 +116,29 @@ func NewCommandScope(command string, args []string, rule string) (Scope, bool) {
 // executable/command identity. The key deliberately excludes argv so session
 // approvals cover later invocations of the same executable, but includes the
 // policy rule to avoid satisfying unrelated command approval rules.
+//
+// An executable strictly inside a Nix store path is scoped to that store path
+// instead, so approving one executable for the session also covers its
+// siblings in the same immutable package (for example a makeWrapper script and
+// its .name-wrapped target), still only under the same rule.
 func NewCommandExecutableScope(command string, rule string) (Scope, bool) {
 	command = normalizeCommandExecutable(command)
 	if command == "" {
 		return Scope{}, false
 	}
 	rule = strings.TrimSpace(rule)
+	if storePath, ok := pathutil.NixStorePath(command); ok {
+		keyMaterial := strings.Join([]string{rule, storePath}, "\x00")
+		sum := sha256.Sum256([]byte(keyMaterial))
+		return Scope{
+			Kind:      "command",
+			Key:       "command-store-path:" + hex.EncodeToString(sum[:]),
+			Label:     "executables in " + storePath,
+			Operation: "exec",
+			Path:      storePath,
+			Rule:      rule,
+		}, true
+	}
 	keyMaterial := strings.Join([]string{rule, command}, "\x00")
 	sum := sha256.Sum256([]byte(keyMaterial))
 	return Scope{
