@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -50,6 +52,9 @@ type nixDaemonUnitSpec struct {
 	SocketGID   uint32
 	PartOf      string
 	ExecStart   []string
+	// SocketStopPost runs after systemd removed the socket file. It removes
+	// the per-session socket directory.
+	SocketStopPost []string
 }
 
 // nixDaemonUnits is the service manager used for daemon units. The systemd
@@ -84,9 +89,11 @@ type nixDaemonKernel interface {
 	CleanupSession(context.Context, PeerInfo, CleanupSessionRequest) (CleanupSessionResponse, error)
 }
 
-// nixDaemonGate tells a waiting wrapper that enforcement is attached.
+// nixDaemonGate tells a waiting wrapper that enforcement is attached to
+// cgroupID. It releases only mainPID, and the wrapper only accepts a release
+// that names its own cgroup.
 type nixDaemonGate interface {
-	Release(ctx context.Context, name string) error
+	Release(ctx context.Context, name string, mainPID int, cgroupID uint64) error
 }
 
 type nixDaemonCgroups interface {
@@ -132,8 +139,60 @@ type NixDaemonManager struct {
 	ownerAlive func(*nixDaemonOwner) bool
 	helperPID  int
 
-	mu      sync.Mutex
-	daemons map[string]*nixDaemonRecord
+	// mu guards only the slot map. Each session's lifecycle is serialized by
+	// its slot, so a slow systemd call for one session does not block others.
+	mu    sync.Mutex
+	slots map[string]*nixDaemonSlot
+}
+
+type nixDaemonSlot struct {
+	mu   sync.Mutex
+	refs int // guarded by NixDaemonManager.mu
+	rec  *nixDaemonRecord
+}
+
+// acquire locks the session's slot. With try set it returns nil instead of
+// waiting for a busy slot.
+func (m *NixDaemonManager) acquire(sessionID string, try bool) *nixDaemonSlot {
+	m.mu.Lock()
+	slot := m.slots[sessionID]
+	if slot == nil {
+		slot = &nixDaemonSlot{}
+		m.slots[sessionID] = slot
+	}
+	slot.refs++
+	m.mu.Unlock()
+	if try {
+		if !slot.mu.TryLock() {
+			m.release(sessionID, slot, false)
+			return nil
+		}
+		return slot
+	}
+	slot.mu.Lock()
+	return slot
+}
+
+func (m *NixDaemonManager) release(sessionID string, slot *nixDaemonSlot, locked bool) {
+	if locked {
+		slot.mu.Unlock()
+	}
+	m.mu.Lock()
+	slot.refs--
+	if slot.refs == 0 && slot.rec == nil && m.slots[sessionID] == slot {
+		delete(m.slots, sessionID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *NixDaemonManager) sessionIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]string, 0, len(m.slots))
+	for id := range m.slots {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // NewNixDaemonManager returns a manager backed by systemd and the helper's
@@ -183,8 +242,8 @@ func newNixDaemonManager(
 		gate:       gate,
 		cgroups:    cgroups,
 		ownerAlive: defaultNixDaemonOwnerAlive,
-		helperPID:  osGetpid(),
-		daemons:    make(map[string]*nixDaemonRecord),
+		helperPID:  os.Getpid(),
+		slots:      make(map[string]*nixDaemonSlot),
 	}
 }
 
@@ -250,7 +309,9 @@ func (m *NixDaemonManager) StartNixDaemon(
 	req StartNixDaemonRequest,
 ) (StartNixDaemonResponse, error) {
 	fail := func(err error) (StartNixDaemonResponse, error) {
-		return StartNixDaemonResponse{OK: false, Error: err.Error()}, err
+		return StartNixDaemonResponse{
+			NixDaemonResponseHeader: NixDaemonResponseHeader{Error: err.Error()},
+		}, err
 	}
 	owner, err := m.auth.authorizeNixDaemonStart(peer, req)
 	if err != nil {
@@ -262,9 +323,9 @@ func (m *NixDaemonManager) StartNixDaemon(
 	}
 	sessionID := strings.TrimSpace(req.SessionID)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing := m.daemons[sessionID]; existing != nil {
+	slot := m.acquire(sessionID, false)
+	defer m.release(sessionID, slot, true)
+	if existing := slot.rec; existing != nil {
 		existingAlive := m.ownerAlive(existing.Owner)
 		if !existing.Failed && existingAlive && sameNixDaemonOwner(existing.Owner, owner) {
 			owner.close()
@@ -276,19 +337,20 @@ func (m *NixDaemonManager) StartNixDaemon(
 		}
 		// A restarted supervisor rehydrates the same session. The old daemon is
 		// stopped before the new one takes over its socket path.
-		if err := m.stopLocked(ctx, existing, CleanupReasonSupervisorExit); err != nil {
+		if err := m.stopLocked(ctx, slot, CleanupReasonSupervisorExit); err != nil {
 			owner.close()
 			return fail(fmt.Errorf("stop previous session nix daemon: %w", err))
 		}
 	}
 	rec, err := m.launchLocked(ctx, peer, owner, req)
 	if rec != nil {
-		m.daemons[sessionID] = rec
+		slot.rec = rec
 	}
 	if err != nil {
 		if rec == nil {
 			owner.close()
 		}
+		slog.Warn("session nix daemon not started", "session_id", sessionID, "error", err)
 		return fail(err)
 	}
 	return m.response(rec), nil
@@ -296,11 +358,11 @@ func (m *NixDaemonManager) StartNixDaemon(
 
 func (m *NixDaemonManager) response(rec *nixDaemonRecord) StartNixDaemonResponse {
 	return StartNixDaemonResponse{
-		OK:         true,
-		DaemonID:   rec.DaemonID,
-		SocketPath: rec.SocketPath,
-		Unit:       rec.UnitBase + ".service",
-		CgroupID:   rec.CgroupID,
+		NixDaemonResponseHeader: NixDaemonResponseHeader{OK: true},
+		DaemonID:                rec.DaemonID,
+		SocketPath:              rec.SocketPath,
+		Unit:                    rec.UnitBase + ".service",
+		CgroupID:                rec.CgroupID,
 	}
 }
 
@@ -368,6 +430,12 @@ func (m *NixDaemonManager) launchLocked(
 			"--socket", rec.SocketPath,
 			"--timeout", m.opts.GateTimeout.String(),
 		},
+		SocketStopPost: []string{
+			m.opts.Launcher,
+			"nethelper", "nix-daemon-cleanup",
+			"--socket-dir", m.opts.SocketDir,
+			"--socket", rec.SocketPath,
+		},
 	}
 	if err := m.units.Start(ctx, spec); err != nil {
 		return m.abortLocked(ctx, rec, fmt.Errorf("start nix daemon unit: %w", err))
@@ -392,8 +460,8 @@ func (m *NixDaemonManager) launchLocked(
 		ProtocolVersion:      CurrentProtocolVersion,
 		RequestID:            "nixd-" + daemonID,
 		SessionID:            sessionID,
-		SupervisorPID:        owner.SupervisorPID,
-		SupervisorCgroupPath: owner.SupervisorCgroupPath,
+		SupervisorPID:        owner.PID,
+		SupervisorCgroupPath: owner.CgroupPath,
 		CgroupPath:           cgroupPath,
 		Tier:                 EnforcementTierHelperEBPFProxyRequired,
 		Mode:                 BuiltinModeCgroupConnectGate,
@@ -430,7 +498,7 @@ func (m *NixDaemonManager) launchLocked(
 	if err != nil {
 		return m.abortLocked(ctx, rec, fmt.Errorf("install nix daemon proxy-only policy: %w", err))
 	}
-	if err := m.gate.Release(ctx, gateName); err != nil {
+	if err := m.gate.Release(ctx, gateName, mainPID, cgroupID); err != nil {
 		return m.abortLocked(ctx, rec, fmt.Errorf("release nix daemon gate: %w", err))
 	}
 	return rec, nil
@@ -488,11 +556,14 @@ func (m *NixDaemonManager) StopNixDaemon(
 	req StopNixDaemonRequest,
 ) (StopNixDaemonResponse, error) {
 	fail := func(err error) (StopNixDaemonResponse, error) {
-		return StopNixDaemonResponse{OK: false, Error: err.Error()}, err
+		return StopNixDaemonResponse{
+			NixDaemonResponseHeader: NixDaemonResponseHeader{Error: err.Error()},
+		}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	rec := m.daemons[strings.TrimSpace(req.SessionID)]
+	sessionID := strings.TrimSpace(req.SessionID)
+	slot := m.acquire(sessionID, false)
+	defer m.release(sessionID, slot, true)
+	rec := slot.rec
 	if rec == nil || subtle.ConstantTimeCompare(
 		[]byte(strings.TrimSpace(req.DaemonID)),
 		[]byte(rec.DaemonID),
@@ -507,24 +578,28 @@ func (m *NixDaemonManager) StopNixDaemon(
 	); err != nil {
 		return fail(err)
 	}
-	if err := m.stopLocked(ctx, rec, CleanupReasonSessionEnded); err != nil {
+	if err := m.stopLocked(ctx, slot, CleanupReasonSessionEnded); err != nil {
 		return fail(err)
 	}
-	return StopNixDaemonResponse{OK: true}, nil
+	return StopNixDaemonResponse{NixDaemonResponseHeader: NixDaemonResponseHeader{OK: true}}, nil
 }
 
+// stopLocked stops the slot's daemon. The caller holds the slot.
 func (m *NixDaemonManager) stopLocked(
 	ctx context.Context,
-	rec *nixDaemonRecord,
+	slot *nixDaemonSlot,
 	reason CleanupReason,
 ) error {
+	rec := slot.rec
+	if rec == nil {
+		return nil
+	}
 	if err := m.stopUnitsAndGate(ctx, rec, reason); err != nil {
+		slog.Warn("session nix daemon stop incomplete", "session_id", rec.SessionID, "error", err)
 		return err
 	}
 	rec.Owner.close()
-	if m.daemons[rec.SessionID] == rec {
-		delete(m.daemons, rec.SessionID)
-	}
+	slot.rec = nil
 	return nil
 }
 
@@ -572,41 +647,39 @@ func (m *NixDaemonManager) stopUnitsAndGate(
 }
 
 // ReapNixDaemons stops daemons whose supervisor died, whose process exited,
-// or whose launch compensation is unfinished.
+// or whose launch compensation is unfinished. Sessions busy with another
+// lifecycle operation are retried on the next tick.
 func (m *NixDaemonManager) ReapNixDaemons(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, rec := range m.daemonsSnapshotLocked() {
-		reason := CleanupReason("")
-		switch {
-		case rec.Failed:
-			reason = CleanupReasonRegistrationFailed
-		case !m.ownerAlive(rec.Owner):
-			reason = CleanupReasonSupervisorExit
-		case m.daemonGone(rec):
-			reason = CleanupReasonOrphanReaped
-		default:
+	for _, sessionID := range m.sessionIDs() {
+		slot := m.acquire(sessionID, true)
+		if slot == nil {
 			continue
 		}
-		_ = m.stopLocked(ctx, rec, reason)
+		if rec := slot.rec; rec != nil {
+			reason := CleanupReason("")
+			switch {
+			case rec.Failed:
+				reason = CleanupReasonRegistrationFailed
+			case !m.ownerAlive(rec.Owner):
+				reason = CleanupReasonSupervisorExit
+			case m.daemonGone(rec):
+				reason = CleanupReasonOrphanReaped
+			}
+			if reason != "" {
+				_ = m.stopLocked(ctx, slot, reason)
+			}
+		}
+		m.release(sessionID, slot, true)
 	}
 }
 
 // StopAllNixDaemons stops every daemon. The helper calls it when it stops.
 func (m *NixDaemonManager) StopAllNixDaemons(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, rec := range m.daemonsSnapshotLocked() {
-		_ = m.stopLocked(ctx, rec, CleanupReasonSupervisorExit)
+	for _, sessionID := range m.sessionIDs() {
+		slot := m.acquire(sessionID, false)
+		_ = m.stopLocked(ctx, slot, CleanupReasonSupervisorExit)
+		m.release(sessionID, slot, true)
 	}
-}
-
-func (m *NixDaemonManager) daemonsSnapshotLocked() []*nixDaemonRecord {
-	out := make([]*nixDaemonRecord, 0, len(m.daemons))
-	for _, rec := range m.daemons {
-		out = append(out, rec)
-	}
-	return out
 }
 
 // daemonGone reports whether the daemon's cgroup is empty or was replaced, for
@@ -625,13 +698,6 @@ func (m *NixDaemonManager) daemonGone(rec *nixDaemonRecord) bool {
 	}
 	id, err := m.cgroups.CgroupID(rec.CgroupPath)
 	return err == nil && id != rec.CgroupID
-}
-
-// activeDaemonCount is used by tests.
-func (m *NixDaemonManager) activeDaemonCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.daemons)
 }
 
 func randomHex(n int) (string, error) {

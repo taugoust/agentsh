@@ -57,6 +57,7 @@ type fakeNixDaemonUnits struct {
 	trace     *nixDaemonTrace
 	cgroups   *fakeNixDaemonCgroups
 	running   map[string]bool
+	pids      map[string]int
 	startErr  error
 	stopErr   error
 	nextID    uint64
@@ -72,7 +73,12 @@ func (u *fakeNixDaemonUnits) Start(_ context.Context, spec nixDaemonUnitSpec) er
 	}
 	u.running[spec.Base] = true
 	u.nextID++
-	u.cgroups.set("/sys/fs/cgroup/system.slice/"+spec.Base+".service", 1000+u.nextID, true)
+	path := "/sys/fs/cgroup/system.slice/" + spec.Base + ".service"
+	u.cgroups.set(path, 1000+u.nextID, true)
+	u.cgroups.mu.Lock()
+	u.cgroups.pids[4241+int(u.nextID)] = path
+	u.pids[spec.Base] = 4241 + int(u.nextID)
+	u.cgroups.mu.Unlock()
 	return nil
 }
 
@@ -80,7 +86,9 @@ func (u *fakeNixDaemonUnits) Inspect(_ context.Context, base string) (int, strin
 	if u.inspectFn != nil {
 		return u.inspectFn(base)
 	}
-	return 4242, "/system.slice/" + base + ".service", nil
+	u.cgroups.mu.Lock()
+	defer u.cgroups.mu.Unlock()
+	return u.pids[base], "/system.slice/" + base + ".service", nil
 }
 
 func (u *fakeNixDaemonUnits) Stop(_ context.Context, base string) error {
@@ -109,6 +117,7 @@ type fakeNixDaemonCgroups struct {
 	mu        sync.Mutex
 	ids       map[string]uint64
 	populated map[string]bool
+	pids      map[int]string
 }
 
 func (c *fakeNixDaemonCgroups) set(path string, id uint64, populated bool) {
@@ -122,15 +131,13 @@ func (c *fakeNixDaemonCgroups) set(path string, id uint64, populated bool) {
 	c.populated[path] = populated
 }
 
-func (c *fakeNixDaemonCgroups) CgroupPathForPID(int) (string, error) {
+func (c *fakeNixDaemonCgroups) CgroupPathForPID(pid int) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for path, populated := range c.populated {
-		if populated {
-			return path, nil
-		}
+	if path, ok := c.pids[pid]; ok && c.populated[path] {
+		return path, nil
 	}
-	return "", fmt.Errorf("no process")
+	return "", fmt.Errorf("no process %d", pid)
 }
 
 func (c *fakeNixDaemonCgroups) CanonicalCgroupPath(path string) (string, error) {
@@ -204,13 +211,34 @@ func (k *fakeNixDaemonKernel) CleanupSession(
 }
 
 type fakeNixDaemonGate struct {
-	trace *nixDaemonTrace
-	err   error
+	trace    *nixDaemonTrace
+	err      error
+	mainPID  int
+	cgroupID uint64
 }
 
-func (g *fakeNixDaemonGate) Release(_ context.Context, name string) error {
+func (g *fakeNixDaemonGate) Release(
+	_ context.Context,
+	name string,
+	mainPID int,
+	cgroupID uint64,
+) error {
 	g.trace.add("gate.release %s", name)
+	g.mainPID, g.cgroupID = mainPID, cgroupID
 	return g.err
+}
+
+// activeDaemonCount counts sessions with a daemon record.
+func (m *NixDaemonManager) activeDaemonCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, slot := range m.slots {
+		if slot.rec != nil {
+			n++
+		}
+	}
+	return n
 }
 
 type nixDaemonFixture struct {
@@ -226,11 +254,20 @@ type nixDaemonFixture struct {
 func newNixDaemonFixture(t *testing.T) *nixDaemonFixture {
 	t.Helper()
 	trace := &nixDaemonTrace{}
-	cgroups := &fakeNixDaemonCgroups{ids: map[string]uint64{}, populated: map[string]bool{}}
+	cgroups := &fakeNixDaemonCgroups{
+		ids:       map[string]uint64{},
+		populated: map[string]bool{},
+		pids:      map[int]string{},
+	}
 	f := &nixDaemonFixture{
 		trace:   trace,
 		cgroups: cgroups,
-		units:   &fakeNixDaemonUnits{trace: trace, cgroups: cgroups, running: map[string]bool{}},
+		units: &fakeNixDaemonUnits{
+			trace:   trace,
+			cgroups: cgroups,
+			running: map[string]bool{},
+			pids:    map[string]int{},
+		},
 		kernel: &fakeNixDaemonKernel{
 			trace:      trace,
 			cgroups:    cgroups,
@@ -255,7 +292,7 @@ func newNixDaemonFixture(t *testing.T) *nixDaemonFixture {
 	}, auth, f.kernel, f.units, f.gate, cgroups)
 	f.manager.helperPID = 7
 	f.manager.ownerAlive = func(owner *nixDaemonOwner) bool {
-		return owner != nil && f.alive[owner.SupervisorPID]
+		return owner != nil && f.alive[owner.PID]
 	}
 	return f
 }
@@ -295,6 +332,10 @@ func TestNixDaemonStartAttachesGateBeforeRelease(t *testing.T) {
 	}
 	if len(f.kernel.updates) != 1 {
 		t.Fatalf("updates = %d", len(f.kernel.updates))
+	}
+	if f.gate.mainPID != 4242 || f.gate.cgroupID != resp.CgroupID || resp.CgroupID == 0 {
+		t.Fatalf("gate released pid %d cgroup %d, want 4242 and %d",
+			f.gate.mainPID, f.gate.cgroupID, resp.CgroupID)
 	}
 	upd := f.kernel.updates[0]
 	if !upd.DefaultDeny || len(upd.Allow) != 1 || upd.Allow[0].IP != "127.0.0.1" ||
@@ -352,6 +393,8 @@ func TestNixDaemonStartFailsClosed(t *testing.T) {
 				f.units.inspectFn = func(base string) (int, string, error) {
 					return 4242, "/system.slice/other.service", nil
 				}
+				f.cgroups.pids[4242] = "/sys/fs/cgroup/system.slice/unit-of-4242.service"
+				f.cgroups.set("/sys/fs/cgroup/system.slice/unit-of-4242.service", 8, true)
 				f.cgroups.set("/sys/fs/cgroup/system.slice/other.service", 9, false)
 			},
 		},
@@ -602,17 +645,20 @@ func TestNixDaemonGateAcceptsOnlyHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	own := func() (uint64, error) { return 77, nil }
+	releaser := abstractNixDaemonGate{peerUID: uint32(os.Getuid())}
 	opts := NixDaemonExecOptions{
-		Gate:      gate,
-		HelperPID: os.Getpid() + 1,
-		PeerUID:   uint32(os.Getuid()),
-		Timeout:   500 * time.Millisecond,
+		Gate:        gate,
+		HelperPID:   os.Getpid() + 1,
+		PeerUID:     uint32(os.Getuid()),
+		Timeout:     500 * time.Millisecond,
+		OwnCgroupID: own,
 	}
 	done := make(chan error, 1)
 	go func() { done <- WaitNixDaemonGate(opts) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := (abstractNixDaemonGate{}).Release(ctx, gate); err == nil {
+	if err := releaser.Release(ctx, gate, os.Getpid(), 77); err == nil {
 		t.Fatal("gate released by a process that is not the helper")
 	}
 	if err := <-done; err == nil {
@@ -622,12 +668,153 @@ func TestNixDaemonGateAcceptsOnlyHelper(t *testing.T) {
 	opts.HelperPID = os.Getpid()
 	opts.Timeout = 5 * time.Second
 	go func() { done <- WaitNixDaemonGate(opts) }()
-	if err := (abstractNixDaemonGate{}).Release(context.Background(), gate); err != nil {
+	if err := releaser.Release(context.Background(), gate, os.Getpid(), 77); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("WaitNixDaemonGate: %v", err)
 	}
+}
+
+func TestNixDaemonGateRefusesOtherCgroup(t *testing.T) {
+	gate, err := randomHex(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := NixDaemonExecOptions{
+		Gate:        gate,
+		HelperPID:   os.Getpid(),
+		PeerUID:     uint32(os.Getuid()),
+		Timeout:     5 * time.Second,
+		OwnCgroupID: func() (uint64, error) { return 78, nil },
+	}
+	done := make(chan error, 1)
+	go func() { done <- WaitNixDaemonGate(opts) }()
+	releaser := abstractNixDaemonGate{peerUID: uint32(os.Getuid())}
+	// The helper gated cgroup 77, but this wrapper runs in 78, for example a
+	// respawned main process that no eBPF entry covers.
+	if err := releaser.Release(context.Background(), gate, os.Getpid(), 77); err == nil {
+		t.Fatal("wrapper accepted a release for another cgroup")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("wrapper passed the gate for another cgroup")
+	}
+}
+
+func TestNixDaemonGateReleasesOnlyMainPID(t *testing.T) {
+	gate, err := randomHex(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := NixDaemonExecOptions{
+		Gate:        gate,
+		HelperPID:   os.Getpid(),
+		PeerUID:     uint32(os.Getuid()),
+		Timeout:     500 * time.Millisecond,
+		OwnCgroupID: func() (uint64, error) { return 77, nil },
+	}
+	done := make(chan error, 1)
+	go func() { done <- WaitNixDaemonGate(opts) }()
+	releaser := abstractNixDaemonGate{peerUID: uint32(os.Getuid())}
+	// The listener is this test process, not the unit's main pid.
+	if err := releaser.Release(context.Background(), gate, os.Getpid()+1, 77); err == nil {
+		t.Fatal("helper released a gate held by another process")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("wrapper passed the gate without a release")
+	}
+}
+
+func TestRemoveNixDaemonSocketDir(t *testing.T) {
+	base := t.TempDir()
+	key := NixDaemonSessionKey("session-1")
+	dir := filepath.Join(base, "1000", key)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "socket")
+	if err := RemoveNixDaemonSocketDir(base, socket); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("session socket dir still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "1000")); err != nil {
+		t.Fatal("uid dir removed")
+	}
+	for _, bad := range []string{
+		filepath.Join(base, "1000", "socket"),
+		filepath.Join(base, "x", key, "socket"),
+		filepath.Join(base, "1000", "nothex", "socket"),
+		filepath.Join(base, "1000", key, "other"),
+		filepath.Join(base, "..", "1000", key, "socket"),
+	} {
+		if err := RemoveNixDaemonSocketDir(base, bad); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}
+
+func TestNixDaemonSessionsDoNotBlockEachOther(t *testing.T) {
+	f := newNixDaemonFixture(t)
+	slow := &blockingNixDaemonGate{
+		inner:   f.gate,
+		blockID: 1001, // the first unit the fake starts
+		blocked: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	f.manager.gate = slow
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := f.manager.StartNixDaemon(
+			context.Background(), nixPeer(100), nixStartRequest(100),
+		)
+		firstDone <- err
+	}()
+	<-slow.blocked
+	second := nixStartRequest(200)
+	second.SessionID = "session-2"
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.manager.StartNixDaemon(context.Background(), nixPeer(200), second)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a slow start of one session blocked another session")
+	}
+	close(slow.unblock)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	if f.manager.activeDaemonCount() != 2 {
+		t.Fatalf("daemons = %d", f.manager.activeDaemonCount())
+	}
+}
+
+// blockingNixDaemonGate holds the release of one cgroup's gate.
+type blockingNixDaemonGate struct {
+	inner   nixDaemonGate
+	blockID uint64
+	blocked chan struct{}
+	unblock chan struct{}
+}
+
+func (g *blockingNixDaemonGate) Release(
+	ctx context.Context,
+	name string,
+	mainPID int,
+	cgroupID uint64,
+) error {
+	if cgroupID == g.blockID {
+		close(g.blocked)
+		<-g.unblock
+	}
+	return g.inner.Release(ctx, name, mainPID, cgroupID)
 }
 
 func TestNixDaemonSystemdRunArgs(t *testing.T) {

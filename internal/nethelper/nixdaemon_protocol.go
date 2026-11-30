@@ -107,6 +107,10 @@ type StartNixDaemonRequest struct {
 	Proxy                    *ProxyEndpoint `json:"proxy"`
 }
 
+func (r StartNixDaemonRequest) ids() (string, string) {
+	return strings.TrimSpace(r.RequestID), strings.TrimSpace(r.SessionID)
+}
+
 // Validate rejects malformed start requests.
 func (r StartNixDaemonRequest) Validate() error {
 	if err := validateProtocolVersion(r.ProtocolVersion); err != nil {
@@ -145,19 +149,25 @@ func (r StartNixDaemonRequest) Validate() error {
 	return r.Proxy.Validate()
 }
 
+// NixDaemonResponseHeader is shared by the start and stop responses.
+type NixDaemonResponseHeader struct {
+	ProtocolVersion int    `json:"protocol_version,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	OK              bool   `json:"ok"`
+	Error           string `json:"error,omitempty"`
+}
+
+func (h *NixDaemonResponseHeader) header() *NixDaemonResponseHeader { return h }
+
 // StartNixDaemonResponse reports the started daemon. DaemonID is an opaque
 // helper-selected handle required to stop it.
 type StartNixDaemonResponse struct {
-	ProtocolVersion int      `json:"protocol_version,omitempty"`
-	RequestID       string   `json:"request_id,omitempty"`
-	SessionID       string   `json:"session_id,omitempty"`
-	OK              bool     `json:"ok"`
-	DaemonID        string   `json:"daemon_id,omitempty"`
-	SocketPath      string   `json:"socket_path,omitempty"`
-	Unit            string   `json:"unit,omitempty"`
-	CgroupID        uint64   `json:"cgroup_id,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
-	Error           string   `json:"error,omitempty"`
+	NixDaemonResponseHeader
+	DaemonID   string `json:"daemon_id,omitempty"`
+	SocketPath string `json:"socket_path,omitempty"`
+	Unit       string `json:"unit,omitempty"`
+	CgroupID   uint64 `json:"cgroup_id,omitempty"`
 }
 
 // StopNixDaemonRequest asks the helper to stop the session's Nix daemon.
@@ -168,6 +178,10 @@ type StopNixDaemonRequest struct {
 	HelperInstanceCredential string `json:"helper_instance_credential"`
 	SupervisorPID            int    `json:"supervisor_pid"`
 	DaemonID                 string `json:"daemon_id"`
+}
+
+func (r StopNixDaemonRequest) ids() (string, string) {
+	return strings.TrimSpace(r.RequestID), strings.TrimSpace(r.SessionID)
 }
 
 // Validate rejects malformed stop requests.
@@ -200,11 +214,7 @@ func (r StopNixDaemonRequest) Validate() error {
 
 // StopNixDaemonResponse reports whether the daemon and its cgroup are gone.
 type StopNixDaemonResponse struct {
-	ProtocolVersion int    `json:"protocol_version,omitempty"`
-	RequestID       string `json:"request_id,omitempty"`
-	SessionID       string `json:"session_id,omitempty"`
-	OK              bool   `json:"ok"`
-	Error           string `json:"error,omitempty"`
+	NixDaemonResponseHeader
 }
 
 // DecodeStartNixDaemonRequestJSON strictly decodes and validates a start request.

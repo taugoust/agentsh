@@ -88,3 +88,22 @@ func newNethelperNixDaemonExecCmd() *cobra.Command {
 		DurationVar(&opts.Timeout, "timeout", 30*time.Second, "How long to wait for the gate")
 	return cmd
 }
+
+// newNethelperNixDaemonCleanupCmd runs as ExecStopPost of a daemon's socket
+// unit and removes the per-session socket directory.
+func newNethelperNixDaemonCleanupCmd() *cobra.Command {
+	var socketDir, socket string
+	cmd := &cobra.Command{
+		Use:    "nix-daemon-cleanup",
+		Short:  "Remove a stopped session nix-daemon's socket directory",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return nethelper.RemoveNixDaemonSocketDir(socketDir, socket)
+		},
+	}
+	cmd.Flags().StringVar(&socketDir, "socket-dir", nethelper.DefaultNixDaemonSocketDir,
+		"Session nix daemon socket directory")
+	cmd.Flags().StringVar(&socket, "socket", "", "Session daemon socket path")
+	return cmd
+}

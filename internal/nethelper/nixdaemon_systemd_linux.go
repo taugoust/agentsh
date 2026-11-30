@@ -20,8 +20,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var osGetpid = os.Getpid
-
 // systemdNixDaemonUnits runs daemon units as transient systemd units. The
 // helper talks to systemd through its private root socket, so it needs no
 // extra capabilities and never creates cgroups or socket files itself.
@@ -75,6 +73,10 @@ func systemdRunArgs(spec nixDaemonUnitSpec) []string {
 		"--property=Delegate=no",
 		"--property=IPAddressDeny=any",
 		"--property=IPAddressAllow=localhost",
+	}
+	if len(spec.SocketStopPost) > 0 {
+		args = append(args,
+			"--socket-property=ExecStopPost=-"+strings.Join(spec.SocketStopPost, " "))
 	}
 	if spec.PartOf != "" {
 		args = append(args,
@@ -200,21 +202,27 @@ func parseSystemdProperties(out []byte) map[string]string {
 }
 
 // abstractNixDaemonGate releases a wrapper waiting on an abstract socket.
-type abstractNixDaemonGate struct{}
+type abstractNixDaemonGate struct {
+	// peerUID is the uid the wrapper must run as. Production uses 0.
+	peerUID uint32
+}
 
-func (abstractNixDaemonGate) Release(ctx context.Context, name string) error {
+func (g abstractNixDaemonGate) Release(
+	ctx context.Context,
+	name string,
+	mainPID int,
+	cgroupID uint64,
+) error {
 	deadline := time.Now().Add(15 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	var conn net.Conn
-	var err error
-	dialer := net.Dialer{}
+	var conn *net.UnixConn
 	for {
-		dialCtx, cancel := context.WithDeadline(ctx, deadline)
-		conn, err = dialer.DialContext(dialCtx, "unix", nixDaemonGateAddress(name))
-		cancel()
+		addr := &net.UnixAddr{Name: nixDaemonGateAddress(name), Net: "unix"}
+		c, err := net.DialUnix("unix", nil, addr)
 		if err == nil {
+			conn = c
 			break
 		}
 		// The wrapper may not be listening yet right after exec.
@@ -224,8 +232,14 @@ func (abstractNixDaemonGate) Release(ctx context.Context, name string) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	defer conn.Close()
+	// Abstract names are reachable by anyone on the host. Release only the
+	// unit's main process, the one whose cgroup was just gated.
+	cred := unixPeerCred(conn)
+	if cred == nil || int(cred.Pid) != mainPID || cred.Uid != g.peerUID {
+		return fmt.Errorf("nix daemon gate is not held by the unit's main process")
+	}
 	_ = conn.SetDeadline(deadline)
-	if _, err := conn.Write([]byte("release\n")); err != nil {
+	if _, err := fmt.Fprintf(conn, "release %d\n", cgroupID); err != nil {
 		return fmt.Errorf("write nix daemon gate: %w", err)
 	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
@@ -236,6 +250,18 @@ func (abstractNixDaemonGate) Release(ctx context.Context, name string) error {
 		return fmt.Errorf("nix daemon gate answered %q", strings.TrimSpace(line))
 	}
 	return nil
+}
+
+func unixPeerCred(conn *net.UnixConn) *unix.Ucred {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	var cred *unix.Ucred
+	_ = raw.Control(func(fd uintptr) {
+		cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	})
+	return cred
 }
 
 // NixDaemonExecOptions configures the wrapper that runs as the daemon unit's
@@ -249,17 +275,23 @@ type NixDaemonExecOptions struct {
 	Timeout       time.Duration
 	// PeerUID is the uid the gate accepts. Production uses 0.
 	PeerUID uint32
+	// OwnCgroupID returns the wrapper's cgroup id. Nil reads /proc/self/cgroup.
+	OwnCgroupID func() (uint64, error)
 }
 
 // WaitNixDaemonGate blocks until the helper that started the unit releases
-// the gate, which it does only after attaching the eBPF gate to this cgroup.
-// If the gate is not released in time, nix-daemon never runs.
+// the gate for this process's cgroup, which it does only after attaching the
+// eBPF gate to that cgroup. If the gate is not released in time, or names a
+// different cgroup, nix-daemon never runs.
 func WaitNixDaemonGate(opts NixDaemonExecOptions) error {
 	if err := validateID("gate", opts.Gate); err != nil {
 		return err
 	}
 	if opts.HelperPID <= 0 {
 		return fmt.Errorf("helper pid is required")
+	}
+	if opts.OwnCgroupID == nil {
+		opts.OwnCgroupID = ownCgroupID
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -298,14 +330,7 @@ func serveNixDaemonGateConn(
 	opts NixDaemonExecOptions,
 	deadline time.Time,
 ) (bool, error) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return false, nil
-	}
-	var cred *unix.Ucred
-	_ = raw.Control(func(fd uintptr) {
-		cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	})
+	cred := unixPeerCred(conn)
 	if cred == nil || cred.Uid != opts.PeerUID || int(cred.Pid) != opts.HelperPID {
 		// Anyone on the host can reach an abstract socket. Only the helper that
 		// started this unit may release it.
@@ -313,13 +338,37 @@ func serveNixDaemonGateConn(
 	}
 	_ = conn.SetDeadline(deadline)
 	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil || line != "release\n" {
+	if err != nil {
 		return false, nil
+	}
+	idText, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "release ")
+	if !ok {
+		return false, nil
+	}
+	gated, err := strconv.ParseUint(idText, 10, 64)
+	if err != nil || gated == 0 {
+		return false, nil
+	}
+	own, err := opts.OwnCgroupID()
+	if err != nil || own != gated {
+		// The helper gated another cgroup, for example the one of an earlier
+		// main process of this unit. This cgroup may have no policy entry.
+		_, _ = conn.Write([]byte("wrong-cgroup\n"))
+		return false, fmt.Errorf("nix daemon gate released for cgroup %d, not this cgroup", gated)
 	}
 	if _, err := conn.Write([]byte("ready\n")); err != nil {
 		return false, fmt.Errorf("acknowledge nix daemon gate: %w", err)
 	}
 	return true, nil
+}
+
+func ownCgroupID() (uint64, error) {
+	resolver := kernelCgroupResolver{}
+	path, err := resolver.CgroupPathForPID(os.Getpid())
+	if err != nil {
+		return 0, err
+	}
+	return resolver.CgroupID(path)
 }
 
 // ExecNixDaemon waits for the gate and then replaces the wrapper with
@@ -353,6 +402,38 @@ func ExecNixDaemon(opts NixDaemonExecOptions) error {
 	}
 	// nix is a multi-call binary that dispatches on argv[0].
 	return syscall.Exec(opts.NixDaemonPath, []string{"nix-daemon", "--daemon"}, env)
+}
+
+// RemoveNixDaemonSocketDir removes the per-session directory of a daemon
+// socket after systemd removed the socket. It only touches directories of the
+// fixed <socketDir>/<uid>/<session key>/socket layout and never recurses.
+func RemoveNixDaemonSocketDir(socketDir, socketPath string) error {
+	socketDir = filepath.Clean(strings.TrimSpace(socketDir))
+	socketPath = filepath.Clean(strings.TrimSpace(socketPath))
+	if !filepath.IsAbs(socketDir) || socketDir == "/" {
+		return fmt.Errorf("socket dir must be absolute and not /")
+	}
+	rel, err := filepath.Rel(socketDir, socketPath)
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) != 3 || parts[2] != "socket" {
+		return fmt.Errorf("%s is not a session nix daemon socket below %s", socketPath, socketDir)
+	}
+	if _, err := strconv.ParseUint(parts[0], 10, 32); err != nil {
+		return fmt.Errorf("%s has no uid component", socketPath)
+	}
+	if len(parts[1]) != 32 || strings.Trim(parts[1], "0123456789abcdef") != "" {
+		return fmt.Errorf("%s has no session key component", socketPath)
+	}
+	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(filepath.Dir(socketPath)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // ValidateTrustedExecutable accepts only an immutable, root-owned executable

@@ -32,6 +32,7 @@ func newNethelperCmd() *cobra.Command {
 	cmd.AddCommand(newNethelperReleaseCmd())
 	cmd.AddCommand(newNethelperCleanupPinsCmd())
 	cmd.AddCommand(newNethelperNixDaemonExecCmd())
+	cmd.AddCommand(newNethelperNixDaemonCleanupCmd())
 	return cmd
 }
 
