@@ -58,6 +58,20 @@ func getProcessGroupID(pid int) int {
 	return pgid
 }
 
+// commandExitCode reports a finished command's exit status the way a shell
+// does: a process ended by a signal reports 128+signo (143 for SIGTERM), the
+// same status the strict command-jail init reports for its child. os/exec
+// would report -1 and lose the signal.
+func commandExitCode(ps *os.ProcessState) int {
+	if ps == nil {
+		return -1
+	}
+	if status, ok := ps.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return ps.ExitCode()
+}
+
 func processExitEvidence(ps *os.ProcessState) (*int, string) {
 	if ps == nil {
 		return nil, ""

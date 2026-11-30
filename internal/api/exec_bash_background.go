@@ -31,13 +31,18 @@ func backgroundExecLaneID(requestID string) string {
 // advertised in session metadata and enforced by exec_bash.
 func (a *App) backgroundExecSupport(sess *session.Session) *types.SessionBackgroundExec {
 	if a == nil || a.cfg == nil {
-		return &types.SessionBackgroundExec{Reason: "supervisor configuration is unavailable"}
+		return &types.SessionBackgroundExec{
+			Reason: "supervisor configuration is unavailable",
+			Signal: true,
+		}
 	}
 	supported, reason := a.sessionSharedExecutionSupport(sess)
 	return &types.SessionBackgroundExec{
 		Supported:      supported,
 		MaxConcurrency: a.cfg.Sessions.BackgroundExec.Concurrency(),
 		Reason:         reason,
+		// Signal delivery works for any request_id-addressed exec_bash call.
+		Signal: true,
 	}
 }
 

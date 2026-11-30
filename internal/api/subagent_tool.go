@@ -1795,7 +1795,7 @@ func exitCode(err error) int {
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode()
+		return commandExitCode(exitErr.ProcessState)
 	}
 	return 1
 }
