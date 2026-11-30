@@ -69,7 +69,19 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 
 	engine := a.policyEngineFor(s)
 	limits := engine.Limits()
-	timeoutResolution := a.resolveParsedCommandTimeout(parsedTimeout, limits.CommandTimeout)
+	timeoutResolution := a.resolveParsedCommandTimeout(
+		parsedTimeout,
+		limits.CommandTimeout,
+		engine,
+	)
+	// Every approval for this command, including the policy approval below,
+	// draws from one allowance that the command timer later attaches to.
+	approvalAllowance, releaseApprovalAllowance := a.trackCommandApprovalAllowance(
+		id,
+		cmdID,
+		timeoutResolution.ApprovalExtension,
+	)
+	defer releaseApprovalAllowance()
 	s.SetCurrentCommandID(cmdID)
 	releaseOrigin := a.trackCommandOrigin(commandOrigin{
 		sessionID:  id,
@@ -98,7 +110,7 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 	compositionErrorCode := a.applySandboxCompositionSelection(s, &pre)
 	redirected, originalCmd, originalArgs := applyCommandRedirect(&req.Command, &req.Args, pre)
 	approvalErr := a.applyCommandApproval(
-		r.Context(),
+		withCommandApprovalAllowance(r.Context(), approvalAllowance),
 		id,
 		cmdID,
 		originalCmd,
@@ -321,7 +333,7 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 		exitCode, stdoutB, stderrB, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc, resources,
 			execErr =
 			runCommandWithResourcesStreamingEmitResolvedTimeout(
-				r.Context(),
+				withCommandApprovalAllowance(r.Context(), approvalAllowance),
 				s,
 				cmdID,
 				wrappedReq,

@@ -8,6 +8,7 @@ import (
 
 	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/commandtimeout"
+	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
@@ -27,9 +28,10 @@ const (
 type commandTimeoutControllerKey struct{}
 
 // commandTimeoutExtender serializes process completion, timer expiry, caller
-// cancellation, and approval extensions under one mutex. The first positive
-// extension fixes the cumulative extension cap; later extensions may not move
-// the deadline past that cap.
+// cancellation, and approval extensions under one mutex. When the command has
+// an approval allowance, the allowance fixes the cumulative extension cap.
+// Otherwise the first positive extension fixes it. Later extensions may not
+// move the deadline past that cap.
 type commandTimeoutExtender struct {
 	mu sync.Mutex
 
@@ -43,6 +45,7 @@ type commandTimeoutExtender struct {
 	maximumDeadline time.Time
 	terminal        commandTerminalState
 	stopped         bool
+	allowance       *commandApprovalAllowance
 }
 
 func withExtendableCommandTimeout(
@@ -70,16 +73,22 @@ func newCommandTimeoutExtender(
 	if deadline, ok := parent.Deadline(); ok {
 		extender.parentDeadline = deadline
 	}
+	now := time.Now()
 	if timeout > 0 {
-		extender.initialDeadline = time.Now().Add(timeout)
+		extender.initialDeadline = now.Add(timeout)
 		extender.deadline = extender.initialDeadline
 	}
 
 	// Hold the mutex until callbacks are installed. Even an unusually short
 	// timeout or an already-cancelled parent therefore sees complete state.
+	// Approvals that reach the extender through the shared allowance also wait
+	// here until the timer exists.
 	extender.mu.Lock()
+	if allowance := commandApprovalAllowanceFrom(parent); allowance != nil {
+		allowance.attach(extender, now)
+	}
 	if timeout > 0 {
-		extender.timer = time.AfterFunc(timeout, extender.expire)
+		extender.timer = time.AfterFunc(time.Until(extender.deadline), extender.expire)
 	}
 	extender.parentStop = context.AfterFunc(parent, extender.cancelFromParent)
 	extender.mu.Unlock()
@@ -246,6 +255,9 @@ func (e *commandTimeoutExtender) finishLocked(state commandTerminalState, cause 
 	}
 	e.stopped = true
 	e.terminal = state
+	if e.allowance != nil && !e.initialDeadline.IsZero() {
+		e.allowance.spend(e.deadline.Sub(e.initialDeadline))
+	}
 	if e.timer != nil {
 		// A false result means the callback has fired or is running. It still
 		// has to acquire mu and will observe stopped before doing any work.
@@ -325,31 +337,45 @@ func resolveCommandTimeout(
 	return resolveParsedCommandTimeout(requested, policyLimit), nil
 }
 
+// resolveParsedCommandTimeout resolves the command timeout and the approval
+// allowance from one policy engine snapshot. The allowance covers the longest
+// wait any approval for the command can have.
 func (a *App) resolveParsedCommandTimeout(
 	requested commandtimeout.ParsedRequest,
 	policyLimit time.Duration,
+	engine *policy.Engine,
 ) commandtimeout.Resolution {
 	resolution := resolveParsedCommandTimeout(requested, policyLimit)
-	resolution.Metadata.ApprovalExtensionMS = approvalExtensionMilliseconds(a.approvals)
+	resolution.ApprovalExtension = approvalExtension(a.approvals, engine)
+	resolution.Metadata.ApprovalExtensionMS = approvalExtensionMilliseconds(
+		resolution.ApprovalExtension,
+	)
 	return resolution
 }
 
 func (a *App) resolveCommandTimeout(
 	req types.ExecRequest,
 	policyLimit time.Duration,
+	engine *policy.Engine,
 ) (commandtimeout.Resolution, error) {
 	requested, err := parseCommandTimeout(req)
 	if err != nil {
 		return commandtimeout.Resolution{}, err
 	}
-	return a.resolveParsedCommandTimeout(requested, policyLimit), nil
+	return a.resolveParsedCommandTimeout(requested, policyLimit, engine), nil
 }
 
-func approvalExtensionMilliseconds(manager *approvals.Manager) int64 {
+// approvalExtension is the one approval allowance of a command: the longer of
+// the approval manager default and the longest approve rule timeout in the
+// policy. It is zero when approvals are disabled.
+func approvalExtension(manager *approvals.Manager, engine *policy.Engine) time.Duration {
 	if manager == nil {
 		return 0
 	}
-	allowance := manager.CommandTimeoutExtensionAllowance()
+	return max(manager.CommandTimeoutExtensionAllowance(), engine.LongestApprovalRuleTimeout(), 0)
+}
+
+func approvalExtensionMilliseconds(allowance time.Duration) int64 {
 	if allowance <= 0 {
 		return 0
 	}

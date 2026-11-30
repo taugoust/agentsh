@@ -40,10 +40,13 @@ func (a *App) sessionSnapshot(s *session.Session) types.Session {
 	if s == nil {
 		return types.Session{CommandTimeout: commandtimeout.SessionMetadata(0)}
 	}
-	limit := commandTimeoutPolicyLimit(a.policyEngineFor(s))
+	engine := a.policyEngineFor(s)
+	limit := commandTimeoutPolicyLimit(engine)
 	snapshot := s.Snapshot()
 	snapshot.CommandTimeout = commandtimeout.SessionMetadata(limit)
-	snapshot.CommandTimeout.ApprovalExtensionMS = approvalExtensionMilliseconds(a.approvals)
+	snapshot.CommandTimeout.ApprovalExtensionMS = approvalExtensionMilliseconds(
+		approvalExtension(a.approvals, engine),
+	)
 	return snapshot
 }
 

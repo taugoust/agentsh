@@ -2263,7 +2263,20 @@ func (a *App) execInSessionCoreWithOptions(
 	// whole command consistently, never just its metadata or one check.
 	engine := a.policyEngineFor(s)
 	limits := engine.Limits()
-	timeoutResolution := a.resolveParsedCommandTimeout(parsedTimeout, limits.CommandTimeout)
+	timeoutResolution := a.resolveParsedCommandTimeout(
+		parsedTimeout,
+		limits.CommandTimeout,
+		engine,
+	)
+	// Every approval for this command, including the policy approval below,
+	// draws from one allowance that the command timer later attaches to.
+	approvalAllowance, releaseApprovalAllowance := a.trackCommandApprovalAllowance(
+		id,
+		cmdID,
+		timeoutResolution.ApprovalExtension,
+	)
+	defer releaseApprovalAllowance()
+	ctx = withCommandApprovalAllowance(ctx, approvalAllowance)
 	if opts.evaluationTimeout > 0 {
 		var cancelEval context.CancelFunc
 		ctx, cancelEval = context.WithTimeout(ctx, opts.evaluationTimeout)

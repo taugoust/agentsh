@@ -23,7 +23,10 @@ type ParsedRequest struct {
 // and the public metadata describing how it was selected.
 type Resolution struct {
 	Duration time.Duration
-	Metadata types.CommandTimeout
+	// ApprovalExtension is the approval allowance enforced for the command.
+	// Metadata.ApprovalExtensionMS reports it rounded up.
+	ApprovalExtension time.Duration
+	Metadata          types.CommandTimeout
 }
 
 // CeilMilliseconds converts a duration to public millisecond metadata without

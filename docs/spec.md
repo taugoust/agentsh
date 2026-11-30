@@ -1460,15 +1460,20 @@ timeout strings and Pi `exec_bash.timeout_ms` values must be at least 1 ms.
 Values above a policy maximum are capped.
 
 A runtime approval may hold one command beyond its initial effective deadline,
-but the extension is cumulatively bounded. The first positive approval
-extension fixes the absolute maximum deadline at the initial deadline plus that
-single allowance (normally the configured `approvals.timeout`); later approval
-requests share the allowance and cannot accumulate more time. Session snapshots,
-Exec results, and stream start/done payloads report the bound as
-`approval_extension_ms` when approvals are enabled. Session snapshots also
-expose `command_timeout.default_ms`, optional `maximum_ms`, and source. Per-exec
-metadata exposes `requested_ms` (when supplied), `effective_ms`, and one source:
-`policy_default`, `explicit_request`, `policy_cap`, or `fallback`.
+but the extension is cumulatively bounded. Each command has one approval
+allowance: the longer of `approvals.timeout` and the longest `timeout` set on an
+approve rule in the effective policy. Each approval reserves its own wait from
+it. Every approval tied to the command draws from it, including seccomp exec and
+file approvals, network proxy and DNS approvals, FUSE approvals and policy
+approvals that run before the process starts. Time spent in approvals before the
+process starts is charged against the allowance, so the latest deadline is the
+effective timeout plus the allowance. Later approval requests cannot accumulate
+more time. Session snapshots, Exec results, and stream start/done payloads
+report the bound as `approval_extension_ms` when approvals are enabled. Session
+snapshots also expose `command_timeout.default_ms`, optional `maximum_ms`, and
+source. Per-exec metadata exposes `requested_ms` (when supplied),
+`effective_ms`, and one source: `policy_default`, `explicit_request`,
+`policy_cap`, or `fallback`.
 
 Pi's command transport deadline must include slack greater than the reported
 approval-extension allowance plus a cleanup/response margin. Setting transport
