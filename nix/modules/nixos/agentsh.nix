@@ -259,6 +259,7 @@ let
           default_timeout = cfg.sessions.subagents.defaultTimeout;
           max_exec_concurrency = cfg.sessions.subagents.maxExecConcurrency;
         };
+        background_exec.max_concurrency = cfg.sessions.backgroundExec.maxConcurrency;
         workspace_overlay = {
           enabled = cfg.sessions.workspaceOverlay.enable;
           base_dir = cfg.sessions.workspaceOverlay.baseDir;
@@ -486,6 +487,11 @@ in
           default = 1;
           description = "Aggregate cap for authenticated child exec_bash lanes. Strict Linux eBPF uses command-local proxies; unsupported persistent attribution backends remain exclusive.";
         };
+      };
+      backgroundExec.maxConcurrency = mkOption {
+        type = types.ints.between 1 16;
+        default = 4;
+        description = "Per-session cap for parent exec_bash background lanes. It counts only background lanes and is independent of the subagent lane cap.";
       };
       workspaceOverlay = {
         enable = mkOption {

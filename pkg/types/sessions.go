@@ -135,6 +135,18 @@ type Session struct {
 	EnvInherit         []string              `json:"env_inherit,omitempty"`
 	NetworkEnforcement *NetworkEnforcement   `json:"network_enforcement,omitempty"`
 	CommandTimeout     SessionCommandTimeout `json:"command_timeout"`
+	// ExecBashStream advertises exec_bash stream:true (NDJSON) support.
+	ExecBashStream bool `json:"exec_bash_stream,omitempty"`
+	// BackgroundExec advertises exec_bash background:true support.
+	BackgroundExec *SessionBackgroundExec `json:"background_exec,omitempty"`
+}
+
+// SessionBackgroundExec describes parent exec_bash background lanes for one
+// session. Reason explains why Supported is false.
+type SessionBackgroundExec struct {
+	Supported      bool   `json:"supported"`
+	MaxConcurrency int    `json:"max_concurrency"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 // MountInfo describes an active mount in a session.

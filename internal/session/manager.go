@@ -102,6 +102,14 @@ type Session struct {
 	workspaceActivities   int
 	workspaceFinalization WorkspaceFinalizationState
 
+	// Background leases are shared leases accounted separately from child
+	// lanes. execExclusiveDrains records whether the active exclusive lease
+	// required background lanes to drain; execDrainWaiters counts queued
+	// exclusive requests with that requirement. Guarded by execAdmissionMu.
+	execBackgroundActive int
+	execExclusiveDrains  bool
+	execDrainWaiters     int
+
 	// direnvEnv is server-owned sensitive state. It is merged into child
 	// commands but never copied into types.Session snapshots.
 	direnvEnv        map[string]string

@@ -41,6 +41,8 @@ sessions:
   subagents:
     default_timeout: "2h"
     max_exec_concurrency: 1
+  background_exec:
+    max_concurrency: 4
 
 # LLM Proxy configuration
 proxy:

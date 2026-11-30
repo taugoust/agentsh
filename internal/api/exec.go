@@ -62,6 +62,11 @@ type extraProcConfig struct {
 	// for trusted callers that requested a bounded remote overflow artifact.
 	outputArtifact *commandOutputArtifactCapture
 
+	// outputChunk observes each stdout ("stdout") or stderr ("stderr") write as
+	// it happens, independently of the bounded response capture. It may be
+	// called concurrently for the two streams.
+	outputChunk func(stream string, chunk []byte)
+
 	// Server-selected sensitive captures are bounded independently and are never
 	// persisted. Zero retains the normal response capture limit.
 	stdoutCaptureBytes int64
@@ -151,6 +156,26 @@ func watchProcessGroupCancellation(ctx context.Context, pid, pgid int) func() {
 		}
 	}()
 	return func() { close(done) }
+}
+
+// observeOutputChunk composes the artifact sink with the live output observer
+// for one stream. Neither sink can fail the command.
+func observeOutputChunk(
+	artifactChunk func([]byte) error,
+	extra *extraProcConfig,
+	stream string,
+) func([]byte) error {
+	if extra == nil || extra.outputChunk == nil {
+		return artifactChunk
+	}
+	observe := extra.outputChunk
+	return func(chunk []byte) error {
+		if artifactChunk != nil {
+			_ = artifactChunk(chunk)
+		}
+		observe(stream, chunk)
+		return nil
+	}
 }
 
 func waitForPipeDrain(wg *sync.WaitGroup, readers ...*os.File) {
@@ -353,6 +378,14 @@ func runCommandWithResourcesResolvedTimeout(
 			_ = extra.outputArtifact.Append(out)
 			_ = extra.outputArtifact.Append(errOut)
 		}
+		if extra != nil && extra.outputChunk != nil {
+			if len(out) > 0 {
+				extra.outputChunk("stdout", out)
+			}
+			if len(errOut) > 0 {
+				extra.outputChunk("stderr", errOut)
+			}
+		}
 		return code, out, errOut, int64(
 				len(out),
 			), int64(
@@ -496,8 +529,8 @@ func runCommandWithResourcesResolvedTimeout(
 	if extra != nil && extra.stderrCaptureBytes > 0 {
 		stderrLimit = extra.stderrCaptureBytes
 	}
-	stdoutW := newCaptureWriter(stdoutLimit, artifactChunk)
-	stderrW := newCaptureWriter(stderrLimit, artifactChunk)
+	stdoutW := newCaptureWriter(stdoutLimit, observeOutputChunk(artifactChunk, extra, "stdout"))
+	stderrW := newCaptureWriter(stderrLimit, observeOutputChunk(artifactChunk, extra, "stderr"))
 
 	// For ptrace mode, use explicit pipes so we can drain them independently
 	// of cmd.Wait() (which we skip to avoid the Wait4 race). For non-ptrace,

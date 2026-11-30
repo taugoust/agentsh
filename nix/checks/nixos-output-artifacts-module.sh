@@ -11,6 +11,7 @@ custom=$4
 yq -e '.sessions.output_artifacts.max_bytes == 16777216' "$default"
 yq -e '.sessions.subagents.default_timeout == "2h"' "$default"
 yq -e '.sessions.subagents.max_exec_concurrency == 1' "$default"
+yq -e '.sessions.background_exec.max_concurrency == 4' "$default"
 yq -e '.sessions.default_idle_timeout == "9h"' "$default"
 yq -e '.sandbox.composition.bubblewrap.enabled == false' "$default"
 yq -e '.sandbox.composition.bubblewrap.scratch_root == "/agentsh-composition-scratch"' "$default"

@@ -61,11 +61,22 @@ func (e *ExecutionQueueError) Unwrap() error {
 // ExecutionAdmission selects either the exclusive legacy/root path or one
 // authenticated child lane. SharedLimit is an aggregate session cap; LaneID is
 // also a serialization key, so one child can never run two commands at once.
+//
+// Background selects a shared lease that is counted only against other
+// background leases (SharedLimit is then the background cap). Background
+// leases neither consume nor wait for child-lane capacity, and child lanes
+// never wait for them. IgnoreBackground lets an exclusive request run while
+// background leases are active; exclusive requests without it keep the
+// historical contract and wait for every shared and background lease to drain.
+// Callers may set IgnoreBackground only when the session's enforcement
+// backends attribute shared leases through their own CommandRuntime.
 type ExecutionAdmission struct {
-	CommandID   string
-	LaneID      string
-	Shared      bool
-	SharedLimit int
+	CommandID        string
+	LaneID           string
+	Shared           bool
+	SharedLimit      int
+	Background       bool
+	IgnoreBackground bool
 }
 
 // CommandRuntimeState is the command-local state consumed by execution
@@ -246,13 +257,17 @@ func (r *CommandRuntime) InjectTraceContext(fields map[string]any) {
 type ExecutionLease struct {
 	once sync.Once
 
-	session *Session
-	shared  bool
-	laneID  string
-	state   *CommandRuntime
+	session    *Session
+	shared     bool
+	background bool
+	laneID     string
+	state      *CommandRuntime
 }
 
 func (l *ExecutionLease) Shared() bool { return l != nil && l.shared }
+
+// Background reports whether the lease occupies a background lane.
+func (l *ExecutionLease) Background() bool { return l != nil && l.background }
 
 func (l *ExecutionLease) Runtime() *CommandRuntime {
 	if l == nil {
@@ -305,9 +320,20 @@ func (s *Session) canAdmitExecutionLocked(req ExecutionAdmission) bool {
 		return false
 	}
 	if !req.Shared {
-		return !s.execExclusiveActive && s.execSharedActive == 0
+		if s.execExclusiveActive || s.execSharedActive != 0 {
+			return false
+		}
+		return req.IgnoreBackground || s.execBackgroundActive == 0
 	}
-	if s.execExclusiveActive || s.execExclusiveWaiters != 0 ||
+	if req.Background {
+		// Only exclusive work that must observe a fully quiescent session
+		// blocks background admission; foreground exclusive commands that
+		// overlap background lanes and child lanes do not.
+		if (s.execExclusiveActive && s.execExclusiveDrains) || s.execDrainWaiters != 0 ||
+			s.execBackgroundActive >= req.SharedLimit {
+			return false
+		}
+	} else if s.execExclusiveActive || s.execExclusiveWaiters != 0 ||
 		s.execSharedActive >= req.SharedLimit {
 		return false
 	}
@@ -316,7 +342,8 @@ func (s *Session) canAdmitExecutionLocked(req ExecutionAdmission) bool {
 }
 
 // AcquireExecution is the context-aware admission primitive for all session
-// commands. Exclusive requests wait for every child lane to drain. Shared
+// commands. Exclusive requests wait for every child lane (and, unless
+// IgnoreBackground is set, every background lane) to drain. Shared
 // requests require a non-empty authenticated lane and are bounded both per lane
 // and by SharedLimit. Waiting cancellation is typed and can never acquire later.
 func (s *Session) AcquireExecution(
@@ -333,6 +360,8 @@ func (s *Session) AcquireExecution(
 		if req.SharedLimit <= 0 {
 			return nil, fmt.Errorf("shared execution aggregate limit must be positive")
 		}
+	} else if req.Background {
+		return nil, fmt.Errorf("background execution requires a shared lane")
 	}
 
 	s.execAdmissionMu.Lock()
@@ -344,6 +373,10 @@ func (s *Session) AcquireExecution(
 	}
 	exclusiveWaiting := !req.Shared
 	sharedWaiting := req.Shared
+	drainWaiting := exclusiveWaiting && !req.IgnoreBackground
+	if drainWaiting {
+		s.execDrainWaiters++
+	}
 	if exclusiveWaiting {
 		s.execExclusiveWaiters++
 		// Stop newly arriving shared work from extending the drain indefinitely.
@@ -358,6 +391,10 @@ func (s *Session) AcquireExecution(
 			return
 		}
 		s.execAdmissionMu.Lock()
+		if drainWaiting {
+			s.execDrainWaiters--
+			drainWaiting = false
+		}
 		switch {
 		case exclusiveWaiting:
 			s.execExclusiveWaiters--
@@ -392,6 +429,10 @@ func (s *Session) AcquireExecution(
 			return nil, executionQueueError(ctx)
 		}
 		if s.canAdmitExecutionLocked(req) {
+			if drainWaiting {
+				s.execDrainWaiters--
+				drainWaiting = false
+			}
 			if exclusiveWaiting {
 				s.execExclusiveWaiters--
 				exclusiveWaiting = false
@@ -401,16 +442,22 @@ func (s *Session) AcquireExecution(
 			}
 			state := newCommandRuntime(req.CommandID)
 			lease := &ExecutionLease{
-				session: s,
-				shared:  req.Shared,
-				laneID:  req.LaneID,
-				state:   state,
+				session:    s,
+				shared:     req.Shared,
+				background: req.Background,
+				laneID:     req.LaneID,
+				state:      state,
 			}
-			if req.Shared {
+			switch {
+			case req.Background:
+				s.execBackgroundActive++
+				s.execActiveLanes[req.LaneID] = struct{}{}
+			case req.Shared:
 				s.execSharedActive++
 				s.execActiveLanes[req.LaneID] = struct{}{}
-			} else {
+			default:
 				s.execExclusiveActive = true
+				s.execExclusiveDrains = !req.IgnoreBackground
 			}
 			s.execActiveCount++
 			if req.CommandID != "" {
@@ -449,12 +496,16 @@ func (s *Session) releaseExecution(lease *ExecutionLease) {
 	if lease.shared {
 		if _, active := s.execActiveLanes[lease.laneID]; active {
 			delete(s.execActiveLanes, lease.laneID)
-			if s.execSharedActive > 0 {
+			switch {
+			case lease.background && s.execBackgroundActive > 0:
+				s.execBackgroundActive--
+			case !lease.background && s.execSharedActive > 0:
 				s.execSharedActive--
 			}
 		}
 	} else {
 		s.execExclusiveActive = false
+		s.execExclusiveDrains = false
 	}
 	if lease.state != nil {
 		commandID := lease.state.CurrentCommandID()
@@ -676,6 +727,17 @@ func (s *Session) ActiveExecutionCount() int {
 	s.execAdmissionMu.Lock()
 	defer s.execAdmissionMu.Unlock()
 	return s.execActiveCount
+}
+
+// ActiveBackgroundExecutionCount returns the number of admitted background
+// leases.
+func (s *Session) ActiveBackgroundExecutionCount() int {
+	if s == nil {
+		return 0
+	}
+	s.execAdmissionMu.Lock()
+	defer s.execAdmissionMu.Unlock()
+	return s.execBackgroundActive
 }
 
 // ExecutionQueueDepth returns the number of exclusive and shared requests

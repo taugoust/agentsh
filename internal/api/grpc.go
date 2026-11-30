@@ -976,6 +976,7 @@ func (s *grpcServer) DestroySession(
 			)
 		}
 	}
+	s.app.terminateBackgroundExecs(id, backgroundExecTerminationWait)
 	if err := sess.UnmountWorkspace(); err != nil {
 		return nil, status.Error(
 			codes.Internal,

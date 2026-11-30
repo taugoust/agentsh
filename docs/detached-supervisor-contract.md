@@ -253,9 +253,14 @@ Request:
   "stdin": "optional stdin",
   "env": {"KEY": "value"},
   "include_events": "summary",
+  "request_id": "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d",
+  "stream": false,
+  "background": false,
   "actor": {"kind": "parent", "label": "top-level pi"}
 }
 ```
+
+`request_id` is optional for foreground calls and must be a canonical UUID. While the call is active, `POST /api/v1/sessions/{id}/tools/exec_bash/{request_id}/cancel` cancels it and kills the command's whole process group. Closing the HTTP connection does the same.
 
 Response result:
 
@@ -283,7 +288,7 @@ Implementation notes:
 
 - Runs via the existing session exec path as `bash -c <command>`.
 - Parent requests are exclusive and parallel calls therefore queue. Queue admission is bounded to 30 seconds by default; `queue_timeout_ms` may select a shorter positive bound. Expiry returns HTTP 408 with `E_QUEUE_TIMEOUT` and never starts the command.
-- The REST endpoint returns buffered stdout/stderr; it does not stream chunks yet.
+- Without `stream`, the endpoint returns buffered stdout/stderr. See [Streaming](#exec_bash-streaming) and [Background lanes](#exec_bash-background-lanes).
 - Uses the session worktree and existing command policy/precheck machinery.
 - Runtime supervision is only as strong as the reported evidence. Strict detached eBPF uses the cgroup/helper setup barrier but startup refuses until all readiness prerequisites are proven; non-strict unsupported features degrade explicitly. Transparent networking and FUSE/overlay remain disabled.
 - `actor` is copied into command approval/audit metadata where the existing exec path carries request metadata.
@@ -291,6 +296,45 @@ Implementation notes:
 - Pi's command transport slack must be greater than `approval_extension_ms` plus a cleanup/response margin. The transport deadline must not expire while AgentSH is killing descendants, persisting terminal state, and returning the response.
 - AgentSH-owned child Pi processes receive a supervisor-minted `AGENTSH_CHILD_CAPABILITY`. Their extension sends it only as `X-AgentSH-Child-Capability` on `exec_bash` over the supervisor Unix socket. The credential is bound to the session, subagent ID, exact peer PID, stable process identity where supported, and child lifetime; it is scrubbed from executed command environments.
 - Each authenticated child is one serialized execution lane. Different child lanes may overlap up to `sessions.subagents.max_exec_concurrency`. The fail-closed default is `1`. Parent/root requests and unsupported transports remain exclusive. Strict Linux eBPF execution gives every overlapping command an immutable-attribution proxy listener and permits only that exact endpoint in its command cgroup. Persistent FUSE, ptrace/ESF, netns, and non-strict transparent-interception paths remain serialized.
+
+#### `exec_bash` streaming
+
+`"stream": true` returns `Content-Type: application/x-ndjson` with one JSON object per line. Streaming uses the same execution path as the buffered response, so policy, approvals, the per-command approval allowance, command timeout policy, output artifacts and supervisor readiness checks are unchanged.
+
+```json
+{"event":"start","session_id":"session-...","command_id":"cmd-...","request_id":"...","background":false,"command_timeout":{"effective_ms":120000,"source":"explicit_request"}}
+{"event":"stdout","command_id":"cmd-...","request_id":"...","data":"partial output"}
+{"event":"stderr","command_id":"cmd-...","request_id":"...","data":"warning"}
+{"event":"done","ok":true,"status":200,"result":{"...":"same result as the buffered response"},"error":""}
+```
+
+- The response switches to NDJSON only once the command was admitted, passed policy and approvals and started (or wrote output). Refusals before that point keep the ordinary buffered status and JSON body: validation errors, queue timeouts, policy and approval denials, supervisor-not-ready, strict network or pre-exec boundary refusals, and background refusals.
+- `start` is always the first line and precedes any output. `stdout` and `stderr` carry raw chunks in production order per stream; invalid UTF-8 is replaced. `request_id` is present when the request had one.
+- `done` is always the last line. `result` is exactly the buffered `result` object, including the bounded `stdout`/`stderr` capture, `outcome`, `termination_reason` and output artifact fields. `ok` and `status` are what the buffered response would have used for `ok` and the HTTP status; `error` is empty when `ok` is true.
+- If writing a line fails, the command is cancelled like a client disconnect.
+
+#### `exec_bash` background lanes
+
+`"background": true` runs the command on its own background lane so long builds do not block foreground work. It is available only to the parent agent and requires `request_id`; the lane is `background:<request_id>`. It can be combined with `stream`.
+
+- Background lanes are capped per session by `sessions.background_exec.max_concurrency` (default `4`, range 1-16). The cap counts only background lanes: background commands neither use nor wait for `sessions.subagents.max_exec_concurrency`, and child lanes are never limited by background lanes. Over the cap, the request queues and `queue_timeout_ms` applies.
+- While background lanes run, foreground parent `exec_bash`, `refresh_direnv` and child `exec_bash` (shared or serialized) are admitted without waiting for them. Foreground commands still serialize with each other and with child lanes as before. Exclusive operations that need a quiescent session (network enforcement preflight, nethelper rebind, PTY, the generic `exec`/`exec/stream` endpoints, gRPC exec and `wrap`) still wait for background lanes to drain, and block new background admission while they wait.
+- Background lanes require the same session gate as shared child lanes: Linux, no ptrace tracer, FUSE off, no session network namespace, and either strict network enforcement with an exact loopback session proxy, or no transparent interception, session proxy, cgroups, network monitoring or eBPF. Each background command is attributed through its own command runtime (and, in strict mode, its own command-local proxy), so foreground commands keep the session-level attribution.
+- When the gate does not hold, the request fails before dispatch with HTTP 409, `code: "background_exec_unsupported"`, `result.outcome.code: "E_BACKGROUND_EXEC_UNSUPPORTED"`, `result.command_started: false` and a `reason`. Child-capability callers get HTTP 403 `code: "background_exec_forbidden"`. A missing `request_id` is HTTP 400.
+- Cancel a background command with its `request_id` cancel endpoint or by closing the connection; both kill its process group. Destroying the session kills running background commands before the workspace is torn down (waiting a few seconds for cleanup), as does supervisor shutdown and session expiry. Workspace finalization (accept/reject/seal) refuses with "workspace has active or queued writers" while a background command runs; cancel it first.
+
+#### Session metadata
+
+Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support so clients can refuse on supervisors without it:
+
+```json
+{
+  "exec_bash_stream": true,
+  "background_exec": {"supported": true, "max_concurrency": 4}
+}
+```
+
+`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit both fields.
 
 ### `read_file`
 

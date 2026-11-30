@@ -126,7 +126,7 @@ type App struct {
 	subagentCancellations  map[string]subagentCancellationEntry
 
 	execCancellationMu sync.Mutex
-	execCancellations  map[string]context.CancelFunc
+	execCancellations  map[string]*execCancellationEntry
 
 	childCapabilityMu sync.Mutex
 	childCapabilities map[[32]byte]*childCapabilityRecord
@@ -458,6 +458,7 @@ func (a *App) BeginShutdown() {
 	a.lifecycleMu.Unlock()
 	cancel(errSubagentSupervisorShutdown)
 	a.revokeAllChildCapabilities(errChildCapabilitySupervisorStopped)
+	a.cancelBackgroundExecs("")
 }
 
 // Close releases resources held by the app (e.g., ptrace tracer).
@@ -1437,6 +1438,9 @@ func (a *App) destroySession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Background commands outlive their foreground callers by design; kill their
+	// process groups before the workspace they run in is removed.
+	a.terminateBackgroundExecs(id, backgroundExecTerminationWait)
 	if err := s.UnmountWorkspace(); err != nil {
 		writeJSON(
 			w,

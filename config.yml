@@ -160,6 +160,11 @@ sessions:
     # Fail-closed default. Raise to allow authenticated sibling child lanes on
     # supported runtimes, including strict Linux eBPF command-local proxy gates.
     max_exec_concurrency: 1
+
+  # Parent exec_bash background lanes (background: true). The cap counts only
+  # background lanes per session and is independent of subagent lanes.
+  background_exec:
+    max_concurrency: 4
   
   # Session metadata retention after termination
   metadata_retention: "24h"
