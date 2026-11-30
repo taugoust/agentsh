@@ -1,6 +1,9 @@
 package session
 
 import (
+	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,7 +131,7 @@ func TestNetworkReadiness_PruneKeepsRunningCommands(t *testing.T) {
 	defer lease.Release()
 	sess.SetNetworkEnforcement(activeCommandReport("cmd-bg"))
 	sess.SetNetworkEnforcement(activeCommandReport("cmd-ended"))
-	removed := sess.PruneNetworkAttachments(sess.CommandActive)
+	removed := sess.PruneInactiveNetworkAttachments()
 	if len(removed) != 1 || removed[0] != "cmd-ended" {
 		t.Fatalf("pruned = %v, want [cmd-ended]", removed)
 	}
@@ -154,5 +157,47 @@ func TestNetworkReadiness_DerivedWriteKeepsEpochWhenStatusUnchanged(t *testing.T
 		epoch,
 	); !ok {
 		t.Fatal("restore after an unchanged derived write was rejected")
+	}
+}
+
+// Pruning runs while background lanes are admitted and released. Admission
+// takes execAdmissionMu then mu; pruning must never hold mu while asking
+// admission, or the two deadlock.
+func TestNetworkReadiness_PruneDoesNotDeadlockWithLeaseRelease(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	const rounds = 2000
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				id := fmt.Sprintf("cmd-%d", i)
+				lease, err := sess.AcquireExecution(
+					context.Background(),
+					backgroundAdmission(id, id, 4),
+				)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				sess.SetNetworkEnforcement(activeCommandReport(id))
+				lease.Release()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				sess.PruneInactiveNetworkAttachments()
+			}
+		}()
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("pruning deadlocked with execution lease release")
 	}
 }

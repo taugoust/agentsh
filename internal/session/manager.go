@@ -358,18 +358,25 @@ func (s *Session) NetworkAttachments() []*types.NetworkAttachmentEvidence {
 	return out
 }
 
-// PruneNetworkAttachments removes every command entry for which keep returns
-// false and returns the removed command IDs. Preflight uses it to forget
-// evidence of commands that are no longer running.
-func (s *Session) PruneNetworkAttachments(keep func(commandID string) bool) []string {
-	if s == nil || keep == nil {
+// PruneInactiveNetworkAttachments removes the entries of commands that no
+// longer hold an execution lease and returns their command IDs. Preflight uses
+// it to forget evidence of commands that are no longer running.
+//
+// The active command IDs are snapshotted under execAdmissionMu before mu is
+// taken: admission and release take execAdmissionMu then mu, so holding mu
+// while asking admission would invert the lock order and deadlock. A command
+// admitted after the snapshot has no entry to prune yet as long as the caller
+// excludes attachment recording, which the API does with its swap lock.
+func (s *Session) PruneInactiveNetworkAttachments() []string {
+	if s == nil {
 		return nil
 	}
+	active := s.ActiveCommandIDs()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var removed []string
 	for commandID := range s.networkCommandEnforcement {
-		if !keep(commandID) {
+		if _, running := active[commandID]; !running {
 			removed = append(removed, commandID)
 		}
 	}

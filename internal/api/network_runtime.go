@@ -1406,7 +1406,7 @@ func (a *App) invalidateNetworkReadiness(
 		return 0
 	}
 	a.nethelperSwapMu.Lock()
-	sess.PruneNetworkAttachments(sess.CommandActive)
+	sess.PruneInactiveNetworkAttachments()
 	epoch := sess.ReplaceNetworkReadiness(report)
 	a.nethelperSwapMu.Unlock()
 	if a.networkPreflightInvalidatedForTest != nil {

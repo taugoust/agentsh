@@ -811,6 +811,21 @@ func (s *Session) CommandActive(commandID string) bool {
 	return active
 }
 
+// ActiveCommandIDs returns a snapshot of the command IDs that hold an
+// admitted execution lease.
+func (s *Session) ActiveCommandIDs() map[string]struct{} {
+	if s == nil {
+		return nil
+	}
+	s.execAdmissionMu.Lock()
+	defer s.execAdmissionMu.Unlock()
+	ids := make(map[string]struct{}, len(s.execActiveCommands))
+	for commandID := range s.execActiveCommands {
+		ids[commandID] = struct{}{}
+	}
+	return ids
+}
+
 // ActiveBackgroundExecutionCount returns the number of admitted background
 // leases.
 func (s *Session) ActiveBackgroundExecutionCount() int {
