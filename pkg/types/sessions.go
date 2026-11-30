@@ -139,6 +139,14 @@ type Session struct {
 	ExecBashStream bool `json:"exec_bash_stream,omitempty"`
 	// BackgroundExec advertises exec_bash background:true support.
 	BackgroundExec *SessionBackgroundExec `json:"background_exec,omitempty"`
+	// ReadFile advertises optional read_file tool features.
+	ReadFile *SessionReadFile `json:"read_file,omitempty"`
+}
+
+// SessionReadFile describes optional read_file tool features. ByteRange
+// advertises the byte_offset raw byte-range mode.
+type SessionReadFile struct {
+	ByteRange bool `json:"byte_range"`
 }
 
 // SessionBackgroundExec describes parent exec_bash background lanes for one

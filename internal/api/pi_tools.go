@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -62,6 +63,9 @@ type fileToolRequest struct {
 	OldText    string      `json:"oldText,omitempty"`
 	NewText    string      `json:"newText,omitempty"`
 	Actor      piToolActor `json:"actor,omitempty"`
+
+	// ByteOffset selects read_file byte-range mode when present.
+	ByteOffset *int64 `json:"byte_offset,omitempty"`
 }
 
 type toolResponse struct {
@@ -582,6 +586,20 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 	if ok := decodeJSON(w, r, &req, "invalid json"); !ok {
 		return
 	}
+	if req.ByteOffset != nil {
+		if *req.ByteOffset < 0 {
+			writeToolError(w, http.StatusBadRequest, "byte_offset must not be negative")
+			return
+		}
+		if req.Offset != 0 || req.Limit != 0 {
+			writeToolError(
+				w,
+				http.StatusBadRequest,
+				"byte_offset cannot be combined with offset or limit",
+			)
+			return
+		}
+	}
 	s, rp, code, err := a.resolveToolFileRequest(
 		r.Context(),
 		id,
@@ -628,6 +646,15 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if req.ByteOffset != nil {
+		result, status, err := readFileByteRange(f, rp, *req.ByteOffset, maxBytes)
+		if err != nil {
+			writeToolDomainError(w, status, "", err.Error(), rp.Virtual, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, toolResponse{OK: true, Result: result})
+		return
+	}
 	window, err := readTextLineWindow(f, req.Offset, req.Limit, maxBytes)
 	if err != nil {
 		writeToolDomainError(
@@ -661,6 +688,54 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		result["content"] = base64.StdEncoding.EncodeToString(window.Content)
 	}
 	writeJSON(w, http.StatusOK, toolResponse{OK: true, Result: result})
+}
+
+// readFileByteRange reads up to maxBytes raw bytes at offset from an already
+// opened and policy-checked file. Device and inode come from the open fd so a
+// tailing caller can detect rotation; size lets it detect truncation.
+func readFileByteRange(
+	f *os.File,
+	rp resolvedToolPath,
+	offset, maxBytes int64,
+) (map[string]any, int, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, http.StatusBadRequest, errors.New("byte_offset requires a regular file")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, http.StatusInternalServerError, errors.New("file identity unavailable")
+	}
+	size := info.Size()
+	var content []byte
+	eof := true
+	if offset < size {
+		// Read only what the stat snapshot holds so size, eof and
+		// next_byte_offset describe the same view of a growing file.
+		buf := make([]byte, min(maxBytes, size-offset))
+		n, readErr := f.ReadAt(buf, offset)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, http.StatusInternalServerError, readErr
+		}
+		content = buf[:n]
+		eof = errors.Is(readErr, io.EOF) || offset+int64(n) >= size
+	}
+	return map[string]any{
+		"path":             rp.Virtual,
+		"real_path":        rp.Real,
+		"size":             size,
+		"byte_offset":      offset,
+		"next_byte_offset": offset + int64(len(content)),
+		"eof":              eof,
+		"device":           uint64(stat.Dev),
+		"inode":            stat.Ino,
+		"max_bytes":        maxBytes,
+		"encoding":         "base64",
+		"content":          base64.StdEncoding.EncodeToString(content),
+	}, http.StatusOK, nil
 }
 
 func (a *App) writeFileTool(w http.ResponseWriter, r *http.Request) {

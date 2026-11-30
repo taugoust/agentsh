@@ -333,11 +333,12 @@ Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support 
 ```json
 {
   "exec_bash_stream": true,
-  "background_exec": {"supported": true, "max_concurrency": 4, "signal": true}
+  "background_exec": {"supported": true, "max_concurrency": 4, "signal": true},
+  "read_file": {"byte_range": true}
 }
 ```
 
-`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit both fields.
+`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit both fields. `background_exec.signal` advertises the `exec_bash` signal operation and `read_file.byte_range` the `read_file` `byte_offset` mode; older supervisors omit them.
 
 ### `read_file`
 
@@ -366,6 +367,28 @@ Response result:
 ```
 
 If the bytes are not valid UTF-8, `encoding` is `base64` and `content` is base64 text. The default read limit is 1 MiB; the hard cap is 4 MiB.
+
+#### Byte-range reads
+
+A request with `byte_offset` (a non-negative integer) selects byte-range mode, for example to tail a log. It reads up to `max_bytes` raw bytes starting at `byte_offset`, after the same path resolution, file policy and approval checks as a normal read. `offset` and `limit` cannot be combined with it (HTTP 400), and the path must be a regular file.
+
+```json
+{
+  "path": "/workspace/app.log",
+  "real_path": "/.../app.log",
+  "size": 10,
+  "byte_offset": 2,
+  "next_byte_offset": 6,
+  "eof": false,
+  "device": 2049,
+  "inode": 1234567,
+  "max_bytes": 4,
+  "encoding": "base64",
+  "content": "MjM0NQ=="
+}
+```
+
+`content` is always base64. `size`, `device` and `inode` come from the opened file, so a change of `inode` or `device` shows that the path was rotated. When `byte_offset` is beyond `size`, `content` is empty, `eof` is true and `next_byte_offset` equals `byte_offset`; a `size` smaller than the caller's offset shows that the file was truncated.
 
 ### `write_file`
 
