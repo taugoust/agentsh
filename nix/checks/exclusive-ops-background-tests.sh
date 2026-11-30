@@ -28,5 +28,5 @@ run() {
 }
 
 run ./internal/session '^Test(ExecutionLanes_(BlockNewBackground|IgnoreBackgroundDoesNotBlock|BusyIgnoringBackground)|NetworkReadiness_)'
-run ./internal/api '^(TestBackgroundExclusiveOps_|TestCommandJail|TestAutomaticCompositionMasks|TestNethelperRebind|TestRebindSerializes|TestFailedCandidateCleanup|TestHelperDisappearance|TestCancelledQueuedNethelperRebind|TestChildExecutionLanes_Strict)'
+run ./internal/api '^(TestBackgroundExclusiveOps_|TestCommandJail|TestAutomaticCompositionMasks|TestNethelperRebind|TestRebindSerializes|TestFailedCandidateCleanup|TestHelperDisappearance|TestCancelledQueuedNethelperRebind|TestChildExecutionLanes_Strict|TestDefaultWrapCgroupSetup_)'
 run ./internal/ocsf '^TestExhaustiveness_AllEventTypesRegistered$'

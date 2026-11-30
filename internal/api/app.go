@@ -1691,9 +1691,8 @@ func (a *App) enterStrictNetworkSetup(
 	}
 	if !ok {
 		release()
-		return nil, markPreExecEnforcementError(
-			"E_NETWORK_ENFORCEMENT_NOT_READY",
-			fmt.Errorf("strict session is unavailable during pre-exec enforcement"),
+		return nil, networkNotReadyRefusal(
+			"the strict session is unavailable during pre-exec enforcement",
 		)
 	}
 	if jail == nil || *jail != a.nethelperBinding.identity() {
