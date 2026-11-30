@@ -520,6 +520,7 @@ func buildCommandJailConfig(
 		nethelperSocket,
 		compositionScratchRoot,
 		nixDaemonSocketDir,
+		strings.TrimSpace(recoveryTokenFile) != "",
 		existingPlainDirectory,
 	); ok {
 		jail.HideDirectoryTrees = append(jail.HideDirectoryTrees, tree)
@@ -609,36 +610,54 @@ func buildCommandJailConfig(
 	return jail
 }
 
-// nethelperRuntimeRootTree hides the per-UID ephemeral nethelper runtime root
-// that contains the helper socket. A rebind bootstraps a new lease below the
-// same root whose instance credential is owned by the command UID, so a jail
-// that hid only the current lease's controls would expose the next lease's
-// credential to a command that outlives the rebind. Only what jailed commands
-// use stays reachable: the current lease's composition runtime and a session
-// nix daemon socket directory configured below the root (the default socket
-// directory, /nix/var/nix/agentsh, is outside it).
+// nethelperRuntimeRootTree hides the per-UID ephemeral nethelper runtime root.
+// A rebind bootstraps a new lease below that root whose instance credential is
+// owned by the command UID, so a jail that hid only the current lease's
+// controls (or, for a persistent or legacy helper, only the socket directory)
+// would expose the next lease's credential to a command that outlives the
+// rebind. The root is hidden when the current helper is ephemeral, and also
+// for any helper when a rebind is possible (a recovery token is configured):
+// then the root, or /run/agentsh/nethelper if the root does not exist yet, is
+// hidden so a root created by a later bootstrap stays invisible. Only what
+// jailed commands use stays reachable: the current lease's composition runtime
+// and a session nix daemon socket directory configured below the hidden root
+// (the default socket directory, /nix/var/nix/agentsh, is outside it).
 func nethelperRuntimeRootTree(
 	nethelperSocket, compositionScratchRoot, nixDaemonSocketDir string,
+	rebindPossible bool,
 	dirExists func(string) bool,
 ) (commandJailDirectoryTree, bool) {
-	uidRoot, ok := nethelper.EphemeralUIDRuntimeRootForPath(nethelperSocket)
+	root, ok := nethelper.EphemeralUIDRuntimeRootForPath(nethelperSocket)
 	if !ok {
-		return commandJailDirectoryTree{}, false
+		if !rebindPossible || dirExists == nil {
+			return commandJailDirectoryTree{}, false
+		}
+		uidRoot := nethelper.EphemeralUIDRuntimeRoot(uint32(os.Getuid()))
+		switch {
+		case dirExists(uidRoot):
+			root = uidRoot
+		case dirExists(nethelper.EphemeralRuntimeBase):
+			root = nethelper.EphemeralRuntimeBase
+		default:
+			// Nothing to mount over; a later bootstrap creates the base
+			// directory itself, which no jail can hide in advance.
+			return commandJailDirectoryTree{}, false
+		}
 	}
 	var preserve []string
-	if root := strings.TrimSpace(compositionScratchRoot); filepath.IsAbs(root) &&
-		pathWithinRoot(root, uidRoot) {
-		preserve = append(preserve, filepath.Clean(root))
+	if dir := strings.TrimSpace(compositionScratchRoot); filepath.IsAbs(dir) &&
+		pathWithinRoot(dir, root) {
+		preserve = append(preserve, filepath.Clean(dir))
 	}
 	// The daemon socket directory exists only once the daemon started; the
 	// wrapper refuses to preserve a missing directory.
 	if dir := strings.TrimSpace(nixDaemonSocketDir); filepath.IsAbs(dir) &&
-		pathWithinRoot(dir, uidRoot) && dirExists != nil && dirExists(dir) {
+		pathWithinRoot(dir, root) && dirExists != nil && dirExists(dir) {
 		preserve = append(preserve, filepath.Clean(dir))
 	}
 	return commandJailDirectoryTree{
-		Path:                uidRoot,
-		PreserveDirectories: cleanPreservedDirectories(uidRoot, preserve),
+		Path:                root,
+		PreserveDirectories: cleanPreservedDirectories(root, preserve),
 	}, true
 }
 

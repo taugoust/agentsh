@@ -67,7 +67,7 @@ func TestCommandJailNethelperRootKeepsSessionNixDaemonSocketReachable(t *testing
 	cfg.Sandbox.NixDaemon.Enabled = true
 	cfg.Sandbox.NixDaemon.SocketDir = config.DefaultNixDaemonSocketDir
 	defaultSocket := sessionNixDaemonSocket(cfg, "session-a")
-	tree, ok := nethelperRuntimeRootTree(socket, "", filepath.Dir(defaultSocket),
+	tree, ok := nethelperRuntimeRootTree(socket, "", filepath.Dir(defaultSocket), false,
 		func(string) bool { return true })
 	if !ok || pathHiddenByCommandJailTree(defaultSocket, tree) {
 		t.Fatalf("default nix daemon socket %s is hidden: %+v", defaultSocket, tree)
@@ -81,7 +81,7 @@ func TestCommandJailNethelperRootKeepsSessionNixDaemonSocketReachable(t *testing
 	if !pathWithinRoot(inside, uidRoot) {
 		t.Fatalf("configured socket %s is not below %s", inside, uidRoot)
 	}
-	tree, _ = nethelperRuntimeRootTree(socket, "", filepath.Dir(inside),
+	tree, _ = nethelperRuntimeRootTree(socket, "", filepath.Dir(inside), false,
 		func(string) bool { return true })
 	if pathHiddenByCommandJailTree(inside, tree) {
 		t.Fatalf("session nix daemon socket %s is hidden: %+v", inside, tree)
@@ -90,7 +90,7 @@ func TestCommandJailNethelperRootKeepsSessionNixDaemonSocketReachable(t *testing
 	if !pathHiddenByCommandJailTree(leaseCredential, tree) {
 		t.Fatalf("preserving the nix daemon directory exposed lease files: %+v", tree)
 	}
-	tree, _ = nethelperRuntimeRootTree(socket, "", filepath.Dir(inside),
+	tree, _ = nethelperRuntimeRootTree(socket, "", filepath.Dir(inside), false,
 		func(string) bool { return false })
 	if len(tree.PreserveDirectories) != 0 {
 		t.Fatalf("missing nix daemon directory was preserved: %+v", tree)
@@ -98,8 +98,65 @@ func TestCommandJailNethelperRootKeepsSessionNixDaemonSocketReachable(t *testing
 
 	// Persistent and test helpers outside the ephemeral root are unaffected.
 	if _, ok := nethelperRuntimeRootTree(
-		filepath.Join(t.TempDir(), "nethelper.sock"), "", "", nil,
+		filepath.Join(t.TempDir(), "nethelper.sock"), "", "", false, nil,
 	); ok {
 		t.Fatal("a non-ephemeral helper socket produced a runtime root tree")
+	}
+}
+
+// A persistent or legacy helper can be rebound to an ephemeral lease when a
+// recovery token is configured. Its jail must already hide the per-UID root,
+// or /run/agentsh/nethelper before any root exists, so the new lease's
+// credential stays invisible to commands that outlive the rebind.
+func TestCommandJailHidesEphemeralRootForReboundPersistentHelper(t *testing.T) {
+	persistent := filepath.Join(t.TempDir(), "persistent", "nethelper.sock")
+	uidRoot := filepath.Join(
+		string(filepath.Separator), "run", "agentsh", "nethelper",
+		strconv.Itoa(os.Getuid()),
+	)
+	base := filepath.Dir(uidRoot)
+	nixDir := filepath.Join(uidRoot, "nix-session")
+	lease := filepath.Join(uidRoot, "lease-22222222-2222-4222-8222-222222222222")
+
+	if _, ok := nethelperRuntimeRootTree(persistent, "", "", false,
+		func(string) bool { return true }); ok {
+		t.Fatal("a persistent helper without rebind capability hid the ephemeral root")
+	}
+
+	exists := func(want ...string) func(string) bool {
+		return func(path string) bool {
+			for _, candidate := range want {
+				if path == candidate {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	tree, ok := nethelperRuntimeRootTree(persistent, "", nixDir, true,
+		exists(uidRoot, base, nixDir))
+	if !ok || tree.Path != uidRoot {
+		t.Fatalf("rebind-capable persistent jail tree = %+v, want %s", tree, uidRoot)
+	}
+	if !pathHiddenByCommandJailTree(filepath.Join(lease, "instance-credential"), tree) {
+		t.Fatalf("a future lease credential stays reachable: %+v", tree)
+	}
+	if pathHiddenByCommandJailTree(filepath.Join(nixDir, "socket"), tree) {
+		t.Fatalf("the session nix daemon socket was hidden: %+v", tree)
+	}
+
+	// Before any per-UID root exists, hide the base it will be created in.
+	tree, ok = nethelperRuntimeRootTree(persistent, "", "", true, exists(base))
+	if !ok || tree.Path != base ||
+		!pathHiddenByCommandJailTree(filepath.Join(lease, "instance-credential"), tree) {
+		t.Fatalf("jail before the per-UID root exists = %+v, want %s hidden", tree, base)
+	}
+
+	// Through buildCommandJailConfig, the recovery token enables the tree.
+	jail := buildCommandJailConfig(nil, nil, "", persistent, "", "", "", "")
+	for _, hidden := range jail.HideDirectoryTrees {
+		if hidden.Path == uidRoot || hidden.Path == base {
+			t.Fatalf("jail without a recovery token hid %s", hidden.Path)
+		}
 	}
 }
