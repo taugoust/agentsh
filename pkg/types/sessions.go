@@ -144,9 +144,12 @@ type Session struct {
 }
 
 // SessionReadFile describes optional read_file tool features. ByteRange
-// advertises the byte_offset raw byte-range mode.
+// advertises the byte_offset raw byte-range mode. ExpectIdentity advertises
+// that byte mode enforces expect_device and expect_inode; older supervisors
+// ignore those fields.
 type SessionReadFile struct {
-	ByteRange bool `json:"byte_range"`
+	ByteRange      bool `json:"byte_range"`
+	ExpectIdentity bool `json:"expect_identity"`
 }
 
 // SessionBackgroundExec describes parent exec_bash background lanes for one

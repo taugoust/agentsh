@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,7 +74,7 @@ func byteRangeContent(t *testing.T, result map[string]any) string {
 	return string(decoded)
 }
 
-func fileIdentity(t *testing.T, path string) (device, inode float64) {
+func statIdentity(t *testing.T, path string) (device, inode float64) {
 	t.Helper()
 	info, err := os.Stat(path)
 	if err != nil {
@@ -89,7 +90,7 @@ func TestReadFileByteRange_ReadsWindowWithIdentity(t *testing.T) {
 	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	device, inode := fileIdentity(t, path)
+	device, inode := statIdentity(t, path)
 
 	result := f.readRange(t, `{"path":"app.log","byte_offset":2,"max_bytes":4}`)
 	if got := byteRangeContent(t, result); got != "2345" {
@@ -151,7 +152,7 @@ func TestReadFileByteRange_RotationChangesInode(t *testing.T) {
 	if before["inode"] == after["inode"] {
 		t.Fatalf("inode unchanged across rotation: %v", before["inode"])
 	}
-	if _, inode := fileIdentity(t, path); after["inode"] != inode {
+	if _, inode := statIdentity(t, path); after["inode"] != inode {
 		t.Fatalf("rotated inode = %v, want %v", after["inode"], inode)
 	}
 	if got := byteRangeContent(t, after); got != "new\n" || after["size"] != float64(4) {
@@ -235,7 +236,127 @@ func TestReadFileByteRange_SessionMetadataAdvertisesByteRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if snapshot.ReadFile == nil || !snapshot.ReadFile.ByteRange ||
-		!strings.Contains(recorder.Body.String(), `"read_file":{"byte_range":true}`) {
+		!snapshot.ReadFile.ExpectIdentity ||
+		!strings.Contains(
+			recorder.Body.String(),
+			`"read_file":{"byte_range":true,"expect_identity":true}`,
+		) {
 		t.Fatalf("session metadata = %s", recorder.Body.String())
+	}
+}
+
+func rawStatIdentity(t *testing.T, path string) (device, inode uint64) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return uint64(stat.Dev), stat.Ino
+}
+
+func identityReadBody(path string, device, inode uint64) string {
+	return fmt.Sprintf(
+		`{"path":%q,"byte_offset":0,"expect_device":%d,"expect_inode":%d}`,
+		path, device, inode,
+	)
+}
+
+func TestReadFileByteRange_ExpectedIdentityMatches(t *testing.T) {
+	f := newByteRangeFixture(t)
+	path := filepath.Join(f.workspace, "app.log")
+	if err := os.WriteFile(path, []byte("line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	device, inode := rawStatIdentity(t, path)
+	result := f.readRange(t, identityReadBody("app.log", device, inode))
+	if got := byteRangeContent(t, result); got != "line\n" {
+		t.Fatalf("content = %q", got)
+	}
+}
+
+// A read under the identity of a rotated-away file is refused with the new
+// identity and no content.
+func TestReadFileByteRange_ExpectedIdentityMismatchReturnsNoContent(t *testing.T) {
+	f := newByteRangeFixture(t)
+	path := filepath.Join(f.workspace, "app.log")
+	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldDevice, oldInode := rawStatIdentity(t, path)
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("new secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newDevice, newInode := rawStatIdentity(t, path)
+	if newInode == oldInode {
+		t.Skip("filesystem reused the inode")
+	}
+
+	recorder := f.read(t, identityReadBody("app.log", oldDevice, oldInode))
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("status = %d body = %s", recorder.Code, recorder.Body.String())
+	}
+	response := decodeToolResponse(t, recorder.Body.Bytes())
+	result := resultMap(t, response)
+	if response.OK || response.Code != toolErrorFileIdentityChanged ||
+		result["device"] != float64(newDevice) || result["inode"] != float64(newInode) ||
+		result["path"] != "/workspace/app.log" {
+		t.Fatalf("identity mismatch response = %s", recorder.Body.String())
+	}
+	if _, present := result["content"]; present ||
+		strings.Contains(recorder.Body.String(), "bmV3") {
+		t.Fatalf("identity mismatch leaked content: %s", recorder.Body.String())
+	}
+}
+
+// File policy is applied before the identity check.
+func TestReadFileByteRange_IdentityCheckFollowsPolicy(t *testing.T) {
+	f := newByteRangeFixture(t)
+	secret := filepath.Join(f.workspace, "secret.log")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "byte-range-identity-deny",
+		FileRules: []policy.FileRule{{
+			Name:       "deny-secret",
+			Paths:      []string{"/**/secret.log"},
+			Operations: []string{"read"},
+			Decision:   "deny",
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.SwapPolicy(engine)
+	recorder := f.read(t, identityReadBody("secret.log", 1, 1))
+	response := decodeToolResponse(t, recorder.Body.Bytes())
+	if recorder.Code != http.StatusForbidden || response.Code != toolErrorPolicyDenied ||
+		response.Result != nil {
+		t.Fatalf("status = %d body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestReadFileByteRange_ExpectedIdentityValidation(t *testing.T) {
+	f := newByteRangeFixture(t)
+	if err := os.WriteFile(filepath.Join(f.workspace, "app.log"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"path":"app.log","byte_offset":0,"expect_device":1}`,
+		`{"path":"app.log","byte_offset":0,"expect_inode":1}`,
+		`{"path":"app.log","expect_device":1,"expect_inode":1}`,
+		`{"path":"app.log","byte_offset":0,"expect_device":-1,"expect_inode":1}`,
+	} {
+		recorder := f.read(t, body)
+		response := decodeToolResponse(t, recorder.Body.Bytes())
+		if recorder.Code != http.StatusBadRequest || response.OK ||
+			response.Code != toolErrorInvalidRequest {
+			t.Fatalf("%s: status = %d body = %s", body, recorder.Code, recorder.Body.String())
+		}
 	}
 }

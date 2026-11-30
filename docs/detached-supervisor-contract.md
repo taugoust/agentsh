@@ -344,11 +344,11 @@ Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support 
 {
   "exec_bash_stream": true,
   "background_exec": {"supported": true, "max_concurrency": 4, "signal": true},
-  "read_file": {"byte_range": true}
+  "read_file": {"byte_range": true, "expect_identity": true}
 }
 ```
 
-`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit both fields. `background_exec.signal` advertises the `exec_bash` signal operation and `read_file.byte_range` the `read_file` `byte_offset` mode; older supervisors omit them.
+`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit both fields. `background_exec.signal` advertises the `exec_bash` signal operation, `read_file.byte_range` the `read_file` `byte_offset` mode and `read_file.expect_identity` that byte mode enforces `expect_device`/`expect_inode`; older supervisors omit them. A supervisor without `expect_identity` ignores those fields, so a client that relies on them must check it.
 
 ### `read_file`
 
@@ -399,6 +399,12 @@ A request with `byte_offset` (a non-negative integer) selects byte-range mode, f
 ```
 
 `content` is always base64. `size`, `device` and `inode` come from the opened file, so a change of `inode` or `device` shows that the path was rotated. When `byte_offset` is beyond `size`, `content` is empty, `eof` is true and `next_byte_offset` equals `byte_offset`; a `size` smaller than the caller's offset shows that the file was truncated.
+
+Optional `expect_device` and `expect_inode` (unsigned integers, both or neither, byte mode only; anything else is HTTP 400) pin the read to one file. They are compared with the identity of the file actually opened, after the same path resolution, file policy and approval checks. On a mismatch the response is HTTP 409 with `code: "file_identity_changed"` and `result` holding `path` and the actual `device` and `inode`; no content is returned. A watcher therefore never reads a rotated or swapped file under a grant made for another one:
+
+```json
+{"ok": false, "code": "file_identity_changed", "error": "file identity changed", "path": "/workspace/app.log", "result": {"path": "/workspace/app.log", "device": 2049, "inode": 7654321}}
+```
 
 ### `write_file`
 

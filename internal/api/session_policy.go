@@ -49,7 +49,7 @@ func (a *App) sessionSnapshot(s *session.Session) types.Session {
 	)
 	snapshot.ExecBashStream = true
 	snapshot.BackgroundExec = a.backgroundExecSupport(s)
-	snapshot.ReadFile = &types.SessionReadFile{ByteRange: true}
+	snapshot.ReadFile = &types.SessionReadFile{ByteRange: true, ExpectIdentity: true}
 	return snapshot
 }
 

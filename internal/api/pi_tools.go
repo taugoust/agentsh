@@ -66,6 +66,10 @@ type fileToolRequest struct {
 
 	// ByteOffset selects read_file byte-range mode when present.
 	ByteOffset *int64 `json:"byte_offset,omitempty"`
+	// ExpectDevice and ExpectInode, given together in byte mode, must match
+	// the identity of the file actually opened.
+	ExpectDevice *uint64 `json:"expect_device,omitempty"`
+	ExpectInode  *uint64 `json:"expect_inode,omitempty"`
 }
 
 type toolResponse struct {
@@ -91,6 +95,7 @@ const (
 	toolErrorChildCapabilityInvalid = "child_capability_invalid"
 	toolErrorChildCapabilityRevoked = "child_capability_revoked"
 	toolErrorInternal               = "internal_error"
+	toolErrorFileIdentityChanged    = "file_identity_changed"
 
 	toolErrorBackgroundExecUnsupported = "background_exec_unsupported"
 	toolErrorBackgroundExecForbidden   = "background_exec_forbidden"
@@ -662,6 +667,26 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if (req.ExpectDevice == nil) != (req.ExpectInode == nil) {
+		writeToolError(
+			w,
+			http.StatusBadRequest,
+			"expect_device and expect_inode must be given together",
+		)
+		return
+	}
+	var expected *fileIdentity
+	if req.ExpectDevice != nil {
+		if req.ByteOffset == nil {
+			writeToolError(
+				w,
+				http.StatusBadRequest,
+				"expect_device and expect_inode require byte_offset",
+			)
+			return
+		}
+		expected = &fileIdentity{device: *req.ExpectDevice, inode: *req.ExpectInode}
+	}
 	s, rp, code, err := a.resolveToolFileRequest(
 		r.Context(),
 		id,
@@ -709,7 +734,12 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	if req.ByteOffset != nil {
-		result, status, err := readFileByteRange(f, rp, *req.ByteOffset, maxBytes)
+		result, status, err := readFileByteRange(f, rp, *req.ByteOffset, maxBytes, expected)
+		var changed *fileIdentityChangedError
+		if errors.As(err, &changed) {
+			writeFileIdentityChanged(w, rp.Virtual, changed.actual)
+			return
+		}
 		if err != nil {
 			writeToolDomainError(w, status, "", err.Error(), rp.Virtual, err)
 			return
@@ -755,10 +785,43 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 // readFileByteRange reads up to maxBytes raw bytes at offset from an already
 // opened and policy-checked file. Device and inode come from the open fd so a
 // tailing caller can detect rotation; size lets it detect truncation.
+type fileIdentity struct {
+	device uint64
+	inode  uint64
+}
+
+// fileIdentityChangedError reports that the opened file is not the one the
+// caller expected, for example after log rotation or a swap.
+type fileIdentityChangedError struct {
+	actual fileIdentity
+}
+
+func (e *fileIdentityChangedError) Error() string {
+	return "file identity changed"
+}
+
+// writeFileIdentityChanged refuses a byte-range read whose file identity did
+// not match. It reports the actual identity and never any content.
+func writeFileIdentityChanged(w http.ResponseWriter, path string, actual fileIdentity) {
+	writeJSON(w, http.StatusConflict, toolResponse{
+		OK:      false,
+		Code:    toolErrorFileIdentityChanged,
+		Error:   "file identity changed",
+		Path:    path,
+		ErrorID: "error-" + uuid.NewString(),
+		Result: map[string]any{
+			"path":   path,
+			"device": actual.device,
+			"inode":  actual.inode,
+		},
+	})
+}
+
 func readFileByteRange(
 	f *os.File,
 	rp resolvedToolPath,
 	offset, maxBytes int64,
+	expected *fileIdentity,
 ) (map[string]any, int, error) {
 	info, err := f.Stat()
 	if err != nil {
@@ -770,6 +833,10 @@ func readFileByteRange(
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return nil, http.StatusInternalServerError, errors.New("file identity unavailable")
+	}
+	actual := fileIdentity{device: uint64(stat.Dev), inode: stat.Ino}
+	if expected != nil && *expected != actual {
+		return nil, http.StatusConflict, &fileIdentityChangedError{actual: actual}
 	}
 	size := info.Size()
 	var content []byte
@@ -792,8 +859,8 @@ func readFileByteRange(
 		"byte_offset":      offset,
 		"next_byte_offset": offset + int64(len(content)),
 		"eof":              eof,
-		"device":           uint64(stat.Dev),
-		"inode":            stat.Ino,
+		"device":           actual.device,
+		"inode":            actual.inode,
 		"max_bytes":        maxBytes,
 		"encoding":         "base64",
 		"content":          base64.StdEncoding.EncodeToString(content),
