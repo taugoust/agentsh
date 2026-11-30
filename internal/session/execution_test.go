@@ -264,6 +264,45 @@ func TestExecutionLanes_CommandProcessResolvesSharedAndExclusiveState(t *testing
 	shared.Release()
 }
 
+// The kill endpoints must know whether a command's process relays signals so
+// they can signal it alone. The flag lives and dies with the recorded PID.
+func TestExecutionLanes_CommandSignalTargetReportsRelayingProcess(t *testing.T) {
+	sess := newExecutionTestSession(t)
+	exclusive := acquireExecutionForTest(t, sess, ExecutionAdmission{CommandID: "root"})
+	sess.SetCurrentCommandID("root")
+	sess.SetCurrentProcess(101, true)
+	if pid, relays, running := sess.CommandSignalTarget("root"); pid != 101 || !relays ||
+		!running {
+		t.Fatalf("exclusive target = (%d, %t, %t), want (101, true, true)", pid, relays, running)
+	}
+	sess.SetCurrentProcessPID(0)
+	if _, relays, _ := sess.CommandSignalTarget("root"); relays {
+		t.Fatal("cleared process still relays signals")
+	}
+	sess.SetCurrentProcess(102, true)
+	exclusive.Release()
+	sess.SetCurrentCommandID("root")
+	if pid, relays, _ := sess.CommandSignalTarget("root"); pid != 0 || relays {
+		t.Fatalf("released target = (%d, %t), want (0, false)", pid, relays)
+	}
+
+	shared := acquireExecutionForTest(
+		t,
+		sess,
+		ExecutionAdmission{CommandID: "child", LaneID: "child-a", Shared: true, SharedLimit: 2},
+	)
+	defer shared.Release()
+	shared.Runtime().SetCurrentProcess(202, true)
+	if pid, relays, running := sess.CommandSignalTarget("child"); pid != 202 || !relays ||
+		!running {
+		t.Fatalf("shared target = (%d, %t, %t), want (202, true, true)", pid, relays, running)
+	}
+	shared.Runtime().SetCurrentProcessPID(203)
+	if pid, relays, _ := sess.CommandSignalTarget("child"); pid != 203 || relays {
+		t.Fatalf("plain shared target = (%d, %t), want (203, false)", pid, relays)
+	}
+}
+
 func TestExecutionLanes_CancelledQueueIsTypedAndNeverAcquires(t *testing.T) {
 	sess := newExecutionTestSession(t)
 	first := acquireExecutionForTest(

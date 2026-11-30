@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/signalrelay"
 	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
@@ -108,7 +109,9 @@ func (s *Session) Signal(sig syscall.Signal) error {
 	if s == nil || s.cmd == nil || s.cmd.Process == nil {
 		return errors.New("process not started")
 	}
-	if s.signalLeaderOnly && leaderRelays(sig) {
+	// A relaying leader passes Relayed signals on itself. Other signals,
+	// SIGKILL in particular, still go to the whole group.
+	if s.signalLeaderOnly && signalrelay.Relayed(sig) {
 		return s.cmd.Process.Signal(sig)
 	}
 	// Signal the process group for job control semantics.
@@ -138,16 +141,10 @@ func (s *Session) Wait() (exitCode int, err error) {
 	return 127, errors.Join(err, cleanupErr)
 }
 
-// leaderRelays reports whether a relaying session leader passes sig on. Other
-// signals, SIGKILL in particular, still go to the whole group.
-func leaderRelays(sig syscall.Signal) bool {
-	switch sig {
-	case syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM,
-		syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH:
-		return true
-	default:
-		return false
-	}
+// SignalLeaderOnly reports whether the session leader relays signals to its
+// process group itself, as set by StartRequest.SignalLeaderOnly.
+func (s *Session) SignalLeaderOnly() bool {
+	return s != nil && s.signalLeaderOnly
 }
 
 // exitStatusCode reports a process ended by a signal as 128+signo, like a

@@ -79,6 +79,7 @@ type Session struct {
 
 	currentCommandID          string
 	currentProcPID            int
+	currentProcRelaysSignals  bool
 	currentExecutionSensitive bool
 	currentCommandProvenance  policy.CommandProvenance
 	currentSandboxComposition string
@@ -768,10 +769,19 @@ func (s *Session) CurrentSandboxComposition() string {
 	return s.currentSandboxComposition
 }
 
+// SetCurrentProcessPID records a process that does not relay signals.
 func (s *Session) SetCurrentProcessPID(pid int) {
+	s.SetCurrentProcess(pid, false)
+}
+
+// SetCurrentProcess records the command's process. relaysSignals is true when
+// it is an agentsh-unixwrap wrapper that relays signals to its process group
+// (see internal/signalrelay).
+func (s *Session) SetCurrentProcess(pid int, relaysSignals bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.currentProcPID = pid
+	s.currentProcRelaysSignals = pid > 0 && relaysSignals
 }
 
 func (s *Session) CurrentProcessPID() int {

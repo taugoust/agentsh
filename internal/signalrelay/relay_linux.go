@@ -8,8 +8,8 @@
 // kill(pid) and kill(-pgid) produce identical siginfo, so the relay cannot
 // tell a signal sent to the wrapper alone from one sent to its whole group.
 // The supervisor therefore signals the wrapper alone whenever it means the
-// command (see internal/api signalExecBashTool and the PTY signal path), and
-// the relay decides from siginfo:
+// command (see internal/api signalCommand and the PTY signal path), and the
+// relay decides from siginfo:
 //
 //   - Before the command has been registered, every signal except those sent
 //     from inside the wrapper's group is kept and delivered once it is.
@@ -30,9 +30,10 @@
 //
 // A signal sent to the wrapper's whole group from outside it (for example
 // kill(-pgid) by a user) is indistinguishable from one sent to the wrapper
-// alone and therefore reaches group members twice. Supervisor timeout and
-// cancel cleanup kill the group with SIGKILL, which cannot be caught; the
-// generic kill endpoint's group SIGTERM is such an outside group signal.
+// alone and therefore reaches group members twice. Every supervisor path
+// avoids this: it sends a Relayed signal to the wrapper alone and SIGKILL,
+// which cannot be caught or relayed, to the whole group. Outside senders
+// should do the same.
 //
 // The handler is installed with sigaction from C because os/signal does not
 // expose siginfo. It uses SA_ONSTACK as the Go runtime requires.
@@ -53,6 +54,16 @@ static int agentsh_relay_pending[NSIG];
 static const int agentsh_relay_signals[] = {
 	SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
 };
+
+static int agentsh_relay_handles(int sig) {
+	size_t count = sizeof(agentsh_relay_signals) / sizeof(agentsh_relay_signals[0]);
+	for (size_t i = 0; i < count; i++) {
+		if (agentsh_relay_signals[i] == sig) {
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static int agentsh_relay_terminal_signal(int sig) {
 	return sig == SIGINT || sig == SIGQUIT || sig == SIGWINCH;
@@ -188,4 +199,10 @@ func Install() error {
 // any signal kept since Install. Zero or a negative pid stops relaying.
 func SetChild(pid int) {
 	C.agentsh_relay_set_child(C.pid_t(pid))
+}
+
+// handles reports whether the installed handler catches sig. Tests use it to
+// keep Relayed in step with the C signal list.
+func handles(sig syscall.Signal) bool {
+	return C.agentsh_relay_handles(C.int(sig)) != 0
 }
