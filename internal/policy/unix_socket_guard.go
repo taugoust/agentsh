@@ -27,14 +27,10 @@ type UnixSocketGuard struct {
 	DenyGlobs []string
 }
 
-// sameFileAsProtected reports whether path is a socket file that is also
-// reachable as a protected path.
-func (g *UnixSocketGuard) sameFileAsProtected(path string) bool {
-	if g == nil || !filepath.IsAbs(path) {
-		return false
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
+// sameFileAsProtected reports whether target is one of the protected
+// sockets, under whatever name, hard link or bind mount it was reached.
+func (g *UnixSocketGuard) sameFileAsProtected(target os.FileInfo) bool {
+	if g == nil || target == nil || target.Mode()&os.ModeSocket == 0 {
 		return false
 	}
 	protected := append([]string(nil), g.DenyPaths...)
@@ -46,7 +42,7 @@ func (g *UnixSocketGuard) sameFileAsProtected(path string) bool {
 		if g.allowed(candidate) {
 			continue
 		}
-		if other, err := os.Stat(candidate); err == nil && os.SameFile(info, other) {
+		if other, err := os.Stat(candidate); err == nil && os.SameFile(target, other) {
 			return true
 		}
 	}
@@ -91,31 +87,33 @@ func (e *Engine) SetUnixSocketGuard(guard *UnixSocketGuard) {
 	}
 }
 
-// HasUnixSocketGuard reports whether resolved paths are needed for
-// CheckUnixSocketResolved.
+// HasUnixSocketGuard reports whether CheckUnixSocketTarget needs the
+// resolved socket target.
 func (e *Engine) HasUnixSocketGuard() bool {
 	return e != nil && e.unixGuard != nil
 }
 
-// CheckUnixSocketResolved is CheckUnixSocket for a socket the caller also
-// resolved to absolute paths (working directory, symlinks). The guard checks
-// the raw and every resolved path. Rules match the raw path as before.
-func (e *Engine) CheckUnixSocketResolved(
+// CheckUnixSocketTarget is CheckUnixSocket for a socket address the caller
+// also resolved to the file it names for the calling process. With a guard,
+// the raw path and the resolved file are checked against the protected
+// sockets before the rules. A resolution error fails closed. Rules match the
+// raw path as before.
+func (e *Engine) CheckUnixSocketTarget(
 	path string,
-	resolved []string,
+	target os.FileInfo,
+	resolveErr error,
 	operation string,
 ) Decision {
 	op := strings.ToLower(strings.TrimSpace(operation))
 	if e.unixGuard != nil && (op == "connect" || op == "sendto") {
-		for _, candidate := range append([]string{path}, resolved...) {
-			if e.unixGuard.denies(candidate) || e.unixGuard.sameFileAsProtected(candidate) {
-				return e.wrapDecision(
-					string(types.DecisionDeny),
-					e.unixGuard.Rule,
-					"connecting to this Nix daemon socket is not allowed in this session",
-					nil,
-				)
-			}
+		if resolveErr != nil || e.unixGuard.denies(path) ||
+			e.unixGuard.sameFileAsProtected(target) {
+			return e.wrapDecision(
+				string(types.DecisionDeny),
+				e.unixGuard.Rule,
+				"connecting to this Nix daemon socket is not allowed in this session",
+				nil,
+			)
 		}
 	}
 	return e.CheckUnixSocket(path, operation)
