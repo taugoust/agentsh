@@ -288,6 +288,14 @@ func (ui *approvalUIEndpoint) handleRequest(req approvalUIRequest) approvalUIRes
 			Rule:      strings.TrimSpace(req.ScopeRule),
 			Prefix:    req.ScopePrefix,
 		}
+		if err := ui.app.approvals.CheckResolution(
+			ui.sessionID,
+			id,
+			scope,
+			target,
+		); err != nil {
+			return approvalUIResponse{OK: false, Error: err.Error()}
+		}
 		if ok := ui.app.approvals.ResolveForSessionWithScopeTarget(
 			ui.sessionID,
 			id,
