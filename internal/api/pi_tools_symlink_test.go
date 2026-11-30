@@ -461,3 +461,58 @@ func TestPiToolFileSymlink_CreateDirsDoesNotFollowSymlinks(t *testing.T) {
 	wantToolStatus(t, rr, http.StatusOK, "")
 	f.wantFile(filepath.Join(f.outside, "new", "dir", "x"), "ok")
 }
+
+func TestPiToolFileSymlink_ByteModeUsesResolvedTargetAndSafeOpen(t *testing.T) {
+	f := newSymlinkToolFixture(t)
+	f.symlink(".env", filepath.Join(f.ws, "ok.log"))
+	keys := filepath.Join(f.outside, "keys")
+	f.symlink("secret", keys)
+	f.symlink("plain.txt", filepath.Join(f.ws, "alias.txt"))
+	readBytes := func(path string) *httptest.ResponseRecorder {
+		return f.post("read_file", map[string]any{"path": path, "byte_offset": 0})
+	}
+
+	// Base64 of "TOKEN=ws-secret" and "PRIVATE KEY" must not appear.
+	wantToolStatus(t, readBytes("ok.log"), http.StatusForbidden, "VE9LRU49d3Mtc2VjcmV0")
+	wantToolStatus(
+		t, readBytes(filepath.Join(keys, "id")), http.StatusForbidden, "UFJJVkFURSBLRVk",
+	)
+
+	rr := readBytes("alias.txt")
+	wantToolStatus(t, rr, http.StatusOK, "")
+	var resp toolResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	result, _ := resp.Result.(map[string]any)
+	var st syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(f.ws, "plain.txt"), &st); err != nil {
+		t.Fatal(err)
+	}
+	// "plain\n" in base64, with the identity of the target.
+	if result["content"] != "cGxhaW4K" || result["inode"] != float64(st.Ino) {
+		t.Fatalf("byte-mode result = %#v, want target content and inode %d", result, st.Ino)
+	}
+
+	plain := filepath.Join(f.ws, "plain.txt")
+	swapBeforeOpen(t, func(string) { replaceWithSymlink(t, ".env", plain) })
+	wantToolStatus(t, readBytes("plain.txt"), http.StatusConflict, "VE9LRU49d3Mtc2VjcmV0")
+	toolFileBeforeOpenHook = func(string) {}
+
+	fifo := filepath.Join(f.ws, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- readBytes("pipe") }()
+	select {
+	case rr := <-done:
+		wantToolStatus(t, rr, http.StatusBadRequest, "")
+	case <-time.After(5 * time.Second):
+		if w, err := os.OpenFile(fifo, os.O_RDWR, 0); err == nil {
+			_ = w.Close()
+		}
+		<-done
+		t.Fatal("byte-mode read_file blocked on a FIFO")
+	}
+}
