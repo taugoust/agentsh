@@ -2093,8 +2093,33 @@ type internalExecOptions struct {
 	executionLaneLimit int
 	admissionCheck     func() error
 
+	// backgroundExecution admits the shared lane against the separate
+	// background cap (executionLaneLimit). ignoreBackground lets an exclusive
+	// request overlap running background lanes; callers set it only while the
+	// session shared-execution gate holds.
+	backgroundExecution bool
+	ignoreBackground    bool
+
 	onAdmitted        func()
 	onSensitiveResult func(internalSensitiveExecResult)
+
+	// Live progress for streamed exec_bash. onCommandPrepared runs once the
+	// command is admitted and its timeout is resolved, before policy checks.
+	// onCommandStarted runs when the process is released. onOutput receives
+	// raw stdout/stderr chunks as they are written; it is never installed for
+	// sensitive executions and must be safe for concurrent use.
+	onCommandPrepared func(commandID string, timeout types.CommandTimeout)
+	onCommandStarted  func()
+	onOutput          func(stream string, chunk []byte)
+}
+
+// originLaneID is the subagent lane recorded on approval origins. Only child
+// lanes belong to a subagent; parent background lanes are the parent's own.
+func (o internalExecOptions) originLaneID() string {
+	if o.backgroundExecution {
+		return ""
+	}
+	return o.executionLaneID
 }
 
 type internalSensitiveExecResult struct {
@@ -2192,10 +2217,12 @@ func (a *App) execInSessionCoreWithOptions(
 		defer cancelQueue()
 	}
 	lease, admissionErr := s.AcquireExecution(queueCtx, session.ExecutionAdmission{
-		CommandID:   cmdID,
-		LaneID:      opts.executionLaneID,
-		Shared:      opts.sharedExecution,
-		SharedLimit: opts.executionLaneLimit,
+		CommandID:        cmdID,
+		LaneID:           opts.executionLaneID,
+		Shared:           opts.sharedExecution,
+		SharedLimit:      opts.executionLaneLimit,
+		Background:       opts.backgroundExecution,
+		IgnoreBackground: opts.ignoreBackground,
 	})
 	queueDuration := time.Since(queuedAt)
 	if admissionErr != nil {
@@ -2208,6 +2235,10 @@ func (a *App) execInSessionCoreWithOptions(
 		case errors.Is(admissionErr, errChildCapabilityRevoked):
 			code = "E_CHILD_CAPABILITY_REVOKED"
 			status = http.StatusForbidden
+		case errors.Is(admissionErr, session.ErrBackgroundExecutionClosed):
+			kind = types.ExecFailurePreExec
+			code = "E_SESSION_TERMINATING"
+			status = http.StatusConflict
 		case errors.As(admissionErr, &queueErr) &&
 			queueErr.Failure == session.ExecutionQueueDeadline:
 			kind = types.ExecFailureQueueTimeout
@@ -2308,6 +2339,9 @@ func (a *App) execInSessionCoreWithOptions(
 	)
 	defer releaseApprovalAllowance()
 	ctx = withCommandApprovalAllowance(ctx, approvalAllowance)
+	if opts.onCommandPrepared != nil {
+		opts.onCommandPrepared(cmdID, timeoutResolution.Metadata)
+	}
 	if opts.evaluationTimeout > 0 {
 		var cancelEval context.CancelFunc
 		ctx, cancelEval = context.WithTimeout(ctx, opts.evaluationTimeout)
@@ -2403,7 +2437,7 @@ func (a *App) execInSessionCoreWithOptions(
 		args:       req.Args,
 		cwd:        originCwd,
 		actor:      req.Actor,
-		laneID:     opts.executionLaneID,
+		laneID:     opts.originLaneID(),
 		sensitive:  opts.sensitive,
 		processPID: runtimeState.CurrentProcessPID,
 	})
@@ -2736,6 +2770,12 @@ func (a *App) execInSessionCoreWithOptions(
 			}
 			extraCfg.outputArtifact = outputArtifactCapture
 		}
+		if opts.onOutput != nil && !opts.sensitive {
+			if extraCfg == nil {
+				extraCfg = &extraProcConfig{}
+			}
+			extraCfg.outputChunk = opts.onOutput
+		}
 		if opts.sensitive {
 			if extraCfg == nil {
 				extraCfg = &extraProcConfig{}
@@ -2762,6 +2802,9 @@ func (a *App) execInSessionCoreWithOptions(
 	commandStarted := false
 	onStarted := func() {
 		commandStarted = true
+		if opts.onCommandStarted != nil {
+			opts.onCommandStarted()
+		}
 		startedAt := time.Now().UTC()
 		if a.detachedRuntime != nil {
 			if err := a.detachedRuntime.MarkCommandStarted(cmdID, startedAt); err != nil {

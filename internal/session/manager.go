@@ -102,6 +102,15 @@ type Session struct {
 	workspaceActivities   int
 	workspaceFinalization WorkspaceFinalizationState
 
+	// Background leases are shared leases accounted separately from child
+	// lanes. execExclusiveDrains records whether the active exclusive lease
+	// required background lanes to drain; execDrainWaiters counts queued
+	// exclusive requests with that requirement. Guarded by execAdmissionMu.
+	execBackgroundActive int
+	execExclusiveDrains  bool
+	execDrainWaiters     int
+	execBackgroundClosed bool
+
 	// direnvEnv is server-owned sensitive state. It is merged into child
 	// commands but never copied into types.Session snapshots.
 	direnvEnv        map[string]string
@@ -1689,17 +1698,15 @@ func (m *Manager) ReapExpired(now time.Time, sessionTimeout, idleTimeout time.Du
 	return reaped
 }
 
-// ReapExpiredGuarded invokes beforeRemove for every still-installed expired
-// session before removing any of them. A guard failure leaves all candidate
-// sessions installed. This lets callers durably commit an owning supervisor's
-// terminal lifecycle before deleting its only in-memory session identity.
-func (m *Manager) ReapExpiredGuarded(
+// ExpiredSessions returns the installed sessions that the given hard and idle
+// timeouts would reap at now, without removing them. Busy sessions are never
+// idle-expired.
+func (m *Manager) ExpiredSessions(
 	now time.Time,
 	sessionTimeout, idleTimeout time.Duration,
-	beforeRemove func(*Session) error,
-) ([]*Session, error) {
+) []*Session {
 	if sessionTimeout <= 0 && idleTimeout <= 0 {
-		return nil, nil
+		return nil
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -1714,12 +1721,11 @@ func (m *Manager) ReapExpiredGuarded(
 	m.mu.RUnlock()
 
 	// Check each session's timestamps while holding only the session lock.
-	var expiredIDs []string
+	var expiredSessions []*Session
 	for _, s := range candidates {
 		s.mu.Lock()
 		createdAt := s.CreatedAt
 		last := s.LastActivity
-		id := s.ID
 		state := s.State
 		s.mu.Unlock()
 
@@ -1736,12 +1742,28 @@ func (m *Manager) ReapExpiredGuarded(
 			}
 		}
 		if expired {
-			expiredIDs = append(expiredIDs, id)
+			expiredSessions = append(expiredSessions, s)
 		}
 	}
+	return expiredSessions
+}
 
-	if len(expiredIDs) == 0 {
+// ReapExpiredGuarded invokes beforeRemove for every still-installed expired
+// session before removing any of them. A guard failure leaves all candidate
+// sessions installed. This lets callers durably commit an owning supervisor's
+// terminal lifecycle before deleting its only in-memory session identity.
+func (m *Manager) ReapExpiredGuarded(
+	now time.Time,
+	sessionTimeout, idleTimeout time.Duration,
+	beforeRemove func(*Session) error,
+) ([]*Session, error) {
+	expired := m.ExpiredSessions(now, sessionTimeout, idleTimeout)
+	if len(expired) == 0 {
 		return nil, nil
+	}
+	expiredIDs := make([]string, 0, len(expired))
+	for _, s := range expired {
+		expiredIDs = append(expiredIDs, s.ID)
 	}
 	sort.Strings(expiredIDs)
 

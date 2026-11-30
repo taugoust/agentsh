@@ -485,34 +485,61 @@ func (a *App) childSharedExecutionSupported(
 	if a == nil || a.cfg == nil || sess == nil || claim == nil || !claim.sharedEligible() {
 		return false
 	}
-	if runtime.GOOS != "linux" || a.cfg.Sessions.Subagents.ExecConcurrency() <= 1 {
+	if a.cfg.Sessions.Subagents.ExecConcurrency() <= 1 {
 		return false
 	}
-	if a.ptraceTracer != nil || a.cfg.Sandbox.FUSE.Enabled {
-		return false
+	supported, _ := a.sessionSharedExecutionSupport(sess)
+	return supported
+}
+
+// sessionSharedExecutionSupport is the session/configuration part of the
+// shared-execution gate. It holds only when every enforcement backend that
+// would observe an overlapping command attributes it through that command's
+// own CommandRuntime rather than the session-wide current command. When it is
+// false the returned reason says which backend forces serialization.
+func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string) {
+	if a == nil || a.cfg == nil || sess == nil {
+		return false, "session is unavailable"
+	}
+	if runtime.GOOS != "linux" {
+		return false, "shared execution requires Linux"
+	}
+	if a.ptraceTracer != nil {
+		return false, "ptrace enforcement attributes commands per session"
+	}
+	if a.cfg.Sandbox.FUSE.Enabled {
+		return false, "FUSE workspace monitoring attributes commands per session"
 	}
 	if sess.NetNSName() != "" {
-		return false
+		return false, "the session network namespace attributes commands per session"
 	}
 
 	if commandJailRequired(a.cfg) {
 		proxyURL := strings.TrimSpace(sess.ProxyURL())
 		if proxyURL == "" {
-			return false
+			return false, "strict network enforcement has no session proxy"
 		}
 		if _, err := exactLoopbackProxyAddrPort(proxyURL); err != nil {
-			return false
+			return false, "strict network enforcement proxy is not an exact loopback endpoint"
 		}
-		return true
+		return true, ""
 	}
 
-	if a.cfg.Sandbox.Network.Transparent.Enabled || strings.TrimSpace(sess.ProxyURL()) != "" ||
-		a.cfg.Sandbox.Cgroups.Enabled ||
-		a.cfg.Sandbox.Network.Enabled {
-		return false
+	switch {
+	case a.cfg.Sandbox.Network.Transparent.Enabled:
+		return false, "transparent network interception attributes commands per session"
+	case strings.TrimSpace(sess.ProxyURL()) != "":
+		return false, "the session network proxy attributes commands per session"
+	case a.cfg.Sandbox.Cgroups.Enabled:
+		return false, "cgroup enforcement without strict network enforcement is serialized"
+	case a.cfg.Sandbox.Network.Enabled:
+		return false, "network monitoring without strict network enforcement is serialized"
 	}
 	ebpf := a.cfg.Sandbox.Network.EBPF
-	return !ebpf.Enabled && !ebpf.Enforce && !ebpf.Required
+	if ebpf.Enabled || ebpf.Enforce || ebpf.Required {
+		return false, "eBPF network enforcement without strict network enforcement is serialized"
+	}
+	return true, ""
 }
 
 // contextForChildCapability makes revocation an execution cancellation cause.

@@ -47,6 +47,8 @@ func (a *App) sessionSnapshot(s *session.Session) types.Session {
 	snapshot.CommandTimeout.ApprovalExtensionMS = approvalExtensionMilliseconds(
 		approvalExtension(a.approvals, engine),
 	)
+	snapshot.ExecBashStream = true
+	snapshot.BackgroundExec = a.backgroundExecSupport(s)
 	return snapshot
 }
 

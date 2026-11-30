@@ -304,11 +304,13 @@ type RotationConfig struct {
 }
 
 const (
-	DefaultOutputArtifactMaxBytes  int64 = 16 * 1024 * 1024
-	DefaultSubagentTimeout               = 2 * time.Hour
-	DefaultSubagentTimeoutString         = "2h"
-	DefaultSubagentExecConcurrency       = 1
-	MaximumSubagentExecConcurrency       = 4
+	DefaultOutputArtifactMaxBytes    int64 = 16 * 1024 * 1024
+	DefaultSubagentTimeout                 = 2 * time.Hour
+	DefaultSubagentTimeoutString           = "2h"
+	DefaultSubagentExecConcurrency         = 1
+	MaximumSubagentExecConcurrency         = 4
+	DefaultBackgroundExecConcurrency       = 4
+	MaximumBackgroundExecConcurrency       = 16
 )
 
 type SessionsConfig struct {
@@ -321,6 +323,9 @@ type SessionsConfig struct {
 
 	// Subagents configures AgentSH-owned child Pi execution limits.
 	Subagents SubagentsConfig `yaml:"subagents"`
+
+	// BackgroundExec configures parent exec_bash background lanes.
+	BackgroundExec BackgroundExecConfig `yaml:"background_exec"`
 
 	// Optional defaults (duration strings). If set, these act as additional caps on top of policy
 	// resource_limits.
@@ -389,6 +394,20 @@ func (c SubagentsConfig) ExecConcurrency() int {
 		return DefaultSubagentExecConcurrency
 	}
 	return c.MaxExecConcurrency
+}
+
+type BackgroundExecConfig struct {
+	// MaxConcurrency caps simultaneously executing parent exec_bash
+	// background lanes per session. It counts only background lanes; child
+	// exec_bash lanes keep their own sessions.subagents cap.
+	MaxConcurrency int `yaml:"max_concurrency"`
+}
+
+func (c BackgroundExecConfig) Concurrency() int {
+	if c.MaxConcurrency <= 0 {
+		return DefaultBackgroundExecConcurrency
+	}
+	return c.MaxConcurrency
 }
 
 type WorkspaceOverlayConfig struct {
@@ -1977,6 +1996,9 @@ func applyDefaultsWithSource(cfg *Config, source ConfigSource, configPath string
 	if cfg.Sessions.Subagents.MaxExecConcurrency == 0 {
 		cfg.Sessions.Subagents.MaxExecConcurrency = DefaultSubagentExecConcurrency
 	}
+	if cfg.Sessions.BackgroundExec.MaxConcurrency == 0 {
+		cfg.Sessions.BackgroundExec.MaxConcurrency = DefaultBackgroundExecConcurrency
+	}
 	if cfg.Sessions.WorkspaceOverlay.BaseDir == "" {
 		cfg.Sessions.WorkspaceOverlay.BaseDir = filepath.Join(cfg.Sessions.BaseDir, "overlays")
 	}
@@ -2778,6 +2800,13 @@ func validateConfig(cfg *Config) error {
 		return fmt.Errorf(
 			"sessions.subagents.max_exec_concurrency must be between 1 and %d",
 			MaximumSubagentExecConcurrency,
+		)
+	}
+	if concurrency := cfg.Sessions.BackgroundExec.MaxConcurrency; concurrency < 1 ||
+		concurrency > MaximumBackgroundExecConcurrency {
+		return fmt.Errorf(
+			"sessions.background_exec.max_concurrency must be between 1 and %d",
+			MaximumBackgroundExecConcurrency,
 		)
 	}
 	switch cfg.Sessions.WorkspaceOverlay.DestroyAction {

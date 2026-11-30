@@ -133,6 +133,7 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 	var old map[string]string
 	var generation uint64
 	callbackRan := false
+	ignoreBackground, _ := a.sessionSharedExecutionSupport(s)
 	execReq := types.ExecRequest{
 		Command: "direnv", Args: []string{"export", "json"}, WorkingDir: req.Cwd,
 		Timeout: cfg.EvaluationTimeout.String(), IncludeEvents: "summary",
@@ -147,6 +148,9 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 		stderrCaptureBytes: int64(cfg.MaxStderrBytes),
 		queueTimeout:       cfg.QueueTimeout,
 		evaluationTimeout:  cfg.EvaluationTimeout,
+		// Pi refreshes after every bash result; never wait behind background
+		// lanes when the session attributes them per command.
+		ignoreBackground: ignoreBackground,
 		onAdmitted: func() {
 			old, generation = s.DirenvEnvironment()
 			old, generation, result.UnsetCount = pruneDirenvEnvironment(cfg, s, old)

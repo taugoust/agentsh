@@ -55,6 +55,16 @@ func (a *App) ReapExpiredSessionsWithResult(
 		detachedSessionID = runtime.Manifest().SessionID
 	}
 
+	// Background commands outlive their callers. Close their admission and
+	// cancel them before the guard below unmounts the workspace they run in,
+	// as session destroy does.
+	terminating := a.sessions.ExpiredSessions(now, sessionTimeout, idleTimeout)
+	for _, sess := range terminating {
+		if sess.WorkspaceTeardownAllowed() {
+			a.closeAndTerminateBackgroundExecs(sess)
+		}
+	}
+
 	reaped, err := a.sessions.ReapExpiredGuarded(
 		now,
 		sessionTimeout,
@@ -84,14 +94,25 @@ func (a *App) ReapExpiredSessionsWithResult(
 		},
 	)
 	result.Sessions = reaped
+	removed := make(map[*session.Session]bool, len(reaped))
+	clearCtx, cancelClear := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelClear()
 	for _, sess := range reaped {
 		if sess == nil {
 			continue
 		}
+		removed[sess] = true
 		a.closeApprovalUI(sess.ID)
 		a.revokeChildCapabilitiesForSession(sess.ID, errChildCapabilityRevoked)
+		a.cancelBackgroundExecs(sess.ID)
 		if a.approvals != nil {
-			a.approvals.ClearSession(ctx, sess.ID)
+			a.approvals.ClearSession(clearCtx, sess.ID)
+		}
+	}
+	for _, sess := range terminating {
+		if !removed[sess] {
+			// The guard retained this session; let it run background work again.
+			sess.ReopenBackgroundAdmission()
 		}
 	}
 	if err != nil {

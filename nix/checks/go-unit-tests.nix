@@ -81,4 +81,5 @@ in
   nethelper-rebind-tests.script = ./nethelper-rebind-tests.sh;
   nix-daemon-tests.script = ./nix-daemon-tests.sh;
   child-execution-lane-tests.script = ./child-execution-lane-tests.sh;
+  background-exec-tests.script = ./background-exec-tests.sh;
 }

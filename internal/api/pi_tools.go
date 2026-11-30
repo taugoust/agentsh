@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +43,10 @@ type execBashToolRequest struct {
 	PersistOutputOverBytes int64             `json:"persist_output_over_bytes,omitempty"`
 	PersistOutputOverLines int64             `json:"persist_output_over_lines,omitempty"`
 	Actor                  piToolActor       `json:"actor,omitempty"`
+	// Stream selects an NDJSON response with live stdout/stderr events.
+	Stream bool `json:"stream,omitempty"`
+	// Background admits the command on a parent-only background lane.
+	Background bool `json:"background,omitempty"`
 }
 
 type fileToolRequest struct {
@@ -81,6 +86,9 @@ const (
 	toolErrorChildCapabilityInvalid = "child_capability_invalid"
 	toolErrorChildCapabilityRevoked = "child_capability_revoked"
 	toolErrorInternal               = "internal_error"
+
+	toolErrorBackgroundExecUnsupported = "background_exec_unsupported"
+	toolErrorBackgroundExecForbidden   = "background_exec_forbidden"
 )
 
 type resolvedToolPath struct {
@@ -130,6 +138,27 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 	if includeEvents == "" {
 		includeEvents = "summary"
 	}
+	if req.Background && req.RequestID == "" {
+		writeToolError(w, http.StatusBadRequest, "background exec_bash requires request_id")
+		return
+	}
+	if req.RequestID != "" {
+		if parsed, err := uuid.Parse(req.RequestID); err != nil ||
+			parsed.String() != req.RequestID {
+			writeToolError(w, http.StatusBadRequest, "request_id must be a canonical UUID")
+			return
+		}
+	}
+	if req.Stream {
+		if _, ok := w.(http.Flusher); !ok {
+			writeToolError(
+				w,
+				http.StatusInternalServerError,
+				"streaming unsupported by response writer",
+			)
+			return
+		}
+	}
 	var outputArtifactRequest *types.OutputArtifactRequest
 	if req.PersistOutputOverBytes != 0 || req.PersistOutputOverLines != 0 {
 		outputArtifactRequest = &types.OutputArtifactRequest{
@@ -175,6 +204,27 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if req.Background && claim != nil {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorBackgroundExecForbidden,
+			"background exec_bash is only available to the parent agent",
+			"",
+			nil,
+		)
+		return
+	}
+	sess, sessionFound := a.sessions.Get(id)
+	sharedSupported := false
+	sharedUnsupportedReason := "session not found"
+	if sessionFound {
+		sharedSupported, sharedUnsupportedReason = a.sessionSharedExecutionSupport(sess)
+	}
+	if req.Background && sessionFound && !sharedSupported {
+		writeBackgroundExecUnsupported(w, id, sharedUnsupportedReason)
+		return
+	}
 	execCtx, cancelExec := context.WithCancel(r.Context())
 	defer cancelExec()
 	cleanupCapabilityContext := func() {}
@@ -182,15 +232,14 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 		execCtx, cleanupCapabilityContext = contextForChildCapability(execCtx, claim)
 	}
 	defer cleanupCapabilityContext()
+	var execEntry *execCancellationEntry
 	if req.RequestID != "" {
-		if parsed, err := uuid.Parse(
+		if execEntry = a.registerExecRequest(
+			id,
 			req.RequestID,
-		); err != nil ||
-			parsed.String() != req.RequestID {
-			writeToolError(w, http.StatusBadRequest, "request_id must be a canonical UUID")
-			return
-		}
-		if !a.registerExecCancellation(id, req.RequestID, cancelExec) {
+			cancelExec,
+			req.Background,
+		); execEntry == nil {
 			writeToolDomainError(
 				w,
 				http.StatusConflict,
@@ -219,18 +268,54 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 		Actor:          map[string]any(req.Actor),
 	}
 	opts := internalExecOptions{queueTimeout: queueTimeout}
-	if claim != nil {
+	switch {
+	case claim != nil:
 		opts.executionLaneID = claim.laneID
 		opts.executionLaneLimit = a.cfg.Sessions.Subagents.ExecConcurrency()
-		sess, _ := a.sessions.Get(id)
 		opts.sharedExecution = a.childSharedExecutionSupported(sess, claim)
 		opts.admissionCheck = claim.validate
+		// A serialized child command still overlaps parent background lanes.
+		opts.ignoreBackground = sharedSupported
+	case req.Background:
+		opts.sharedExecution = true
+		opts.backgroundExecution = true
+		opts.executionLaneID = backgroundExecLaneID(req.RequestID)
+		opts.executionLaneLimit = a.cfg.Sessions.BackgroundExec.Concurrency()
+	default:
+		// Foreground parent commands keep exclusive admission against each other
+		// and child lanes, but never wait behind background lanes.
+		opts.ignoreBackground = sharedSupported
+	}
+	var stream *execBashStream
+	if req.Stream {
+		stream = a.newExecBashStream(w, r.Context(), id, req.RequestID, req.Background, cancelExec)
+		opts.onCommandPrepared = stream.prepare
+		opts.onCommandStarted = stream.start
+		opts.onOutput = stream.output
 	}
 	resp, code, err := a.execInSessionCoreWithOptions(execCtx, id, execReq, opts)
+	// The lease is released and the process group is gone; teardown waiting on
+	// this request no longer needs to wait for the client.
+	execEntry.markReleased()
+	if stream != nil {
+		if stream.isStarted() {
+			stream.finish(resp, code, err)
+			return
+		}
+		stream.close()
+	}
 	if err != nil {
 		writeToolError(w, code, err.Error())
 		return
 	}
+	status, result := execBashToolResult(resp, code)
+	writeJSON(w, status, toolResponse{OK: status >= 200 && status < 300, Result: result})
+}
+
+// execBashToolResult maps one exec response to the exec_bash tool result and
+// HTTP status. Buffered and streamed responses share it so their results are
+// identical.
+func execBashToolResult(resp *types.ExecResponse, code int) (int, map[string]any) {
 	// Preserve the established tool transport contract: semantic execution
 	// refusals retain their HTTP status and ok:false while typed outcome fields
 	// remain additive in the structured body.
@@ -275,40 +360,76 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 			result["artifact_error"] = artifact.ErrorMessage
 		}
 	}
-	writeJSON(w, status, toolResponse{OK: status >= 200 && status < 300, Result: result})
+	return status, result
 }
 
 func execCancellationKey(sessionID, requestID string) string {
 	return sessionID + "\x00" + requestID
 }
 
+// execCancellationEntry is one active request_id-addressable exec_bash call.
+// done closes once the command has released its execution lease (after its
+// process-group cleanup) or the handler has finished, whichever is first.
+type execCancellationEntry struct {
+	sessionID  string
+	cancel     context.CancelFunc
+	background bool
+	done       chan struct{}
+	once       sync.Once
+}
+
+func (e *execCancellationEntry) markReleased() {
+	if e != nil {
+		e.once.Do(func() { close(e.done) })
+	}
+}
+
 func (a *App) registerExecCancellation(
 	sessionID, requestID string,
 	cancel context.CancelFunc,
 ) bool {
+	return a.registerExecRequest(sessionID, requestID, cancel, false) != nil
+}
+
+// registerExecRequest publishes a request_id for cancellation. It returns nil
+// when the identity is already active.
+func (a *App) registerExecRequest(
+	sessionID, requestID string,
+	cancel context.CancelFunc,
+	background bool,
+) *execCancellationEntry {
 	if a == nil || cancel == nil {
-		return false
+		return nil
 	}
 	key := execCancellationKey(sessionID, requestID)
 	a.execCancellationMu.Lock()
 	defer a.execCancellationMu.Unlock()
 	if a.execCancellations == nil {
-		a.execCancellations = make(map[string]context.CancelFunc)
+		a.execCancellations = make(map[string]*execCancellationEntry)
 	}
 	if _, exists := a.execCancellations[key]; exists {
-		return false
+		return nil
 	}
-	a.execCancellations[key] = cancel
-	return true
+	entry := &execCancellationEntry{
+		sessionID:  sessionID,
+		cancel:     cancel,
+		background: background,
+		done:       make(chan struct{}),
+	}
+	a.execCancellations[key] = entry
+	return entry
 }
 
 func (a *App) unregisterExecCancellation(sessionID, requestID string) {
 	if a == nil {
 		return
 	}
+	key := execCancellationKey(sessionID, requestID)
 	a.execCancellationMu.Lock()
-	delete(a.execCancellations, execCancellationKey(sessionID, requestID))
+	entry := a.execCancellations[key]
+	delete(a.execCancellations, key)
 	a.execCancellationMu.Unlock()
+	entry.markReleased()
 }
 
 func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
@@ -320,15 +441,15 @@ func (a *App) cancelExecBashTool(w http.ResponseWriter, r *http.Request) {
 	}
 	key := execCancellationKey(sessionID, requestID)
 	a.execCancellationMu.Lock()
-	cancel := a.execCancellations[key]
+	entry := a.execCancellations[key]
 	a.execCancellationMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if entry != nil {
+		entry.cancel()
 	}
 	writeJSON(
 		w,
 		http.StatusAccepted,
-		map[string]any{"cancelled": cancel != nil, "request_id": requestID},
+		map[string]any{"cancelled": entry != nil, "request_id": requestID},
 	)
 }
 
