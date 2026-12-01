@@ -2,6 +2,7 @@ package pty
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +31,25 @@ func startPTYForTest(t *testing.T, req StartRequest) *Session {
 		}
 	}()
 	return s
+}
+
+// Once Wait has reaped the leader, its PID may belong to another process, so
+// Signal sends nothing and drops the leader's pidfd.
+func TestEngine_SignalAfterWaitSendsNothing(t *testing.T) {
+	for _, leaderOnly := range []bool{false, true} {
+		s := startPTYForTest(t, StartRequest{Command: "true", SignalLeaderOnly: leaderOnly})
+		if s.pidfd < 0 {
+			t.Log("no pidfd support, checking the waited flag only")
+		}
+		_, _ = s.Wait()
+		if err := s.Signal(syscall.SIGTERM); !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("leaderOnly=%t: Signal after Wait = %v, want ErrProcessDone",
+				leaderOnly, err)
+		}
+		if s.pidfd != -1 {
+			t.Fatalf("leaderOnly=%t: pidfd = %d after Wait, want closed", leaderOnly, s.pidfd)
+		}
+	}
 }
 
 func TestEngine_SignalledExitReportsShellStatus(t *testing.T) {
@@ -158,4 +178,31 @@ func TestEngine_SignalLeaderOnlyTargetsLeader(t *testing.T) {
 			_, _ = s.Wait()
 		})
 	}
+}
+
+// A relaying leader that has exited relays nothing, so a relayed signal goes
+// to the group member it left behind.
+func TestEngine_SignalLeaderOnlyFallsBackToGroupAfterLeaderExit(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "member.pid")
+	s := startPTYForTest(t, StartRequest{
+		Command: "sh",
+		Args: []string{
+			"-c",
+			// The member ignores the SIGHUP the terminal sends when the leader
+			// exits. The leader exits once the member has written its pid.
+			`(trap '' HUP; exec sh -c 'echo $$ > "$1"; exec sleep 30' sh "$1") &
+			while [ ! -s "$1" ]; do sleep 0.01; done`,
+			"sh",
+			pidFile,
+		},
+		SignalLeaderOnly: true,
+	})
+	member := waitForPIDFile(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(member, syscall.SIGKILL) })
+	waitUntil(t, "leader exit", func() bool { return !processAlive(s.PID()) })
+	if err := s.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "group member exit", func() bool { return !processAlive(member) })
+	_, _ = s.Wait()
 }

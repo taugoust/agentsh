@@ -93,18 +93,23 @@ func TestExecBashSignal_RelayingWrapperDeliversOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Release()
-	lease.Runtime().SetCurrentProcessPID(wrapper.Process.Pid)
+	// Like the exec path, record that the command's process relays signals.
+	lease.Runtime().SetCurrentProcess(wrapper.Process.Pid, true)
 	entry := f.app.registerExecRequest(f.sess.ID, backgroundRequestB, func() {}, true, "")
 	if entry == nil {
 		t.Fatal("register exec request failed")
 	}
 	defer f.app.unregisterExecCancellation(f.sess.ID, backgroundRequestB)
 	entry.setCommandID("cmd-relay")
-	entry.markStarted(true)
+	entry.markStarted()
 
+	// Hold the relay so that a copy sent to the whole group would be counted
+	// apart from the relayed one (see holdRelay).
+	holdRelay(t, wrapper.Process.Pid)
 	if response := f.sendSignal(t, backgroundRequestB, "SIGINT"); !response.Signalled {
 		t.Fatalf("signal response = %+v", response)
 	}
+	releaseRelay(t, wrapper.Process.Pid)
 	waitForChildLanePath(t, filepath.Join(dir, "count"))
 	time.Sleep(300 * time.Millisecond)
 	if err := os.WriteFile(filepath.Join(dir, "stop"), nil, 0o600); err != nil {

@@ -289,8 +289,8 @@ func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
 				stream.prepare(commandID, timeout)
 			}
 		}
-		opts.onCommandStarted = func(relaysSignals bool) {
-			execEntry.markStarted(relaysSignals)
+		opts.onCommandStarted = func() {
+			execEntry.markStarted()
 			if stream != nil {
 				stream.start()
 			}
@@ -386,11 +386,10 @@ type execCancellationEntry struct {
 
 	// mu orders signal delivery against command release and lease release.
 	// Signals are sent only between started and released.
-	mu            sync.Mutex
-	commandID     string
-	started       bool
-	relaysSignals bool
-	released      bool
+	mu        sync.Mutex
+	commandID string
+	started   bool
+	released  bool
 }
 
 // controllableBy reports whether a caller may cancel or signal the request. A
@@ -415,13 +414,12 @@ func (e *execCancellationEntry) setCommandID(commandID string) {
 
 // markStarted records that the pre-exec barrier released the command. Before
 // that, a signal could reach a wrapper that has not installed its handlers.
-func (e *execCancellationEntry) markStarted(relaysSignals bool) {
+func (e *execCancellationEntry) markStarted() {
 	if e == nil {
 		return
 	}
 	e.mu.Lock()
 	e.started = true
-	e.relaysSignals = relaysSignals
 	e.mu.Unlock()
 }
 
@@ -445,11 +443,10 @@ const (
 // signal delivers sig once to every process of the command's process group,
 // like a terminal interrupt to a foreground job, while the command is
 // released and its process not yet reaped. Every exec_bash command is started
-// with Setpgid, so its PID is the PGID. A plain command's group is signalled
-// with kill(-pgid). A wrapped command's group leader is an agentsh-unixwrap
-// payload parent or jail init that relays signals; it is signalled alone and
-// relays to its group once (internal/signalrelay), because signalling its
-// group as well would deliver everything twice. It never cancels the request:
+// with Setpgid, so its PID is the PGID. The session records whether that PID
+// is an agentsh-unixwrap wrapper that relays signals, and signalCommand then
+// signals it alone or the whole group (see internal/signalrelay). It never
+// cancels the request:
 // the command decides how to react and reports its own exit status.
 func (e *execCancellationEntry) signal(
 	sess *session.Session,
@@ -463,7 +460,7 @@ func (e *execCancellationEntry) signal(
 	if !e.started || e.commandID == "" || sess == nil {
 		return false, execSignalReasonNotStarted
 	}
-	pid, running := sess.CommandProcess(e.commandID)
+	pid, relaysSignals, running := sess.CommandSignalTarget(e.commandID)
 	if !running || pid <= 0 {
 		// The PID is cleared once the command has been reaped.
 		return false, execSignalReasonFinished
@@ -480,11 +477,7 @@ func (e *execCancellationEntry) signal(
 	if pgid != pid || pgid == unix.Getpgrp() || pid == os.Getpid() {
 		return false, execSignalReasonUnavailable
 	}
-	target := -pgid
-	if e.relaysSignals {
-		target = pid
-	}
-	if err := syscall.Kill(target, sig); err != nil {
+	if err := signalCommand(pid, sig, relaysSignals); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return false, execSignalReasonFinished
 		}

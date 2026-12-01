@@ -8,8 +8,8 @@
 // kill(pid) and kill(-pgid) produce identical siginfo, so the relay cannot
 // tell a signal sent to the wrapper alone from one sent to its whole group.
 // The supervisor therefore signals the wrapper alone whenever it means the
-// command (see internal/api signalExecBashTool and the PTY signal path), and
-// the relay decides from siginfo:
+// command (see internal/api signalCommand and the PTY signal path), and the
+// relay decides from siginfo:
 //
 //   - Before the command has been registered, every signal except those sent
 //     from inside the wrapper's group is kept and delivered once it is. Once
@@ -29,12 +29,24 @@
 //     to the session leader only, is relayed to the wrapper's process group
 //     with kill(0); the wrapper's own copy is then discarded by the sender
 //     rule. A wrapper that does not lead its group relays to the child alone.
+//   - Once the command has exited or SetChild stopped relaying, the same rules
+//     pass a signal on to the members the command left in the wrapper's
+//     group, if the wrapper leads it.
+//
+// A signal that is ignored when Install runs is not caught: it stays ignored
+// for the wrapper and every child, as it would without the relay. Go keeps an
+// inherited ignore only for SIGHUP and SIGINT. For the other relayed signals
+// the Go runtime installs its own handler at startup, so Install catches them
+// and the command gets their default action, as any Go program's child would.
+// The supervisor sends a signal the wrapper ignores to the whole group
+// instead (see SignalCommand).
 //
 // A signal sent to the wrapper's whole group from outside it (for example
 // kill(-pgid) by a user) is indistinguishable from one sent to the wrapper
-// alone and therefore reaches group members twice. Supervisor timeout and
-// cancel cleanup kill the group with SIGKILL, which cannot be caught; the
-// generic kill endpoint's group SIGTERM is such an outside group signal.
+// alone and therefore reaches group members twice. Every supervisor path
+// avoids this: it sends a Relayed signal to the wrapper alone and SIGKILL,
+// which cannot be caught or relayed, to the whole group. Outside senders
+// should do the same.
 //
 // The handler is installed with sigaction from C because os/signal does not
 // expose siginfo. It uses SA_ONSTACK as the Go runtime requires.
@@ -53,10 +65,22 @@ static volatile pid_t agentsh_relay_self;
 #define AGENTSH_RELAY_STARTING ((pid_t)-2)
 static pid_t agentsh_relay_child;
 static int agentsh_relay_pending[NSIG];
+// Signals that were ignored when Install ran. They are left ignored.
+static int agentsh_relay_ignored[NSIG];
 
 static const int agentsh_relay_signals[] = {
 	SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
 };
+
+static int agentsh_relay_handles(int sig) {
+	size_t count = sizeof(agentsh_relay_signals) / sizeof(agentsh_relay_signals[0]);
+	for (size_t i = 0; i < count; i++) {
+		if (agentsh_relay_signals[i] == sig) {
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static int agentsh_relay_terminal_signal(int sig) {
 	return sig == SIGINT || sig == SIGQUIT || sig == SIGWINCH;
@@ -64,6 +88,25 @@ static int agentsh_relay_terminal_signal(int sig) {
 
 static int agentsh_relay_user_code(int code) {
 	return code == SI_USER || code == SI_QUEUE || code == SI_TKILL;
+}
+
+// agentsh_relay_group_has_it reports whether sig already reached the wrapper's
+// whole group: a terminal signal, or one sent by a member of the group.
+static int agentsh_relay_group_has_it(int sig, const siginfo_t *info, pid_t self_group) {
+	if (info->si_code == SI_KERNEL && agentsh_relay_terminal_signal(sig)) {
+		return 1;
+	}
+	return agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
+	       getpgid(info->si_pid) == self_group;
+}
+
+// agentsh_relay_to_group passes sig on to the members left in the wrapper's
+// group once its command is gone.
+static void agentsh_relay_to_group(int sig, const siginfo_t *info, pid_t self,
+                                   pid_t self_group) {
+	if (self_group == self && !agentsh_relay_group_has_it(sig, info, self_group)) {
+		(void)kill(0, sig);
+	}
 }
 
 // agentsh_relay_deliver relays sig to the command: to the child's group if it
@@ -93,21 +136,29 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	pid_t child = __atomic_load_n(&agentsh_relay_child, __ATOMIC_SEQ_CST);
 	pid_t child_group;
 
-	// A forked child keeps this handler until it execs when Go did not reset
-	// it: Go resets only signals its runtime handles, not SIGHUP or SIGINT
-	// inherited as ignored. Take the default action, as after Go's reset;
-	// swallowing a terminal signal here would lose it for the command.
+	// A forked child keeps this handler until it execs when nothing reset it:
+	// Go's forked children reset only signals its runtime handles, and a child
+	// forked from C resets nothing. Give the signal the disposition it would
+	// have after exec: the default action, or ignored if it was ignored when
+	// Install ran. Swallowing a terminal signal here would lose it for the
+	// command.
 	if (self != agentsh_relay_self) {
-		struct sigaction dfl;
-		memset(&dfl, 0, sizeof(dfl));
-		dfl.sa_handler = SIG_DFL;
-		sigemptyset(&dfl.sa_mask);
-		if (sigaction(sig, &dfl, NULL) == 0) {
+		int ignored = __atomic_load_n(&agentsh_relay_ignored[sig], __ATOMIC_SEQ_CST);
+		struct sigaction reset;
+		memset(&reset, 0, sizeof(reset));
+		reset.sa_handler = ignored ? SIG_IGN : SIG_DFL;
+		sigemptyset(&reset.sa_mask);
+		if (sigaction(sig, &reset, NULL) == 0 && !ignored) {
 			(void)kill(self, sig);
 		}
 		goto out;
 	}
-	if (info == NULL || child == -1) {
+	if (info == NULL) {
+		goto out;
+	}
+	if (child == -1) {
+		// The command is gone: pass the signal on to what it left behind.
+		agentsh_relay_to_group(sig, info, self, self_group);
 		goto out;
 	}
 	if (child == 0 || child == AGENTSH_RELAY_STARTING) {
@@ -136,17 +187,13 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	}
 	child_group = getpgid(child);
 	if (child_group <= 0) {
+		// The child has been reaped.
+		agentsh_relay_to_group(sig, info, self, self_group);
 		goto out;
 	}
-	if (child_group == self_group) {
-		// The child shares the group: drop what the group already received.
-		if (info->si_code == SI_KERNEL && agentsh_relay_terminal_signal(sig)) {
-			goto out;
-		}
-		if (agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
-		    getpgid(info->si_pid) == self_group) {
-			goto out;
-		}
+	// A child that shares the group already received what the group did.
+	if (child_group == self_group && agentsh_relay_group_has_it(sig, info, self_group)) {
+		goto out;
 	}
 	agentsh_relay_deliver(child, sig);
 out:
@@ -165,7 +212,21 @@ static int agentsh_relay_install(void) {
 	}
 	agentsh_relay_self = getpid();
 	for (size_t i = 0; i < count; i++) {
-		if (sigaction(agentsh_relay_signals[i], &action, NULL) != 0) {
+		int sig = agentsh_relay_signals[i];
+		struct sigaction old;
+		if (sigaction(sig, NULL, &old) != 0) {
+			return errno;
+		}
+		// An ignored signal stays ignored, so every child keeps the ignore
+		// across exec as it would without the relay. A second Install sees it
+		// still ignored and records it again. The handler union holds SIG_IGN
+		// whatever the flags: the Go runtime sets SA_SIGINFO even when it
+		// ignores a signal.
+		if (old.sa_handler == SIG_IGN) {
+			__atomic_store_n(&agentsh_relay_ignored[sig], 1, __ATOMIC_SEQ_CST);
+			continue;
+		}
+		if (sigaction(sig, &action, NULL) != 0) {
 			return errno;
 		}
 	}
@@ -206,8 +267,11 @@ import (
 // Install catches the relayed signals (HUP, INT, QUIT, TERM, USR1, USR2 and
 // WINCH) in the calling process, which keeps the wrapper alive to report its
 // command's status. Signals that arrive before SetChild names the command are
-// kept and delivered to it once it starts. Do not call os/signal Notify,
-// Ignore or Reset for these signals afterwards.
+// kept and delivered to it once it starts. A signal that is ignored when
+// Install runs (in Go, an inherited ignore survives only for SIGHUP and
+// SIGINT) is left ignored and not relayed, so the command inherits the ignore
+// too. Do not call os/signal Notify, Ignore or Reset for these signals
+// afterwards.
 func Install() error {
 	if errno := C.agentsh_relay_install(); errno != 0 {
 		return fmt.Errorf("install signal relay: %w", syscall.Errno(errno))
@@ -232,7 +296,14 @@ func Starting() {
 }
 
 // SetChild names the wrapper's direct child as the relay target and delivers
-// any signal kept since Install. Zero or a negative pid stops relaying.
+// any signal kept since Install. Zero or a negative pid stops relaying to the
+// child. Signals are then passed on to what is left in the wrapper's group.
 func SetChild(pid int) {
 	C.agentsh_relay_set_child(C.pid_t(pid))
+}
+
+// handles reports whether the installed handler catches sig. Tests use it to
+// keep Relayed in step with the C signal list.
+func handles(sig syscall.Signal) bool {
+	return C.agentsh_relay_handles(C.int(sig)) != 0
 }

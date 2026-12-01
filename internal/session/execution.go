@@ -106,6 +106,7 @@ type CommandRuntimeState interface {
 	SetCurrentSandboxComposition(string)
 	CurrentSandboxComposition() string
 	SetCurrentProcessPID(int)
+	SetCurrentProcess(pid int, relaysSignals bool)
 	CurrentProcessPID() int
 	SetCurrentTraceContext(string, string, string)
 	CurrentTraceContext() (string, string, string)
@@ -120,6 +121,7 @@ type CommandRuntime struct {
 
 	commandID          string
 	processPID         int
+	relaysSignals      bool
 	sensitive          bool
 	provenance         policy.CommandProvenance
 	sandboxComposition string
@@ -209,13 +211,31 @@ func (r *CommandRuntime) CurrentSandboxComposition() string {
 	return r.sandboxComposition
 }
 
+// SetCurrentProcessPID records a process that does not relay signals.
 func (r *CommandRuntime) SetCurrentProcessPID(pid int) {
+	r.SetCurrentProcess(pid, false)
+}
+
+// SetCurrentProcess records the command's process. relaysSignals is true when
+// it is an agentsh-unixwrap wrapper that relays signals to its process group
+// (see internal/signalrelay).
+func (r *CommandRuntime) SetCurrentProcess(pid int, relaysSignals bool) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	r.processPID = pid
+	r.relaysSignals = pid > 0 && relaysSignals
 	r.mu.Unlock()
+}
+
+func (r *CommandRuntime) currentProcess() (int, bool) {
+	if r == nil {
+		return 0, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.processPID, r.relaysSignals
 }
 
 func (r *CommandRuntime) CurrentProcessPID() int {
@@ -555,6 +575,7 @@ func (s *Session) releaseExecution(lease *ExecutionLease) {
 	if !lease.shared {
 		s.currentCommandID = ""
 		s.currentProcPID = 0
+		s.currentProcRelaysSignals = false
 		s.currentExecutionSensitive = false
 		s.currentCommandProvenance = policy.CommandProvenanceNone
 		s.currentSandboxComposition = ""
@@ -890,23 +911,31 @@ func (s *Session) ActiveCommandProcesses() []int {
 // singleton. Shared commands are looked up in the command registry; exclusive
 // paths retain the legacy fallback.
 func (s *Session) CommandProcess(commandID string) (int, bool) {
+	pid, _, running := s.CommandSignalTarget(commandID)
+	return pid, running
+}
+
+// CommandSignalTarget is CommandProcess that also reports whether the process
+// is a wrapper that relays signals to its process group. Such a wrapper must
+// be signalled alone, except with SIGKILL (see internal/signalrelay).
+func (s *Session) CommandSignalTarget(commandID string) (pid int, relaysSignals, running bool) {
 	if s == nil || commandID == "" {
-		return 0, false
+		return 0, false, false
 	}
 	s.execAdmissionMu.Lock()
 	state, registered := s.execActiveCommands[commandID]
 	s.execAdmissionMu.Unlock()
 	if registered && state != nil {
-		if pid := state.CurrentProcessPID(); pid > 0 {
-			return pid, true
+		if pid, relays := state.currentProcess(); pid > 0 {
+			return pid, relays, true
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.currentCommandID == commandID {
-		return s.currentProcPID, true
+		return s.currentProcPID, s.currentProcRelaysSignals, true
 	}
 	// A shared command can be admitted but still be in policy/pre-start setup.
 	// Preserve "running, PID not yet available" for the kill API in that window.
-	return 0, registered
+	return 0, false, registered
 }
