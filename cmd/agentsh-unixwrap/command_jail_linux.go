@@ -284,6 +284,7 @@ func runCommandJailStage(
 	}
 	_ = unix.Close(controlFD)
 
+	relayStarting()
 	child, err := os.StartProcess(cmdPath, args, &os.ProcAttr{
 		Env:   env,
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},

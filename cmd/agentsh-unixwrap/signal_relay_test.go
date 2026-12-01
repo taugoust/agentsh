@@ -50,6 +50,9 @@ type signalRelayOptions struct {
 	selfKill   bool
 	exitOnTrap bool
 	delayStart bool
+	// delayRelay widens the gap between the command's start and relayTo, so
+	// a signal can reach the started command before the relay names it.
+	delayRelay bool
 	terminal   *os.File
 }
 
@@ -85,6 +88,9 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 	}
 	if opts.delayStart {
 		cmd.Env = append(cmd.Env, "DELAY_START=1")
+	}
+	if opts.delayRelay {
+		cmd.Env = append(cmd.Env, "DELAY_RELAY=1")
 	}
 	output := &strings.Builder{}
 	cmd.Stdout, cmd.Stderr = output, output
@@ -193,6 +199,9 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if os.Getenv(signalRelayOwnPGEnv) == "1" {
 		attr.Setpgid = true
+	} else {
+		// Like the command-jail init, which starts its command in its group.
+		relayStarting()
 	}
 	child, err := os.StartProcess(
 		os.Getenv("BASH_PATH"),
@@ -205,6 +214,11 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	)
 	if err != nil {
 		os.Exit(2)
+	}
+	if os.Getenv("DELAY_RELAY") != "" {
+		// Long enough for the test to see "ready" and press the key, short
+		// enough that a kept copy lands within finish's 300 ms window.
+		time.Sleep(150 * time.Millisecond)
 	}
 	stop := relayTo(child.Pid)
 	state, err := child.Wait()
@@ -266,12 +280,19 @@ func TestSignalRelay_TerminalInterruptReachesCommandOnce(t *testing.T) {
 			}
 		}
 	}()
-	run := startSignalRelayWrapper(t, signalRelayOptions{signal: "INT", terminal: slave})
-	if _, err := master.Write([]byte{0x03}); err != nil {
-		t.Fatal(err)
-	}
-	if got := run.finish(); got != "1" {
-		t.Fatalf("SIGINT deliveries = %s, want 1", got)
+	for _, delayRelay := range []bool{false, true} {
+		// With delayRelay the key is pressed after the command started but
+		// before relayTo names it; the relay must not keep and later
+		// deliver a terminal signal the command already received.
+		run := startSignalRelayWrapper(t, signalRelayOptions{
+			signal: "INT", terminal: slave, delayRelay: delayRelay,
+		})
+		if _, err := master.Write([]byte{0x03}); err != nil {
+			t.Fatal(err)
+		}
+		if got := run.finish(); got != "1" {
+			t.Fatalf("delayRelay=%t: SIGINT deliveries = %s, want 1", delayRelay, got)
+		}
 	}
 }
 
