@@ -545,6 +545,7 @@ func (a *App) Router() http.Handler {
 		r.Use(requireUnixSocketTransport)
 	}
 	r.Use(a.authMiddleware)
+	r.Use(a.childPeerGuard)
 
 	if a.cfg.Metrics.Enabled && a.cfg.Metrics.Path != "" && a.metrics != nil {
 		r.Get(a.cfg.Metrics.Path, func(w http.ResponseWriter, r *http.Request) {
@@ -1631,7 +1632,7 @@ func (a *App) killCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmdID := chi.URLParam(r, "cmdID")
-	pid, running := s.CommandProcess(cmdID)
+	pid, relaysSignals, running := s.CommandSignalTarget(cmdID)
 	if !running {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "command not running"})
 		return
@@ -1641,12 +1642,8 @@ func (a *App) killCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Send to process group; terminate gracefully first, then forcefully.
-	_ = killProcess(pid)
-	go func() {
-		time.Sleep(2 * time.Second)
-		_ = killProcessHard(pid)
-	}()
+	// Terminate gracefully first, then kill the process group.
+	terminateCommand(pid, relaysSignals)
 
 	ev := types.Event{
 		ID:        uuid.NewString(),

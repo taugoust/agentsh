@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func newOutputArtifactTestSession(t *testing.T, maxBytes int64) (*Session, string) {
@@ -170,6 +172,71 @@ func TestOutputArtifact_OpenRejectsIdentityReplacement(t *testing.T) {
 	if file, _, err := s.OpenOutputArtifact(artifact.Path); err == nil {
 		_ = file.Close()
 		t.Fatal("OpenOutputArtifact accepted a replaced symlink")
+	}
+}
+
+func TestOutputArtifact_OpenRejectsRacingReplacementWithoutBlocking(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(t *testing.T, path string)
+	}{
+		{
+			name: "symlink",
+			replace: func(t *testing.T, path string) {
+				secret := filepath.Join(t.TempDir(), "secret")
+				if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+					t.Error(err)
+				}
+				if err := os.Symlink(secret, path); err != nil {
+					t.Error(err)
+				}
+			},
+		},
+		{
+			name: "fifo",
+			replace: func(t *testing.T, path string) {
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Errorf("mkfifo: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newOutputArtifactTestSession(t, 1024)
+			artifact, err := s.WriteOutputArtifact("stdout", strings.NewReader("safe"))
+			if err != nil {
+				t.Fatalf("WriteOutputArtifact: %v", err)
+			}
+			outputArtifactBeforeOpenHook = func(path string) {
+				if err := os.Remove(path); err != nil {
+					t.Error(err)
+					return
+				}
+				tc.replace(t, path)
+			}
+			t.Cleanup(func() { outputArtifactBeforeOpenHook = func(string) {} })
+
+			done := make(chan error, 1)
+			go func() {
+				file, _, err := s.OpenOutputArtifact(artifact.Path)
+				if err == nil {
+					_ = file.Close()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("OpenOutputArtifact accepted a file swapped in before the open")
+				}
+			case <-time.After(5 * time.Second):
+				if w, err := os.OpenFile(artifact.Path, os.O_RDWR, 0); err == nil {
+					_ = w.Close()
+				}
+				<-done
+				t.Fatal("OpenOutputArtifact blocked on a swapped-in FIFO")
+			}
+		})
 	}
 }
 

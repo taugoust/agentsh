@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -109,8 +111,19 @@ func (f *readLeaseFixture) call(
 	header map[string]string,
 ) (*httptest.ResponseRecorder, int) {
 	t.Helper()
+	return f.callAs(t, os.Getpid(), sessionID, tool, body, header)
+}
+
+// callAs is call from the process peer, such as a child's.
+func (f *readLeaseFixture) callAs(
+	t *testing.T,
+	peer int,
+	sessionID, tool, body string,
+	header map[string]string,
+) (*httptest.ResponseRecorder, int) {
+	t.Helper()
 	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- f.serve(sessionID, tool, body, header) }()
+	go func() { done <- f.serveAs(peer, sessionID, tool, body, header) }()
 	raised := 0
 	deadline := time.After(5 * time.Second)
 	for {
@@ -138,10 +151,19 @@ func (f *readLeaseFixture) serve(
 	sessionID, tool, body string,
 	header map[string]string,
 ) *httptest.ResponseRecorder {
+	return f.serveAs(os.Getpid(), sessionID, tool, body, header)
+}
+
+// serveAs is serve from the process peer.
+func (f *readLeaseFixture) serveAs(
+	peer int,
+	sessionID, tool, body string,
+	header map[string]string,
+) *httptest.ResponseRecorder {
 	ctx := context.WithValue(
 		context.Background(),
 		ctxKeyUnixPeer,
-		unixHTTPPeer{PID: os.Getpid(), Supported: true},
+		unixHTTPPeer{PID: peer, Supported: true},
 	)
 	req := httptest.NewRequest(
 		http.MethodPost,
@@ -163,6 +185,44 @@ func (f *readLeaseFixture) read(
 ) (*httptest.ResponseRecorder, int) {
 	t.Helper()
 	return f.call(t, f.sess.ID, "read_file", body, header)
+}
+
+func (f *readLeaseFixture) readAs(
+	t *testing.T,
+	peer int,
+	body string,
+	header map[string]string,
+) (*httptest.ResponseRecorder, int) {
+	t.Helper()
+	return f.callAs(t, peer, f.sess.ID, "read_file", body, header)
+}
+
+// startChild starts a stand-in child process with an active capability for
+// lane and returns its PID and capability.
+func (f *readLeaseFixture) startChild(
+	t *testing.T,
+	lane string,
+) (int, *childCapabilityHandle) {
+	t.Helper()
+	child := exec.Command("sleep", "30")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	pid := child.Process.Pid
+	handle, err := f.app.mintChildCapability(f.sess.ID, lane, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.app.activateChildCapability(handle, pid, pid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.app.revokeChildCapability(handle, errChildCapabilityRevoked) })
+	return pid, handle
 }
 
 func leaseBody(path, lease string) string {
@@ -468,27 +528,52 @@ func TestReadFileLease_CrossSessionRefused(t *testing.T) {
 
 func TestReadFileLease_CrossLaneRefusedAndRevocationEnds(t *testing.T) {
 	f := newReadLeaseFixture(t)
-	child := activeChildCapabilityForTest(t, f.app, f.sess, "lane-a")
+	// Each child is its own process, as a child Pi is. A header-less request
+	// from a child is attributed to its lane by the child peer guard.
+	childPID, child := f.startChild(t, "lane-a")
 	childHeader := map[string]string{childCapabilityHeader: child.token}
-	other := activeChildCapabilityForTest(t, f.app, f.sess, "lane-b")
+	otherPID, other := f.startChild(t, "lane-b")
 	otherHeader := map[string]string{childCapabilityHeader: other.token}
+	parentPID := os.Getpid()
 
 	parentToken := f.grant(t, nil)
-	childToken := f.grant(t, childHeader)
+	rec, raised := f.readAs(t, childPID, leaseBody("watched.log", `{"ttl_ms":60000}`),
+		childHeader)
+	childToken, _ := leaseInfo(t, rec)["token"].(string)
+	if raised != 1 || childToken == "" {
+		t.Fatalf("child grant raised %d approvals: %s", raised, rec.Body.String())
+	}
 	for _, tc := range []struct {
+		name   string
 		token  string
+		peer   int
 		header map[string]string
 	}{
-		{parentToken, childHeader},
-		{childToken, nil},
-		{childToken, otherHeader},
+		{"child with header uses parent lease", parentToken, childPID, childHeader},
+		{"header-less child uses parent lease", parentToken, childPID, nil},
+		{"parent uses child lease", childToken, parentPID, nil},
+		{"other child uses child lease", childToken, otherPID, otherHeader},
+		{"header-less other child uses child lease", childToken, otherPID, nil},
 	} {
-		rec, raised := f.read(t, leaseBody("watched.log", tokenLease(tc.token, "")), tc.header)
-		expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseMismatch)
+		rec, raised := f.readAs(t, tc.peer, leaseBody("watched.log", tokenLease(tc.token, "")),
+			tc.header)
+		if response := decodeToolResponse(t, rec.Body.Bytes()); rec.Code !=
+			http.StatusForbidden || response.Code != toolErrorReadLeaseMismatch || raised != 0 {
+			t.Fatalf("%s = %d raised %d %s", tc.name, rec.Code, raised, rec.Body.String())
+		}
 	}
-	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(childToken, "")), childHeader)
-	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
-		t.Fatalf("child reuse raised %d, lease = %#v", raised, info)
+	// Neither the parent nor another child can release the child's lease.
+	release := fmt.Sprintf(`{"token":%q}`, childToken)
+	for _, peer := range []int{otherPID, parentPID} {
+		rec, _ := f.callAs(t, peer, f.sess.ID, "release_read_lease", release, nil)
+		expectLeaseRefusal(t, rec, 0, toolErrorReadLeaseMismatch)
+	}
+	for _, header := range []map[string]string{childHeader, nil} {
+		rec, raised := f.readAs(t, childPID,
+			leaseBody("watched.log", tokenLease(childToken, "")), header)
+		if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
+			t.Fatalf("child reuse raised %d, lease = %#v", raised, info)
+		}
 	}
 
 	f.app.revokeChildCapability(child, errChildCapabilityRevoked)
@@ -499,7 +584,8 @@ func TestReadFileLease_CrossLaneRefusedAndRevocationEnds(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	rec, _ = f.read(t, leaseBody("watched.log", tokenLease(childToken, "")), childHeader)
+	rec, _ = f.readAs(t, childPID, leaseBody("watched.log", tokenLease(childToken, "")),
+		childHeader)
 	if response := decodeToolResponse(t, rec.Body.Bytes()); rec.Code != http.StatusForbidden ||
 		response.Code != toolErrorChildCapabilityRevoked {
 		t.Fatalf("revoked child read = %d %s", rec.Code, rec.Body.String())
@@ -840,5 +926,135 @@ func TestReadFileLease_ConcurrentIdentityChange(t *testing.T) {
 	if rec := f.serve(f.sess.ID, "read_file", body, nil); rec.Code != http.StatusForbidden ||
 		f.leaseCount() != 0 {
 		t.Fatalf("lease survived rotation: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// symlinkLeaseFixture makes watched.log a symlink to first.txt and has both
+// need approval, under the rules watchedRule and targetRule.
+func symlinkLeaseFixture(t *testing.T) (*readLeaseFixture, string) {
+	t.Helper()
+	f := newReadLeaseFixture(t)
+	first := filepath.Join(f.workspace, "first.txt")
+	if err := os.WriteFile(first, []byte("first.txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(first, f.path); err != nil {
+		t.Fatal(err)
+	}
+	f.setTwoRules(t, "watched-approve", "target-approve")
+	return f, first
+}
+
+// setTwoRules makes reads of watched.log and of first.txt need approval.
+func (f *readLeaseFixture) setTwoRules(t *testing.T, watchedRule, targetRule string) {
+	t.Helper()
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "read-lease-two-paths",
+		FileRules: []policy.FileRule{
+			{
+				Name:       watchedRule,
+				Paths:      []string{"/**/watched.log"},
+				Operations: []string{"read"},
+				Decision:   "approve",
+			},
+			{
+				Name:       targetRule,
+				Paths:      []string{"/**/first.txt"},
+				Operations: []string{"read"},
+				Decision:   "approve",
+			},
+			{Name: "allow-all", Paths: []string{"/**"}, Operations: []string{"*"},
+				Decision: "allow"},
+		},
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.SwapPolicy(engine)
+}
+
+func (f *readLeaseFixture) leaseRules(t *testing.T) map[string]string {
+	t.Helper()
+	store := f.app.readLeaseStore()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.leases) != 1 {
+		t.Fatalf("leases = %d, want 1", len(store.leases))
+	}
+	for _, lease := range store.leases {
+		return lease.rules
+	}
+	return nil
+}
+
+func TestReadFileLease_CoversEveryPathOrNone(t *testing.T) {
+	f, first := symlinkLeaseFixture(t)
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":60000}`), nil)
+	info := leaseInfo(t, rec)
+	token, _ := info["token"].(string)
+	if raised != 2 || info["status"] != "granted" || token == "" {
+		t.Fatalf("grant raised %d approvals, lease = %#v", raised, info)
+	}
+	rules := f.leaseRules(t)
+	if rules[f.path] != "watched-approve" || rules[first] != "target-approve" {
+		t.Fatalf("lease rules = %#v", rules)
+	}
+
+	// The lease replaces both approvals.
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
+		t.Fatalf("reuse raised %d approvals, lease = %#v", raised, info)
+	}
+
+	// When one path's rule changes, the lease covers none of them: it ends,
+	// both paths are approved again, and the new lease covers both.
+	f.setTwoRules(t, "watched-approve", "target-approve-v2")
+	body := fmt.Sprintf(`{"path":"watched.log","byte_offset":0,"lease":`+
+		`{"token":%q,"fallback":"approval","ttl_ms":60000}}`, token)
+	rec, raised = f.read(t, body, nil)
+	info = leaseInfo(t, rec)
+	if raised != 2 || info["status"] != "granted" ||
+		info["refused_code"] != toolErrorReadLeasePolicyChanged {
+		t.Fatalf("re-approval raised %d approvals, lease = %#v", raised, info)
+	}
+	rules = f.leaseRules(t)
+	if rules[f.path] != "watched-approve" || rules[first] != "target-approve-v2" {
+		t.Fatalf("new lease rules = %#v", rules)
+	}
+}
+
+func TestReadFileLease_GrantNeedsThePathToStillResolveToTheTarget(t *testing.T) {
+	f, first := symlinkLeaseFixture(t)
+	second := filepath.Join(f.workspace, "second.txt")
+	if err := os.WriteFile(second, []byte("second.txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The link moves after the read, before the grant.
+	readLeaseBeforeGrantHook = func() {
+		tmp := f.path + ".tmp"
+		if err := os.Symlink(second, tmp); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(tmp, f.path); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { readLeaseBeforeGrantHook = func() {} })
+
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":60000}`), nil)
+	info := leaseInfo(t, rec)
+	if raised != 2 || info["status"] != "not_granted" || info["reason"] != "target_changed" {
+		t.Fatalf("grant raised %d approvals, lease = %#v", raised, info)
+	}
+	result := resultMap(t, decodeToolResponse(t, rec.Body.Bytes()))
+	if got := byteRangeContent(t, result); got != "first.txt" {
+		t.Fatalf("read %q, want the checked target %s", got, first)
+	}
+	if f.leaseCount() != 0 {
+		t.Fatal("a lease was stored for a path that moved")
 	}
 }

@@ -512,7 +512,7 @@ func fileSyscallName(nr int32) string {
 // resolvePathAt reads a confirmed NUL-terminated pathname from tracee memory
 // and resolves a policy path relative to the supplied dirfd.
 func resolvePathAt(pid int, dirfd int32, pathPtr uint64) (string, error) {
-	_, resolved, err := resolvePathAtDetailed(pid, dirfd, pathPtr, false)
+	_, resolved, err := resolvePathAtDetailed(pid, dirfd, pathPtr, false, viewUnknown)
 	return resolved, err
 }
 
@@ -521,7 +521,7 @@ func resolvePathAtWithRaw(
 	dirfd int32,
 	pathPtr uint64,
 ) (rawPath, resolvedPath string, err error) {
-	return resolvePathAtDetailed(pid, dirfd, pathPtr, false)
+	return resolvePathAtDetailed(pid, dirfd, pathPtr, false, viewUnknown)
 }
 
 func resolvePathAtWithRawFallback(
@@ -529,7 +529,7 @@ func resolvePathAtWithRawFallback(
 	dirfd int32,
 	pathPtr uint64,
 ) (rawPath, resolvedPath string, err error) {
-	return resolvePathAtDetailed(pid, dirfd, pathPtr, true)
+	return resolvePathAtDetailed(pid, dirfd, pathPtr, true, viewUnknown)
 }
 
 func resolvePathAtDetailed(
@@ -537,6 +537,7 @@ func resolvePathAtDetailed(
 	dirfd int32,
 	pathPtr uint64,
 	useFallback bool,
+	view viewState,
 ) (string, string, error) {
 	var rawPath string
 	var err error
@@ -552,19 +553,67 @@ func resolvePathAtDetailed(
 	if filepath.IsAbs(rawPath) {
 		return rawPath, filepath.Clean(rawPath), nil
 	}
-	if dirfd == int32(unix.AT_FDCWD) {
-		cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
-		if err != nil {
-			return rawPath, "", fmt.Errorf("resolve cwd for pid %d: %w", pid, err)
-		}
-		return rawPath, filepath.Clean(filepath.Join(cwd, rawPath)), nil
-	}
-
-	dirPath, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, dirfd))
+	dirPath, err := traceeDirPath(pid, dirfd, view)
 	if err != nil {
-		return rawPath, "", fmt.Errorf("resolve fd %d for pid %d: %w", dirfd, pid, err)
+		return rawPath, "", err
 	}
 	return rawPath, filepath.Clean(filepath.Join(dirPath, rawPath)), nil
+}
+
+// viewState says whether a tracee is known to share the supervisor's root
+// and mount namespace.
+type viewState int8
+
+const (
+	viewUnknown viewState = iota
+	viewShared
+	viewSeparate
+)
+
+// traceeDirPath returns the directory that dirfd (or AT_FDCWD, the working
+// directory) names for pid, as the tracee sees it.
+func traceeDirPath(pid int, dirfd int32, view viewState) (string, error) {
+	link := fmt.Sprintf("/proc/%d/fd/%d", pid, dirfd)
+	if dirfd == int32(unix.AT_FDCWD) {
+		link = fmt.Sprintf("/proc/%d/cwd", pid)
+	}
+	path, err := os.Readlink(link)
+	if err != nil {
+		return "", fmt.Errorf("resolve dirfd %d for pid %d: %w", dirfd, pid, err)
+	}
+	if view == viewShared {
+		// The link is rendered from the supervisor's root, which is the
+		// tracee's too.
+		return path, nil
+	}
+	return traceeViewPath(pid, path), nil
+}
+
+// traceeViewPath turns a path read from a /proc/<pid> link, which the kernel
+// renders relative to the supervisor's root, into the path the tracee sees
+// when its root is a directory below the supervisor's root.
+func traceeViewPath(pid int, path string) string {
+	view, _ := traceeViewPathBelowRoot(pid, path)
+	return view
+}
+
+// traceeViewPathBelowRoot is traceeViewPath that also reports whether the
+// path lies below the tracee's root, so the tracee can reach it by name.
+func traceeViewPathBelowRoot(pid int, path string) (string, bool) {
+	root, err := os.Readlink(fmt.Sprintf("/proc/%d/root", pid))
+	if err != nil || !filepath.IsAbs(root) {
+		return path, false
+	}
+	if root == "/" {
+		return path, true
+	}
+	if path == root {
+		return "/", true
+	}
+	if rest, ok := strings.CutPrefix(path, root+"/"); ok {
+		return "/" + rest, true
+	}
+	return path, false
 }
 
 // resolveProcFD detects and resolves /proc/self/fd/N, /proc/thread-self/fd/N,
@@ -580,6 +629,11 @@ func resolvePathAtDetailed(
 // path. Pseudo-paths (pipe:[...], socket:[...], anon_inode:[...]) are left
 // as-is since they are not subject to file policy.
 func resolveProcFD(pid int, path string) (string, bool) {
+	// Every alias starts with /proc/ or /dev/. Return early for the rest, so
+	// ordinary paths do not pay for reading the tracee's status file.
+	if !strings.HasPrefix(path, "/proc/") && !strings.HasPrefix(path, "/dev/") {
+		return path, false
+	}
 	var fdStr string
 
 	switch {
@@ -634,7 +688,8 @@ func resolveProcFD(pid int, path string) (string, bool) {
 		}
 		target = filepath.Clean(target + suffix)
 	}
-	return target, true
+	// The link renders the path for the supervisor; policy sees the tracee's.
+	return traceeViewPath(pid, target), true
 }
 
 // matchesProcPidFD checks if path matches /proc/<N>/fd/<M> where N is either

@@ -81,11 +81,20 @@ pkgs.lib.mergeAttrsList [
         nix = sessionNix;
       }
     );
+    pty-command-jail-vm = onLinux "agentsh-pty-command-jail-vm" (
+      import ./pty-command-jail-vm.nix { inherit pkgs self; }
+    );
     detached-supervisor-systemd-expiry = onLinux "agentsh-detached-supervisor-systemd-expiry" (
       import ./detached-supervisor-systemd-expiry.nix { inherit pkgs self; }
     );
     proxy-loopback-ownership = onLinux "agentsh-proxy-loopback-ownership" (
       import ./proxy-loopback-ownership.nix { inherit pkgs self; }
+    );
+    nocgo-compile = onLinux "agentsh-nocgo-compile" (
+      import ./nocgo-compile.nix { inherit pkgs helpers; }
+    );
+    jail-supervisor-socket-isolation = onLinux "agentsh-jail-supervisor-socket-isolation" (
+      import ./jail-supervisor-socket-isolation.nix { inherit pkgs self; }
     );
   }
 ]

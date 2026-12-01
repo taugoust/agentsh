@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -90,23 +91,19 @@ func ServeNotify(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				var target os.FileInfo
-				var resolveErr error
-				if pol.HasUnixSocketGuard() {
-					target, resolveErr = socketTargetForPolicy(
-						int(ctxReq.PID),
-						path,
-						abstract,
-					)
-				}
-				dec := pol.CheckUnixSocketTarget(path, target, resolveErr, op)
-				allow = dec.EffectiveDecision == types.DecisionAllow
+				verdict := evaluateUnixSocket(pol, ctxReq.PID, path, abstract, op)
+				allow = verdict.Allowed()
 				if !allow {
-					errno = int32(unix.EACCES)
-					ev = buildUnixSocketEvent(emit, sessID, dec, path, abstract, op)
+					errno = int32(verdict.Errno)
+					if verdict.Audit {
+						ev = buildUnixSocketEvent(
+							emit, sessID, verdict.Decision, path, abstract, op,
+						)
+					}
 				}
 			}
 		}
+		// Continuing is racy for path checks. See evaluateUnixSocket.
 		if allow {
 			if err := NotifRespondContinue(int(scmpFD), req.ID); err != nil {
 				slog.Debug("unix socket: continue response failed", "error", err)
@@ -441,23 +438,19 @@ func ServeNotifyWithExecve(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				var target os.FileInfo
-				var resolveErr error
-				if pol.HasUnixSocketGuard() {
-					target, resolveErr = socketTargetForPolicy(
-						int(ctxReq.PID),
-						path,
-						abstract,
-					)
-				}
-				dec := pol.CheckUnixSocketTarget(path, target, resolveErr, op)
-				allow = dec.EffectiveDecision == types.DecisionAllow
+				verdict := evaluateUnixSocket(pol, ctxReq.PID, path, abstract, op)
+				allow = verdict.Allowed()
 				if !allow {
-					errno = int32(unix.EACCES)
-					ev = buildUnixSocketEvent(emit, sessID, dec, path, abstract, op)
+					errno = int32(verdict.Errno)
+					if verdict.Audit {
+						ev = buildUnixSocketEvent(
+							emit, sessID, verdict.Decision, path, abstract, op,
+						)
+					}
 				}
 			}
 		}
+		// Continuing is racy for path checks. See evaluateUnixSocket.
 		if allow {
 			if err := NotifRespondContinue(int(scmpFD), req.ID); err != nil {
 				slog.Debug("unix socket: continue response failed", "error", err)
@@ -916,6 +909,168 @@ func annotateFileLookupEvent(event *types.Event, result FileLookupResult, suppre
 // handleFileNotification processes a file syscall notification.
 // It reads the path from the tracee process, builds a FileRequest,
 // and calls the file handler to make a decision.
+// fileNotificationRequest reads the pathnames of a file syscall from tracee
+// memory and builds its policy request. Reading uses ProcessVMReadv, which can
+// fail under Yama ptrace_scope=1 for children in the `agentsh wrap` path.
+// Mutating syscalls then retry through /proc/<pid>/mem, so deny rules are
+// still evaluated for writes. The second path of rename and link is always
+// mutating.
+func fileNotificationRequest(
+	pid int,
+	nr int32,
+	fileArgs FileArgs,
+	sessID string,
+) (FileRequest, error) {
+	// Whether the tracee shares the supervisor's view decides how its paths
+	// are rendered and resolved. Learn it once, for syscalls whose targets
+	// are checked. The check compares the tracee with this thread's root and
+	// mount namespace, so the lookups that rely on it stay on this thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	view := viewUnknown
+	targets := checksSymlinkTargets(nr, fileArgs.Flags)
+	if targets {
+		view = viewSeparate
+		if sharesSupervisorView(pid) {
+			view = viewShared
+		}
+	}
+	rawPath, path, err := resolvePathAtDetailed(pid, fileArgs.Dirfd, fileArgs.PathPtr, false, view)
+	if err != nil && !isReadOnlyFileOp(nr, fileArgs.Flags) {
+		rawPath, path, err = resolvePathAtDetailed(
+			pid, fileArgs.Dirfd, fileArgs.PathPtr, true, view,
+		)
+	}
+	if err != nil {
+		return FileRequest{}, fmt.Errorf("resolve path: %w", err)
+	}
+	var rawPath2, path2 string
+	if fileArgs.HasSecondPath {
+		rawPath2, path2, err = resolvePathAtDetailed(
+			pid, fileArgs.Dirfd2, fileArgs.PathPtr2, false, view,
+		)
+		if err != nil {
+			rawPath2, path2, err = resolvePathAtDetailed(
+				pid, fileArgs.Dirfd2, fileArgs.PathPtr2, true, view,
+			)
+		}
+		if err != nil {
+			return FileRequest{}, fmt.Errorf("resolve second path: %w", err)
+		}
+	}
+	inRoot := resolvesInRoot(nr, fileArgs)
+	if inRoot {
+		// RESOLVE_IN_ROOT makes dirfd the root: an absolute path and ".."
+		// stay below it.
+		base, err := traceeDirPath(pid, fileArgs.Dirfd, view)
+		if err != nil {
+			return FileRequest{}, fmt.Errorf("resolve path: %w", err)
+		}
+		path = filepath.Join(base, filepath.Clean("/"+rawPath))
+	}
+
+	// Resolve /proc/self/fd/N, /proc/<pid>/fd/N and /dev/fd/N aliases before
+	// policy evaluation and emulation. Without this, emulateOpenat would open
+	// /proc/<pid>/root/proc/self/fd/N in the supervisor's context.
+	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
+		path = resolved
+	}
+	if path2 != "" {
+		if resolved, wasProcFD := resolveProcFD(pid, path2); wasProcFD {
+			path2 = resolved
+		}
+	}
+
+	lookup := fileArgs.fileLookupRequest(pid, nr, rawPath, path)
+	request := FileRequest{
+		PID:       pid,
+		Syscall:   nr,
+		Path:      path,
+		Path2:     path2,
+		Operation: syscallToOperation(nr, fileArgs.Flags),
+		Flags:     fileArgs.Flags,
+		Mode:      fileArgs.Mode,
+		Lookup:    &lookup,
+		SessionID: sessID,
+	}
+	if targets {
+		resolveFileRequestTargets(
+			&request, fileArgs, [2]string{rawPath, rawPath2}, inRoot, view,
+		)
+	}
+	return request, nil
+}
+
+// resolvesInRoot reports an openat2 with RESOLVE_IN_ROOT.
+func resolvesInRoot(nr int32, fileArgs FileArgs) bool {
+	return nr == unix.SYS_OPENAT2 && fileArgs.ResolveFlags&unix.RESOLVE_IN_ROOT != 0
+}
+
+// resolveFileRequestTargets records the symlink targets of the request paths
+// as the tracee sees them. It resolves the raw pathnames from the syscall's
+// dirfds, so ".." after a symlink leads where the kernel goes. An error is
+// recorded in TargetError, and Prepare denies the syscall when enforcing.
+func resolveFileRequestTargets(
+	request *FileRequest,
+	fileArgs FileArgs,
+	raw [2]string,
+	inRoot bool,
+	view viewState,
+) {
+	target, err := resolveTraceePath(traceeLookup{
+		PID:         request.PID,
+		Dirfd:       fileArgs.Dirfd,
+		Raw:         raw[0],
+		FollowFinal: followsFinalSymlink(request.Syscall, fileArgs),
+		InRoot:      inRoot,
+		View:        view,
+	})
+	var target2 traceePath
+	if err == nil && fileArgs.HasSecondPath {
+		target2, err = resolveTraceePath(traceeLookup{
+			PID:   request.PID,
+			Dirfd: fileArgs.Dirfd2,
+			Raw:   raw[1],
+			View:  view,
+		})
+	}
+	if err != nil {
+		request.TargetError = err.Error()
+		return
+	}
+	request.ResolvedPath = target.Path
+	request.ResolvedExact = target.Exact
+	request.ResolvedInfo = target.Info
+	request.ResolvedPath2 = target2.Path
+	request.ResolvedViaForeignLink = target.ViaForeignLink || target2.ViaForeignLink
+}
+
+// respondFileRequestError answers a notification whose request could not be
+// built: deny in enforcing mode, otherwise let the syscall continue.
+func respondFileRequestError(
+	fd seccomp.ScmpFd,
+	req *seccomp.ScmpNotifReq,
+	h *FileHandler,
+	prefix, sessID string,
+	err error,
+) {
+	pid := int(req.Pid)
+	if h.Enforce() {
+		slog.Warn(prefix+": cannot build file request, denying in enforced mode",
+			"pid", pid, "error", err, "session_id", sessID)
+		if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
+			slog.Error(prefix+": deny response failed after request error",
+				"pid", pid, "error", err)
+		}
+		return
+	}
+	slog.Debug(prefix+": cannot build file request",
+		"pid", pid, "error", err, "session_id", sessID)
+	if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+		slog.Debug(prefix+": continue response failed", "pid", pid, "error", err)
+	}
+}
+
 func handleFileNotification(
 	goCtx context.Context,
 	fd seccomp.ScmpFd,
@@ -968,90 +1123,12 @@ func handleFileNotification(
 		fileArgs.applyOpenHow(how)
 	}
 
-	// Resolve primary path while retaining the exact raw pathname. For
-	// mutating operations, retry with /proc/<pid>/mem fallback when
-	// ProcessVMReadv fails (Yama ptrace_scope).
-	rawPath, path, err := resolvePathAtWithRaw(pid, fileArgs.Dirfd, fileArgs.PathPtr)
+	frequest, err := fileNotificationRequest(pid, args.Nr, fileArgs, sessID)
 	if err != nil {
-		if !isReadOnlyFileOp(args.Nr, fileArgs.Flags) {
-			rawPath, path, err = resolvePathAtWithRawFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
-		}
-		if err != nil {
-			slog.Debug(
-				"file handler: failed to resolve path",
-				"pid",
-				pid,
-				"error",
-				err,
-				"enforce",
-				h.Enforce(),
-			)
-			if h.Enforce() {
-				if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
-					slog.Error(
-						"file handler: deny response failed after path resolution error",
-						"pid",
-						pid,
-						"error",
-						err,
-					)
-				}
-			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-				slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
-			}
-			return
-		}
+		respondFileRequestError(fd, req, h, "file handler", sessID, err)
+		return
 	}
-
-	// Resolve second path for rename/link.
-	var path2 string
-	if fileArgs.HasSecondPath {
-		_, p2, err := resolvePathAtWithRaw(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
-		if err != nil {
-			_, p2, err = resolvePathAtWithRawFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
-		}
-		if err != nil {
-			slog.Debug(
-				"file handler: failed to resolve second path",
-				"pid",
-				pid,
-				"error",
-				err,
-				"enforce",
-				h.Enforce(),
-			)
-			if h.Enforce() {
-				if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
-					slog.Error(
-						"file handler: deny response failed after second path resolution error",
-						"pid",
-						pid,
-						"error",
-						err,
-					)
-				}
-			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-				slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
-			}
-			return
-		}
-		path2 = p2
-	}
-
-	operation := syscallToOperation(args.Nr, fileArgs.Flags)
-
-	lookup := fileArgs.fileLookupRequest(pid, args.Nr, rawPath, path)
-	frequest := FileRequest{
-		PID:       pid,
-		Syscall:   args.Nr,
-		Path:      path,
-		Path2:     path2,
-		Operation: operation,
-		Flags:     fileArgs.Flags,
-		Mode:      fileArgs.Mode,
-		Lookup:    &lookup,
-		SessionID: sessID,
-	}
+	path := frequest.Path
 
 	evaluation := evaluateFileNotification(goCtx, int(fd), req.ID, h, frequest)
 	if evaluation.completed || evaluation.stale {
@@ -1151,120 +1228,12 @@ func handleFileNotificationEmulated(
 		fileArgs.ResolveFlags,
 	)
 
-	// Resolve primary path.
-	// Path resolution uses ProcessVMReadv which may fail under Yama
-	// ptrace_scope=1 for child processes in the `agentsh wrap` path
-	// (PR_SET_PTRACER does not inherit across fork()).
-	//
-	// For mutating operations (writes, deletes, mkdir, etc.), we retry
-	// with /proc/<pid>/mem which uses PTRACE_MODE_ATTACH_FSCREDS and may
-	// succeed where ProcessVMReadv (PTRACE_MODE_ATTACH_REALCREDS) fails.
-	// This ensures deny rules are evaluated for writes even under Yama.
-	//
-	// For read-only operations (open O_RDONLY, stat, access, readlink),
-	// resolution failure falls back to CONTINUE — the kernel handles the
-	// syscall without policy evaluation. This is safe because reads cannot
-	// mutate the filesystem.
-	rawPath, path, err := resolvePathAtWithRaw(pid, fileArgs.Dirfd, fileArgs.PathPtr)
+	frequest, err := fileNotificationRequest(pid, args.Nr, fileArgs, sessID)
 	if err != nil {
-		// For writes, retry with /proc/<pid>/mem fallback — deny rules
-		// must be evaluated even when ProcessVMReadv is blocked by Yama.
-		if !isReadOnlyFileOp(args.Nr, fileArgs.Flags) {
-			rawPath, path, err = resolvePathAtWithRawFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
-		}
-		if err != nil {
-			if h.Enforce() {
-				slog.Warn("emulated file handler: path resolution failed, denying in enforced mode",
-					"pid", pid, "error", err, "session_id", sessID)
-				if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
-					slog.Error(
-						"emulated file handler: deny response failed after path resolution error",
-						"pid",
-						pid,
-						"error",
-						err,
-					)
-				}
-			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-				slog.Debug(
-					"emulated file handler: continue response failed",
-					"pid",
-					pid,
-					"error",
-					err,
-				)
-			}
-			return
-		}
+		respondFileRequestError(fd, req, h, "emulated file handler", sessID, err)
+		return
 	}
-
-	// Resolve second path for rename/link.
-	var path2 string
-	if fileArgs.HasSecondPath {
-		_, p2, err := resolvePathAtWithRaw(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
-		if err != nil {
-			// Rename/link are always mutating — retry with fallback.
-			_, p2, err = resolvePathAtWithRawFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
-		}
-		if err != nil {
-			slog.Warn(
-				"emulated file handler: second path resolution failed for mutating op",
-				"pid",
-				pid,
-				"error",
-				err,
-				"syscall",
-				args.Nr,
-				"session_id",
-				sessID,
-				"enforce",
-				h.Enforce(),
-			)
-			if h.Enforce() {
-				if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
-					slog.Error(
-						"emulated file handler: deny response failed after second path "+
-							"resolution error",
-						"pid",
-						pid,
-						"error",
-						err,
-					)
-				}
-			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-				slog.Debug(
-					"emulated file handler: continue response failed",
-					"pid",
-					pid,
-					"error",
-					err,
-				)
-			}
-			return
-		}
-		path2 = p2
-	}
-
-	operation := syscallToOperation(args.Nr, fileArgs.Flags)
-
-	// Resolve /proc/self/fd/N, /proc/<pid>/fd/N, /dev/fd/N aliases before
-	// both policy evaluation AND emulation. Without this, emulateOpenat would
-	// open /proc/<pid>/root/proc/self/fd/N in the supervisor's context.
-	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
-		path = resolved
-	}
-	if path2 != "" {
-		if resolved, wasProcFD := resolveProcFD(pid, path2); wasProcFD {
-			path2 = resolved
-		}
-	}
-
-	lookup := fileArgs.fileLookupRequest(pid, args.Nr, rawPath, path)
-	frequest := FileRequest{
-		PID: pid, Syscall: args.Nr, Path: path, Path2: path2,
-		Operation: operation, Flags: fileArgs.Flags, Mode: fileArgs.Mode,
-		Lookup: &lookup, SessionID: sessID,
-	}
+	path := frequest.Path
 
 	evaluation := evaluateFileNotification(goCtx, notifFD, req.ID, h, frequest)
 	if evaluation.completed || evaluation.stale {
@@ -1304,7 +1273,10 @@ func handleFileNotificationEmulated(
 		// Defense-in-depth: never emulate read-only opens.
 		// With BPF flag filtering, reads should not reach here.
 		// But if they do (openat2 fallback, future filter changes),
-		// CONTINUE is always safe for reads — no TOCTOU risk.
+		// CONTINUE lets the kernel resolve the path again in the tracee, so a
+		// symlink swapped in after the policy check is not caught. Emulating
+		// reads instead would open files as the supervisor, outside the
+		// tracee's DAC, Landlock and FUSE restrictions.
 		if isReadOnlyOpen(fileArgs.Flags) {
 			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 				slog.Debug(
@@ -1334,7 +1306,7 @@ func handleFileNotificationEmulated(
 				err,
 			)
 		}
-		emulateOpenat(fd, req, pid, path, fileArgs.Flags, fileArgs.Mode)
+		emulateOpenat(fd, req, frequest, fileArgs.Flags, fileArgs.Mode)
 		return
 	}
 
@@ -1374,19 +1346,28 @@ func handleFileNotificationEmulated(
 	}
 }
 
-// emulateOpenat opens a file on behalf of the tracee via /proc/<pid>/root/<path>,
-// then injects the resulting fd into the tracee using SECCOMP_ADDFD_FLAG_SEND.
-// This atomically installs the fd and completes the notification, eliminating
-// TOCTOU races between the policy check and the actual open.
+// emulateOpenat opens the policy-checked symlink target of a file request
+// below the tracee's root, without following symlinks, then injects the fd
+// into the tracee using SECCOMP_ADDFD_FLAG_SEND. This atomically installs the
+// fd and completes the notification. A symlink swapped in after the check
+// fails the open, and a replaced file fails the identity check.
 func emulateOpenat(
 	fd seccomp.ScmpFd,
 	req *seccomp.ScmpNotifReq,
-	pid int,
-	path string,
+	frequest FileRequest,
 	flags uint32,
 	mode uint32,
 ) {
-	procPath := fmt.Sprintf("/proc/%d/root%s", pid, path)
+	pid := frequest.PID
+	path := frequest.ResolvedPath
+	if path == "" || !frequest.ResolvedExact {
+		// The target was not resolved, or is a procfs link that only the
+		// tracee can follow. Let the kernel open it in the tracee.
+		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("emulateOpenat: continue response failed", "pid", pid, "error", err)
+		}
+		return
+	}
 
 	openFlags := int(flags) & int(emulableFlagMask)
 
@@ -1414,7 +1395,20 @@ func emulateOpenat(
 		effectiveMode = mode &^ umask
 	}
 
-	supervisorFD, err := unix.Open(procPath, openFlags, effectiveMode)
+	supervisorFD, err := openTraceeTarget(
+		pid,
+		path,
+		openFlags,
+		effectiveMode,
+		frequest.ResolvedInfo,
+	)
+	if errors.Is(err, unix.ENOSYS) {
+		// No openat2: let the kernel open the file in the tracee.
+		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("emulateOpenat: continue response failed", "pid", pid, "error", err)
+		}
+		return
+	}
 	if err != nil {
 		errno, ok := err.(unix.Errno)
 		if !ok {
@@ -1461,6 +1455,58 @@ func emulateOpenat(
 		}
 		return
 	}
+}
+
+// traceeOpenHook runs before the supervisor opens a checked path. Tests use
+// it to swap the file.
+var traceeOpenHook = func(string) {}
+
+// openTraceeTarget opens path, already resolved and policy-checked, below the
+// tracee's root. openat2 with RESOLVE_NO_SYMLINKS refuses every symlink, so a
+// link swapped in after the check fails the open with ELOOP. If info is set,
+// the opened file must be the file that was checked. With O_PATH|O_NOFOLLOW,
+// a final symlink is opened itself, as the kernel would for the tracee.
+func openTraceeTarget(
+	pid int,
+	path string,
+	flags int,
+	mode uint32,
+	info *unix.Stat_t,
+) (int, error) {
+	root, err := unix.Open(
+		"/proc/"+strconv.Itoa(pid)+"/root",
+		unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC,
+		0,
+	)
+	if err != nil {
+		return -1, err
+	}
+	defer func() { _ = unix.Close(root) }()
+	traceeOpenHook(path)
+	how := unix.OpenHow{
+		Flags: uint64(flags | unix.O_CLOEXEC),
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS |
+			unix.RESOLVE_NO_MAGICLINKS,
+	}
+	if flags&unix.O_CREAT != 0 {
+		how.Mode = uint64(mode)
+	}
+	fd, err := unix.Openat2(root, path, &how)
+	if err != nil {
+		return -1, err
+	}
+	if info != nil {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			_ = unix.Close(fd)
+			return -1, err
+		}
+		if st.Dev != info.Dev || st.Ino != info.Ino {
+			_ = unix.Close(fd)
+			return -1, unix.EACCES
+		}
+	}
+	return fd, nil
 }
 
 // readTraceeUmask reads the umask of a tracee process from /proc/<pid>/status.

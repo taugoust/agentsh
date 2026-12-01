@@ -389,14 +389,24 @@ func readLeaseGateFrom(ctx context.Context) *readLeaseGate {
 	return gate
 }
 
-// readLeaseCoversApproval reports whether the presented lease replaces the
-// approval that rule asks for on path. It does only when the lease was
-// granted after approving that path under that same rule. Otherwise the lease
-// ends; with fallback "approval" the caller asks for approval as usual, else
-// the read is refused with read_lease_policy_changed.
-func readLeaseCoversApproval(ctx context.Context, operation, path, rule string) (bool, error) {
+// readLeaseRule is a path whose read policy asks for approval under rule.
+type readLeaseRule struct {
+	path, rule string
+}
+
+// readLeaseCoversApprovals reports whether the presented lease replaces every
+// approval a read still needs, one per path and rule. It does only when the
+// lease was granted after approving each of those paths under that same rule.
+// Otherwise the lease ends, so the read is approved again path by path and a
+// new lease covers all of them; with fallback "approval" the caller asks for
+// approval as usual, else the read is refused with read_lease_policy_changed.
+func readLeaseCoversApprovals(
+	ctx context.Context,
+	operation string,
+	needed []readLeaseRule,
+) (bool, error) {
 	gate := readLeaseGateFrom(ctx)
-	if gate == nil || operation != "read" {
+	if gate == nil || operation != "read" || len(needed) == 0 {
 		return false, nil
 	}
 	gate.mu.Lock()
@@ -404,7 +414,14 @@ func readLeaseCoversApproval(ctx context.Context, operation, path, rule string) 
 	if gate.lease == nil {
 		return false, nil
 	}
-	if approved, ok := gate.lease.rules[path]; ok && approved == rule {
+	covered := true
+	for _, need := range needed {
+		if approved, ok := gate.lease.rules[need.path]; !ok || approved != need.rule {
+			covered = false
+			break
+		}
+	}
+	if covered {
 		return true, nil
 	}
 	gate.ended = "policy_changed"
@@ -698,12 +715,17 @@ func openedTarget(f *os.File) (string, error) {
 	return os.Readlink(filepath.Join("/proc/self/fd", strconv.Itoa(int(f.Fd()))))
 }
 
+// readLeaseBeforeGrantHook runs after the read and before the grant checks.
+// Tests use it to swap the file.
+var readLeaseBeforeGrantHook = func() {}
+
 func (c *readLeaseCall) grant(
 	ctx context.Context,
 	rp resolvedToolPath,
 	f *os.File,
 	result map[string]any,
 ) map[string]any {
+	readLeaseBeforeGrantHook()
 	c.gate.mu.Lock()
 	approvals := append([]readLeaseApproval(nil), c.gate.approvals...)
 	c.gate.mu.Unlock()
@@ -727,9 +749,12 @@ func (c *readLeaseCall) grant(
 		return notGranted("unsupported_file")
 	}
 	// The opened file must be the one the path resolved to when policy was
-	// checked; a symlink swapped in between gets no lease.
+	// checked, and the path must still resolve to it; a symlink swapped in
+	// between gets no lease.
 	target, err := openedTarget(f)
-	if err != nil || rp.Real != c.path || target != c.target {
+	now, nowOK := resolvedLeaseTarget(rp.Real)
+	if err != nil || rp.Real != c.path || target != rp.Target || target != c.target ||
+		!nowOK || now != target {
 		return notGranted("target_changed")
 	}
 	ttl := readLeaseTTL(c.req.TTLMS)

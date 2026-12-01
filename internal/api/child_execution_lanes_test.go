@@ -46,7 +46,7 @@ func activeChildCapabilityForTest(
 	lane string,
 ) *childCapabilityHandle {
 	t.Helper()
-	handle, err := app.mintChildCapability(sess.ID, lane)
+	handle, err := app.mintChildCapability(sess.ID, lane, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

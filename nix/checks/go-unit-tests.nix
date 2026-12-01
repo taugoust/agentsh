@@ -83,7 +83,11 @@ in
   nix-daemon-tests.script = ./nix-daemon-tests.sh;
   child-execution-lane-tests.script = ./child-execution-lane-tests.sh;
   background-exec-tests.script = ./background-exec-tests.sh;
+  pi-file-tool-tests.script = ./pi-file-tool-tests.sh;
+  file-monitor-target-tests.script = ./file-monitor-target-tests.sh;
+  file-monitor-benchmarks.script = ./file-monitor-benchmarks.sh;
   exclusive-ops-background-tests.script = ./exclusive-ops-background-tests.sh;
   adoption-approval-tests.script = ./adoption-approval-tests.sh;
   read-file-tool-tests.script = ./read-file-tool-tests.sh;
+  wrapped-signal-tests.script = ./wrapped-signal-tests.sh;
 }

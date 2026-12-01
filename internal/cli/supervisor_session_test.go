@@ -79,6 +79,24 @@ func TestConfigureSupervisorMVPStillDisablesBestEffortNetworkPieces(t *testing.T
 	}
 }
 
+// The detached API has no auth, so the nested pid namespace refusal is what
+// keeps strict-jailed commands out. An operator opt-out must not reach it.
+func TestConfigureSupervisorMVPForcesNestedPeerRefusal(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Server.UnixSocket.AllowNestedPIDNamespacePeers = true
+	stateDir := t.TempDir()
+	if err := configureSupervisorMVP(
+		cfg,
+		stateDir,
+		filepath.Join(stateDir, "supervisor.sock"),
+	); err != nil {
+		t.Fatalf("configureSupervisorMVP: %v", err)
+	}
+	if cfg.Server.UnixSocket.AllowNestedPIDNamespacePeers {
+		t.Fatal("detached supervisor kept the nested pid namespace opt-out")
+	}
+}
+
 func TestDetachedSupervisorNetworkEnforcementForDirectLaunch(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Sandbox.Network.Enabled = true

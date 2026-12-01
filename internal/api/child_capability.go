@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/peerns"
 	"github.com/agentsh/agentsh/internal/session"
 )
 
@@ -21,6 +23,11 @@ const (
 	childCapabilityHeader = "X-AgentSH-Child-Capability"
 	childCapabilityEnv    = "AGENTSH_CHILD_CAPABILITY"
 	childCapabilityBytes  = 32
+
+	// childCapabilityRevokedRetention keeps a revoked record long enough to
+	// report late requests as revoked. After that it is pruned, so the child
+	// peer guard does not scan it on every request.
+	childCapabilityRevokedRetention = 5 * time.Minute
 )
 
 var (
@@ -36,11 +43,14 @@ type childCapabilityRecord struct {
 	sessionID  string
 	sessionRef *session.Session
 	subagentID string
+	// depth is the child's subagent depth. Its own spawns start there.
+	depth int
 
-	active  bool
-	revoked bool
-	pid     int
-	pgid    int
+	active    bool
+	revoked   bool
+	revokedAt time.Time
+	pid       int
+	pgid      int
 
 	processStartIdentity  string
 	bootID                string
@@ -70,12 +80,16 @@ type childCapabilityClaim struct {
 	sessionID   string
 	sessionRef  *session.Session
 	laneID      string
+	depth       int
 	peerPID     int
 	peerPGID    int
 	peerBinding childCapabilityPeerBinding
 	peerBound   bool
 	stablePID   bool
 	lifecycle   context.Context
+
+	// peerPin is the request connection's pin, or nil.
+	peerPin unixPeerPin
 }
 
 func (c *childCapabilityClaim) sharedEligible() bool {
@@ -110,11 +124,15 @@ func parseChildCapabilityToken(token string) ([32]byte, error) {
 	return sha256.Sum256([]byte(token)), nil
 }
 
-func (a *App) mintChildCapability(sessionID, subagentID string) (*childCapabilityHandle, error) {
+func (a *App) mintChildCapability(
+	sessionID, subagentID string,
+	depth int,
+) (*childCapabilityHandle, error) {
 	if a == nil || a.sessions == nil || strings.TrimSpace(sessionID) == "" ||
 		strings.TrimSpace(subagentID) == "" {
 		return nil, errChildCapabilityInvalid
 	}
+	depth = max(depth, 0)
 	sessionRef, ok := a.sessions.Get(sessionID)
 	if !ok || sessionRef == nil {
 		return nil, errChildCapabilityInvalid
@@ -126,12 +144,13 @@ func (a *App) mintChildCapability(sessionID, subagentID string) (*childCapabilit
 	lifecycle, cancel := context.WithCancelCause(context.Background())
 	record := &childCapabilityRecord{
 		digest: digest, sessionID: sessionID, sessionRef: sessionRef, subagentID: subagentID,
-		ready: make(chan struct{}), lifecycle: lifecycle, cancel: cancel,
+		depth: depth, ready: make(chan struct{}), lifecycle: lifecycle, cancel: cancel,
 	}
 	a.childCapabilityMu.Lock()
 	if a.childCapabilities == nil {
 		a.childCapabilities = make(map[[32]byte]*childCapabilityRecord)
 	}
+	a.pruneRevokedChildCapabilitiesLocked(time.Now())
 	if _, exists := a.childCapabilities[digest]; exists {
 		a.childCapabilityMu.Unlock()
 		cancel(errChildCapabilityInvalid)
@@ -209,11 +228,23 @@ func (a *App) revokeChildCapabilityDigest(digest [32]byte, cause error) {
 		return
 	}
 	record.revoked = true
+	record.revokedAt = time.Now()
 	record.active = false
 	closeChildCapabilityReady(record)
 	cancel := record.cancel
 	a.childCapabilityMu.Unlock()
 	cancel(cause)
+}
+
+// pruneRevokedChildCapabilitiesLocked drops records revoked longer than the
+// retention. The caller holds childCapabilityMu.
+func (a *App) pruneRevokedChildCapabilitiesLocked(now time.Time) {
+	for digest, record := range a.childCapabilities {
+		if record != nil && record.revoked &&
+			now.Sub(record.revokedAt) > childCapabilityRevokedRetention {
+			delete(a.childCapabilities, digest)
+		}
+	}
 }
 
 func (a *App) revokeChildCapabilitiesForSession(sessionID string, cause error) {
@@ -254,13 +285,40 @@ type unixHTTPPeer struct {
 	PID       int
 	UID       uint32
 	Supported bool
+	// pin is the peer pinned when the connection was accepted, or nil.
+	pin unixPeerPin
+}
+
+// unixPeerPin confirms that the process that connected still exists.
+// *peerns.Peer implements it. Tests replace it.
+type unixPeerPin interface {
+	// Alive returns nil while the pinned process exists and
+	// peerns.ErrUnpinned when the kernel cannot pin it.
+	Alive() error
+}
+
+// pinnedPeerGone reports whether the connection pinned its peer and that
+// process no longer exists. A connection without a pin, from a kernel
+// without SO_PEERPIDFD or a listener that does not pin, reports false and is
+// judged by its PID alone.
+func (p unixHTTPPeer) pinnedPeerGone() bool {
+	return unixPeerPinGone(p.pin)
+}
+
+func unixPeerPinGone(pin unixPeerPin) bool {
+	if pin == nil {
+		return false
+	}
+	err := pin.Alive()
+	return err != nil && !errors.Is(err, peerns.ErrUnpinned)
 }
 
 const ctxKeyUnixPeer ctxKey = "unix_peer"
 
 // UnixSocketConnContext records kernel peer credentials once per accepted HTTP
-// Unix connection. The server wires it through http.Server.ConnContext; tests
-// can inject the same private value without weakening production validation.
+// Unix connection. It does not pin the peer. The supervisor's listener uses
+// UnixSocketPeers, which also pins it. Tests can inject the same private
+// value without weakening production validation.
 func UnixSocketConnContext(ctx context.Context, conn net.Conn) context.Context {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok || unixConn == nil {
@@ -285,6 +343,9 @@ func unixHTTPPeerFromRequest(r *http.Request) unixHTTPPeer {
 	return peer
 }
 
+// authenticateChildCapability returns the child a request acts for, or nil for
+// the parent. The child is named by the capability header or, without one, by
+// the child peer guard from the calling process.
 func (a *App) authenticateChildCapability(
 	ctx context.Context,
 	r *http.Request,
@@ -293,16 +354,24 @@ func (a *App) authenticateChildCapability(
 	if r == nil {
 		return nil, nil
 	}
+	var digest [32]byte
 	token := strings.TrimSpace(r.Header.Get(childCapabilityHeader))
-	if token == "" {
+	identity, peerDerived := childPeerIdentityFromRequest(r)
+	switch {
+	case token != "":
+		if !isUnixSocketRequest(r) {
+			return nil, errChildCapabilityInvalid
+		}
+		parsed, err := parseChildCapabilityToken(token)
+		if err != nil {
+			return nil, err
+		}
+		digest = parsed
+		peerDerived = false
+	case peerDerived:
+		digest = identity.digest
+	default:
 		return nil, nil
-	}
-	if !isUnixSocketRequest(r) {
-		return nil, errChildCapabilityInvalid
-	}
-	digest, err := parseChildCapabilityToken(token)
-	if err != nil {
-		return nil, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -343,6 +412,7 @@ func (a *App) authenticateChildCapability(
 		bootID := record.bootID
 		stableIdentity := record.stableProcessIdentity
 		laneID := record.subagentID
+		depth := record.depth
 		lifecycle := record.lifecycle
 		a.childCapabilityMu.Unlock()
 
@@ -351,7 +421,15 @@ func (a *App) authenticateChildCapability(
 			return nil, errChildCapabilityRevoked
 		}
 		peer := unixHTTPPeerFromRequest(r)
-		if peer.Supported && peer.PID != pid {
+		// A header binds to the exact child PID. A descendant named by the
+		// guard is attributed to the child's lane but stays unbound, so it
+		// never gets shared execution.
+		if !peerDerived && peer.Supported && peer.PID != pid {
+			return nil, errChildCapabilityInvalid
+		}
+		// After the /proc read above, a live pin means the PID still names
+		// the process that connected.
+		if peer.pinnedPeerGone() {
 			return nil, errChildCapabilityInvalid
 		}
 		return &childCapabilityClaim{
@@ -360,8 +438,10 @@ func (a *App) authenticateChildCapability(
 			sessionID:  sessionID,
 			sessionRef: currentSession,
 			laneID:     laneID,
+			depth:      depth,
 			peerPID:    peer.PID,
 			peerBound:  peer.Supported && peer.PID == pid,
+			peerPin:    peer.pin,
 			stablePID:  stableIdentity,
 			lifecycle:  lifecycle,
 		}, nil
@@ -405,16 +485,17 @@ func (a *App) authenticateChildCapabilityProcessGroup(
 	bootID := record.bootID
 	stableIdentity := record.stableProcessIdentity
 	laneID := record.subagentID
+	depth := record.depth
 	lifecycle := record.lifecycle
 	a.childCapabilityMu.Unlock()
 	if !stableIdentity || !detached.ProcessIdentityMatches(pid, startIdentity, bootID) ||
-		!childPeerInProcessGroup(peer.PID, pgid) {
+		!childPeerInProcessGroup(peer.PID, pgid) || peer.pinnedPeerGone() {
 		return nil, errChildCapabilityInvalid
 	}
 	return &childCapabilityClaim{
 		app: a, digest: digest, sessionID: sessionID, sessionRef: currentSession, laneID: laneID,
-		peerPID: peer.PID, peerPGID: pgid, peerBinding: childCapabilityProcessGroup,
-		peerBound: true, stablePID: true, lifecycle: lifecycle,
+		depth: depth, peerPID: peer.PID, peerPGID: pgid, peerBinding: childCapabilityProcessGroup,
+		peerBound: true, peerPin: peer.pin, stablePID: true, lifecycle: lifecycle,
 	}, nil
 }
 
@@ -464,6 +545,11 @@ func (a *App) validateChildCapabilityClaim(claim *childCapabilityClaim) error {
 	if stableIdentity && !detached.ProcessIdentityMatches(pid, startIdentity, bootID) {
 		a.revokeChildCapabilityDigest(claim.digest, errChildCapabilityRevoked)
 		return errChildCapabilityRevoked
+	}
+	// The claim is checked while its request is served, so the pin is still
+	// open. A bound peer that has exited no longer owns its PID.
+	if claim.peerBound && unixPeerPinGone(claim.peerPin) {
+		return errChildCapabilityInvalid
 	}
 	select {
 	case <-claim.lifecycle.Done():

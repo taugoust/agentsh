@@ -197,7 +197,24 @@ func (a *App) spawnSubagentTool(w http.ResponseWriter, r *http.Request) {
 		writeToolError(w, http.StatusBadRequest, "Draft disposition requires mode=draft")
 		return
 	}
+	caller, err := a.authenticateChildCapability(r.Context(), r, sessionID)
+	if err != nil {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorChildCapabilityInvalid,
+			"child capability is invalid",
+			"",
+			err,
+		)
+		return
+	}
 	depth := subagentDepthFromActor(req.Actor)
+	if caller != nil && depth < caller.depth {
+		// A child spawns at its recorded depth at least, whatever its actor says.
+		depth = caller.depth
+		req.Actor = actorWithSubagentDepth(req.Actor, depth)
+	}
 	if isolation == "draft" && depth != 0 {
 		writeToolError(
 			w,
@@ -259,7 +276,16 @@ func (a *App) spawnSubagentTool(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ctx, explicitCancel, cleanupContext := a.newSubagentRequestContext(r.Context(), timeout)
-	if err := a.registerSubagentCancellation(sessionID, requestID, explicitCancel); err != nil {
+	ownerLane := ""
+	if caller != nil {
+		ownerLane = caller.laneID
+	}
+	if err := a.registerSubagentCancellation(
+		sessionID,
+		requestID,
+		explicitCancel,
+		ownerLane,
+	); err != nil {
 		cleanupContext()
 		writeToolError(w, http.StatusConflict, err.Error())
 		return
@@ -602,6 +628,16 @@ func subagentRuntimeFromEnv(a *App) (subagentRuntimeConfig, error) {
 		MaxDepth:  maxDepth,
 		SocketURL: socketURL,
 	}, nil
+}
+
+// actorWithSubagentDepth returns a copy of actor with subagent_depth set.
+func actorWithSubagentDepth(actor piToolActor, depth int) piToolActor {
+	updated := make(piToolActor, len(actor)+1)
+	for key, value := range actor {
+		updated[key] = value
+	}
+	updated["subagent_depth"] = depth
+	return updated
 }
 
 func subagentDepthFromActor(actor piToolActor) int {
@@ -1156,7 +1192,8 @@ func (a *App) runSingleSubagent(
 		defer os.RemoveAll(promptDir)
 	}
 
-	capability, err := a.mintChildCapability(s.ID, subagentID)
+	childDepth := subagentDepthFromActor(actor) + 1
+	capability, err := a.mintChildCapability(s.ID, subagentID, childDepth)
 	if err != nil {
 		res.Error = err.Error()
 		setSubagentTerminal(
@@ -1178,7 +1215,6 @@ func (a *App) runSingleSubagent(
 	args := append([]string{}, runtime.Args...)
 	stdin := ""
 	env := sanitizedSubagentEnv(os.Environ())
-	childDepth := subagentDepthFromActor(actor) + 1
 	childEnv := map[string]string{
 		"AGENTSH_SESSION_ID":          s.ID,
 		"AGENTSH_SUBAGENT_ID":         subagentID,

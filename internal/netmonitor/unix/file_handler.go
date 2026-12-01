@@ -76,6 +76,12 @@ const (
 	FilePolicySecondPath              FilePolicyAttribution = "second_path"
 	FilePolicyCompositionSource       FilePolicyAttribution = "composition_source"
 	FilePolicyCompositionSourceSecond FilePolicyAttribution = "composition_source_second_path"
+
+	// The resolved targets are the files a syscall reaches through symlinks.
+	FilePolicyResolvedTarget             FilePolicyAttribution = "resolved_target"
+	FilePolicyResolvedTargetSecond       FilePolicyAttribution = "resolved_target_second_path"
+	FilePolicyResolvedTargetSource       FilePolicyAttribution = "resolved_source"
+	FilePolicyResolvedTargetSourceSecond FilePolicyAttribution = "resolved_source_second_path"
 )
 
 // FilePolicyObligation is one independent visible or composition-source policy
@@ -135,6 +141,23 @@ type FileRequest struct {
 	Operation                 string
 	Flags                     uint32
 	Mode                      uint32
+	// ResolvedPath and ResolvedPath2 are Path and Path2 with their symlinks
+	// resolved in the tracee's view: the files the syscall reaches. Empty when
+	// not resolved. Policy is checked on them as well as on the visible paths.
+	ResolvedPath  string
+	ResolvedPath2 string
+	// ResolvedExact is false when resolution stopped at a procfs link.
+	ResolvedExact bool
+	// ResolvedInfo identifies the file at ResolvedPath, if it existed.
+	ResolvedInfo *sysunix.Stat_t
+	// ResolvedViaForeignLink is set when resolution went through a procfs
+	// magic link of another thread group, such as /proc/<pid>/fd/N.
+	ResolvedViaForeignLink bool
+	// TargetError says why the symlink targets could not be resolved. The
+	// syscall is then denied when enforcing.
+	TargetError string
+	// targetDenials are denials the targets call for regardless of policy.
+	targetDenials []FilePolicyObligation
 	// exact raw lookup context; nil for synthetic/test requests
 	Lookup    *FileLookupRequest
 	SessionID string
@@ -273,7 +296,9 @@ func (h *FileHandler) internalControlAccessAllowed(req FileRequest) bool {
 		return false
 	}
 	seen := false
-	for _, path := range []string{req.Path, req.Path2, req.SourcePath, req.SourcePath2} {
+	for _, path := range []string{
+		req.Path, req.Path2, req.SourcePath, req.SourcePath2, req.ResolvedPath, req.ResolvedPath2,
+	} {
 		if path == "" {
 			continue
 		}
@@ -344,6 +369,12 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 			req.Path2 = resolved
 		}
 	}
+	req.targetDenials = targetDenials(req)
+	req.ResolvedPath = normalizeResolvedTarget(req.PID, req.ResolvedPath, req.Path)
+	req.ResolvedPath2 = normalizeResolvedTarget(req.PID, req.ResolvedPath2, req.Path2)
+	if len(req.targetDenials) > 0 && h.enforce {
+		return targetDenialFailure(req)
+	}
 
 	if h.internalControlAccessAllowed(req) {
 		dec := FilePolicyDecision{
@@ -356,12 +387,14 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 		obligations := []FilePolicyObligation{
 			newFilePolicyObligation(req.Path, req.Operation, FilePolicyVisiblePath, dec),
 		}
+		// Audit mode only: enforcing has returned on any target denial.
+		obligations = append(obligations, req.targetDenials...)
 		return terminalPreparedFileDecision(
 			req,
 			obligations,
 			FileResult{Action: ActionContinue},
 			false,
-			false,
+			len(req.targetDenials) > 0,
 			true,
 		)
 	}
@@ -392,8 +425,10 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 
 	// FUSE owns enforcement only for an actual resolved mount path. A raw cache
 	// check is safe for audit attribution, but an approval must never be created.
+	// A symlink that leads out of the FUSE mount is enforced here.
 	if !compositionCovered && h.registry != nil &&
-		h.registry.IsUnderFUSEMount(req.SessionID, req.Path) {
+		h.registry.IsUnderFUSEMount(req.SessionID, req.Path) &&
+		(req.ResolvedPath == "" || h.registry.IsUnderFUSEMount(req.SessionID, req.ResolvedPath)) {
 		obligations := []FilePolicyObligation{
 			newFilePolicyObligation(
 				req.Path,
@@ -426,6 +461,7 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 				h.preparePolicyDecision(ctx, req.SourcePath2, req.Operation),
 			))
 		}
+		obligations = append(obligations, req.targetDenials...)
 		shadowDeny := false
 		for _, obligation := range obligations {
 			if strings.EqualFold(obligation.EffectiveDecision, "deny") {
@@ -494,6 +530,15 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 			),
 		)
 	}
+
+	targetObligations, failure := h.resolvedTargetObligations(ctx, req, freshWritableDecision)
+	if failure != nil {
+		return *failure
+	}
+	obligations = append(obligations, targetObligations...)
+	// Audit mode only: the policy decisions stand, and the target denials are
+	// recorded as shadow denials.
+	obligations = append(obligations, req.targetDenials...)
 
 	if h.enforce && isReadOnlyFileOp(req.Syscall, req.Flags) {
 		for i := range obligations {
@@ -663,6 +708,136 @@ func (h *FileHandler) Resolve(
 	return prepared.result, h.preparedFileEvent(prepared), resolutionErr
 }
 
+// writeOpenFlags are the open flags that give write access or create a file.
+const writeOpenFlags = sysunix.O_WRONLY | sysunix.O_RDWR | sysunix.O_CREAT | sysunix.O_TRUNC
+
+// targetDenials lists the denials that the symlink targets of a request call
+// for regardless of policy. One is an unknown target. The other is a write
+// through another process's magic link, such as /proc/<pid>/fd/N, to
+// something that cannot be checked by name: the other process can point the
+// link elsewhere, with dup2, between the check and the kernel's open.
+func targetDenials(req FileRequest) []FilePolicyObligation {
+	var denials []FilePolicyObligation
+	if req.TargetError != "" {
+		denials = append(denials, targetDenial(
+			req,
+			"symlink-target-resolution",
+			"symlink target resolution failed: "+req.TargetError,
+		))
+	}
+	if req.ResolvedViaForeignLink && (req.ResolvedPath == "" || !req.ResolvedExact) &&
+		isOpenSyscall(req.Syscall) && req.Flags&writeOpenFlags != 0 {
+		denials = append(denials, targetDenial(
+			req,
+			"foreign-magic-link-write",
+			"write through another process's procfs link to a file not reachable by name",
+		))
+	}
+	return denials
+}
+
+func targetDenial(req FileRequest, rule, message string) FilePolicyObligation {
+	dec := FilePolicyDecision{
+		Decision:          "deny",
+		EffectiveDecision: "deny",
+		Rule:              rule,
+		Message:           message,
+		CacheOutcome:      FileApprovalCacheNotApplicable,
+	}
+	return newFilePolicyObligation(req.Path, req.Operation, FilePolicyResolvedTarget, dec)
+}
+
+// targetDenialFailure refuses, when enforcing, a syscall whose targets call
+// for a denial.
+func targetDenialFailure(req FileRequest) PreparedFileDecision {
+	return terminalPreparedFileDecision(
+		req,
+		req.targetDenials,
+		FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)},
+		true,
+		false,
+		true,
+	)
+}
+
+// normalizeResolvedTarget returns the resolved target of a visible path that
+// file policy must also be checked on, or "" when there is none. An fd link
+// to a pipe, socket or anonymous inode names no file, so it has no target.
+func normalizeResolvedTarget(pid int, resolved, visible string) string {
+	if resolved == "" {
+		return ""
+	}
+	fdTarget, wasProcFD := resolveProcFD(pid, resolved)
+	if wasProcFD {
+		resolved = fdTarget
+	} else if isProcFDPath(resolved) {
+		return ""
+	}
+	if !strings.HasPrefix(resolved, "/") || resolved == visible {
+		return ""
+	}
+	return resolved
+}
+
+// isProcFDPath reports a /proc/<pid>/fd/<n> or /proc/<pid>/task/<tid>/fd/<n>
+// path, with or without trailing components.
+func isProcFDPath(path string) bool {
+	parts := strings.Split(strings.TrimPrefix(path, "/proc/"), "/")
+	if !strings.HasPrefix(path, "/proc/") || len(parts) < 3 {
+		return false
+	}
+	if len(parts) >= 5 && parts[1] == "task" {
+		parts = parts[2:]
+	}
+	return isDecimal(parts[0]) && parts[1] == "fd" && isDecimal(parts[2])
+}
+
+// resolvedTargetObligations checks policy on the symlink targets of the
+// request paths, the files the syscall actually reaches. A target in a
+// composed namespace is also checked under its source path.
+func (h *FileHandler) resolvedTargetObligations(
+	ctx context.Context,
+	req FileRequest,
+	freshWritable FilePolicyDecision,
+) ([]FilePolicyObligation, *PreparedFileDecision) {
+	var obligations []FilePolicyObligation
+	for _, target := range []struct {
+		path                string
+		attribution, source FilePolicyAttribution
+	}{
+		{req.ResolvedPath, FilePolicyResolvedTarget, FilePolicyResolvedTargetSource},
+		{req.ResolvedPath2, FilePolicyResolvedTargetSecond, FilePolicyResolvedTargetSourceSecond},
+	} {
+		if target.path == "" {
+			continue
+		}
+		var resolution CompositionPathResolution
+		if h.compositionPaths != nil {
+			var err error
+			resolution, err = h.compositionPaths.ResolveDetails(req.PID, target.path)
+			if err != nil {
+				failure := h.compositionAttributionFailure(req, err)
+				return nil, &failure
+			}
+		}
+		dec := freshWritable
+		if !resolution.FreshWritable {
+			dec = h.preparePolicyDecision(ctx, target.path, req.Operation)
+		}
+		obligations = append(obligations,
+			newFilePolicyObligation(target.path, req.Operation, target.attribution, dec))
+		if resolution.Covered && resolution.Path != "" && resolution.Path != target.path {
+			obligations = append(obligations, newFilePolicyObligation(
+				resolution.Path,
+				req.Operation,
+				target.source,
+				h.preparePolicyDecision(ctx, resolution.Path, req.Operation),
+			))
+		}
+	}
+	return obligations, nil
+}
+
 func (h *FileHandler) preparePolicyDecision(
 	ctx context.Context,
 	target, operation string,
@@ -696,6 +871,7 @@ func (h *FileHandler) compositionAttributionFailure(
 	obligations := []FilePolicyObligation{
 		newFilePolicyObligation(req.Path, req.Operation, FilePolicyVisiblePath, dec),
 	}
+	obligations = append(obligations, req.targetDenials...)
 	return terminalPreparedFileDecision(
 		req,
 		obligations,
@@ -735,9 +911,13 @@ func newFilePolicyObligation(
 		Operation:          operation,
 		Attribution:        attribution,
 		Secondary: attribution == FilePolicySecondPath ||
-			attribution == FilePolicyCompositionSourceSecond,
+			attribution == FilePolicyCompositionSourceSecond ||
+			attribution == FilePolicyResolvedTargetSecond ||
+			attribution == FilePolicyResolvedTargetSourceSecond,
 		CompositionSource: attribution == FilePolicyCompositionSource ||
-			attribution == FilePolicyCompositionSourceSecond,
+			attribution == FilePolicyCompositionSourceSecond ||
+			attribution == FilePolicyResolvedTargetSource ||
+			attribution == FilePolicyResolvedTargetSourceSecond,
 	}
 }
 
@@ -848,6 +1028,12 @@ func (h *FileHandler) buildFileEvent(
 	}
 	if req.Path2 != "" {
 		fields["path2"] = req.Path2
+	}
+	if req.ResolvedPath != "" {
+		fields["resolved_path"] = req.ResolvedPath
+	}
+	if req.ResolvedPath2 != "" {
+		fields["resolved_path2"] = req.ResolvedPath2
 	}
 	if req.SourcePath != "" {
 		fields["composition_source_path"] = req.SourcePath

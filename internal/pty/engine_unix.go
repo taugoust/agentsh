@@ -6,10 +6,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/signalrelay"
 	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
@@ -63,6 +65,14 @@ type Session struct {
 	pid              int
 	signalLeaderOnly bool
 
+	// signalMu orders Signal against Wait. pidfd pins the leader from Start
+	// until Wait has reaped it, or is -1 without pidfd support. waited is set
+	// once Wait has reaped the leader, after which its PID may belong to
+	// another process.
+	signalMu sync.Mutex
+	pidfd    int
+	waited   bool
+
 	cleanupOnce sync.Once
 	cleanup     func() error
 	cleanupErr  error
@@ -104,19 +114,35 @@ func (s *Session) Resize(rows, cols uint16) error {
 	return unix.IoctlSetWinsize(int(s.master.Fd()), unix.TIOCSWINSZ, ws)
 }
 
+// Signal signals the session leader's process group for job control
+// semantics. A relaying leader gets Relayed signals alone while it is alive
+// and does not ignore them. Other signals, SIGKILL in particular, and every
+// signal once the leader has exited still go to the whole group (see
+// signalrelay.SignalCommand). After Wait it signals nothing.
 func (s *Session) Signal(sig syscall.Signal) error {
 	if s == nil || s.cmd == nil || s.cmd.Process == nil {
 		return errors.New("process not started")
 	}
-	if s.signalLeaderOnly && leaderRelays(sig) {
-		return s.cmd.Process.Signal(sig)
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	if s.waited {
+		return os.ErrProcessDone
 	}
-	// Signal the process group for job control semantics.
-	pgid, err := syscall.Getpgid(s.cmd.Process.Pid)
-	if err != nil {
-		return s.cmd.Process.Signal(sig)
+	if s.pidfd >= 0 {
+		return signalrelay.SignalCommand(s.pidfd, s.cmd.Process.Pid, sig, s.signalLeaderOnly)
 	}
-	return syscall.Kill(-pgid, sig)
+	return signalrelay.SignalCommandPID(s.cmd.Process.Pid, sig, s.signalLeaderOnly)
+}
+
+// markWaited records that the leader has been reaped and drops its pidfd.
+func (s *Session) markWaited() {
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	s.waited = true
+	if s.pidfd >= 0 {
+		_ = unix.Close(s.pidfd)
+		s.pidfd = -1
+	}
 }
 
 func (s *Session) Wait() (exitCode int, err error) {
@@ -124,6 +150,7 @@ func (s *Session) Wait() (exitCode int, err error) {
 		return 127, errors.New("process not started")
 	}
 	err = s.cmd.Wait()
+	s.markWaited()
 	if s.outDone != nil {
 		<-s.outDone
 	}
@@ -138,16 +165,10 @@ func (s *Session) Wait() (exitCode int, err error) {
 	return 127, errors.Join(err, cleanupErr)
 }
 
-// leaderRelays reports whether a relaying session leader passes sig on. Other
-// signals, SIGKILL in particular, still go to the whole group.
-func leaderRelays(sig syscall.Signal) bool {
-	switch sig {
-	case syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM,
-		syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH:
-		return true
-	default:
-		return false
-	}
+// SignalLeaderOnly reports whether the session leader relays signals to its
+// process group itself, as set by StartRequest.SignalLeaderOnly.
+func (s *Session) SignalLeaderOnly() bool {
+	return s != nil && s.signalLeaderOnly
 }
 
 // exitStatusCode reports a process ended by a signal as 128+signo, like a
@@ -224,8 +245,18 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (*Session, error) 
 	sess := &Session{
 		cmd: cmd, master: master, outCh: outCh, outDone: outDone,
 		signalLeaderOnly: req.SignalLeaderOnly,
+		pidfd:            -1,
 	}
 
+	if req.PreExec != nil {
+		// The stopped child is traced by the thread that forked it, and Linux
+		// accepts ptrace requests only from that thread. PreExec may block (the
+		// cgroup hook waits on the network helper), and an unlocked goroutine
+		// can then resume on another thread, where PTRACE_DETACH fails with
+		// ESRCH. Keep fork, PreExec and resume on one thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
 	if err := cmd.Start(); err != nil {
 		_ = master.Close()
 		_ = slave.Close()
@@ -235,6 +266,11 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (*Session, error) 
 	}
 	if cmd.Process != nil {
 		sess.pid = cmd.Process.Pid
+		// Pin the leader before anything can reap it, so Signal never reaches
+		// a later process that reuses its PID.
+		if pidfd, err := unix.PidfdOpen(sess.pid, 0); err == nil {
+			sess.pidfd = pidfd
+		}
 	}
 	if req.PreExec != nil {
 		cleanup, hookErr := req.PreExec(
@@ -258,6 +294,7 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (*Session, error) 
 				_ = cmd.Process.Kill()
 				waitErr = <-waitDone
 			}
+			sess.markWaited()
 			var cleanupErr error
 			if cleanup != nil {
 				cleanupErr = cleanup()

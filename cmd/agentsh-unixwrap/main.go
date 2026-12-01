@@ -219,11 +219,7 @@ func legacyMain() {
 			fatalf("send fd: %v", err)
 		}
 		if cfg.CommandJail != nil && cfg.CommandJail.Required {
-			n, capabilityErr := unix.Write(sockFD, []byte{'J'})
-			if capabilityErr != nil || n != 1 {
-				if capabilityErr == nil {
-					capabilityErr = fmt.Errorf("wrote %d bytes, want 1", n)
-				}
+			if capabilityErr := writeControlByte(sockFD, 'J'); capabilityErr != nil {
 				fatalf("send command-jail capability: %v", capabilityErr)
 			}
 		}
@@ -275,7 +271,7 @@ func legacyMain() {
 	// prevents ptrace from interfering with seccomp filter installation.
 	// Only runs when notifFD >= 0 (seccomp is active) and AGENTSH_PTRACE_SYNC=1.
 	if notifFD >= 0 && os.Getenv("AGENTSH_PTRACE_SYNC") == "1" {
-		if _, err := unix.Write(sockFD, []byte{'R'}); err != nil {
+		if err := writeControlByte(sockFD, 'R'); err != nil {
 			fatalf("send READY byte: %v", err)
 		}
 		// Set 30s receive timeout to prevent hanging if server crashes.
@@ -410,6 +406,27 @@ func waitForControlByte(readFn func([]byte) (int, error), expected byte) error {
 	return nil
 }
 
+// writeControlByte writes one barrier byte to fd. A signal can interrupt the
+// write, so EINTR is retried rather than reported as a failed handshake.
+func writeControlByte(fd int, value byte) error {
+	for {
+		n, err := unix.Write(fd, []byte{value})
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("wrote %d bytes, want 1", n)
+		}
+		return nil
+	}
+}
+
+// readControlByte reads one barrier byte. Reads on a socket with SO_RCVTIMEO
+// (the barriers set one) fail with EINTR on a caught signal even with
+// SA_RESTART, so EINTR is retried. A zero-byte read is the peer closing.
 func readControlByte(readFn func([]byte) (int, error)) (byte, error) {
 	buf := make([]byte, 1)
 	for {
