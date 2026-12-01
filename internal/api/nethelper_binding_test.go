@@ -762,6 +762,7 @@ func TestWrapperRecoveryTokenUsesHiddenFixedPrivateTopology(t *testing.T) {
 
 func TestCommandJailMasksDetachedStateTreeAndPreservesRuntimeDirectories(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("HOME", t.TempDir())
 	stateDir := t.TempDir()
 	baseDir := filepath.Join(stateDir, "runtime")
 	workspaceDir := filepath.Join(stateDir, "workspace")
@@ -798,6 +799,7 @@ func TestCommandJailMasksDetachedStateTreeAndPreservesRuntimeDirectories(t *test
 
 func TestCommandJailDoesNotInferControlTreeFromOrdinarySessionsBaseDir(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("HOME", t.TempDir())
 	baseDir := filepath.Join(t.TempDir(), "sessions")
 	if err := os.Mkdir(baseDir, 0o700); err != nil {
 		t.Fatal(err)
