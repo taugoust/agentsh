@@ -166,3 +166,53 @@ func TestPiToolFileSymlink_AliasMatchKeepsRuleAndApprovalScope(t *testing.T) {
 		t.Fatal("read did not finish after approval")
 	}
 }
+
+// A read through a symlinked directory whose path and target match the same
+// approve rule asks once, for the target. A session approval of the target
+// answers the next read through either name.
+func TestPiToolFileSymlink_SameRulePathAndTargetApproveOnce(t *testing.T) {
+	h := newSymlinkedHome(t)
+	visible := filepath.Join(h.home, "gated", "f")
+	target := filepath.Join(h.realHome, "gated", "f")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- h.post("read_file", map[string]any{"path": visible}) }()
+
+	var req approvals.Request
+	select {
+	case req = <-pendingToolFileApproval(ctx, h.app.approvals, h.sess.ID):
+	case rr := <-done:
+		t.Fatalf("read finished without approval: %d %s", rr.Code, rr.Body.String())
+	}
+	if req.Rule != "approve-gated" || req.Target != target ||
+		req.Fields["requested_path"] != visible {
+		t.Fatalf("approval = %q for %q %#v, want approve-gated for %q",
+			req.Rule, req.Target, req.Fields, target)
+	}
+	if !h.app.approvals.ResolveForSessionWithScope(
+		h.sess.ID, req.ID, true, "ok", approvals.ScopeSession,
+	) {
+		t.Fatal("resolve approval failed")
+	}
+	select {
+	case rr := <-done:
+		wantToolStatus(t, rr, http.StatusOK, "")
+	case <-time.After(5 * time.Second):
+		if pending := h.app.approvals.ListPendingForSession(h.sess.ID); len(pending) > 0 {
+			t.Fatalf("second approval requested: %q for %q", pending[0].Rule, pending[0].Target)
+		}
+		t.Fatal("read did not finish after approval")
+	}
+
+	for _, path := range []string{visible, target} {
+		go func() { done <- h.post("read_file", map[string]any{"path": path}) }()
+		select {
+		case rr := <-done:
+			wantToolStatus(t, rr, http.StatusOK, "")
+		case req := <-pendingToolFileApproval(ctx, h.app.approvals, h.sess.ID):
+			t.Fatalf("read of %s asked again: %q for %q", path, req.Rule, req.Target)
+		}
+	}
+}

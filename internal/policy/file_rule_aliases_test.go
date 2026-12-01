@@ -99,9 +99,12 @@ func TestFileRulePatternAlias(t *testing.T) {
 		{"relative/**", "", false},
 		{"${HOME}/**", "", false},
 	} {
-		got, ok := fileRulePatternAlias(tc.pat)
-		if ok != tc.ok || got != tc.want {
-			t.Fatalf("alias(%q) = %q, %v; want %q, %v", tc.pat, got, ok, tc.want, tc.ok)
+		got, ok, err := fileRulePatternAlias(tc.pat)
+		if err != nil {
+			t.Fatalf("alias(%q): %v", tc.pat, err)
+		}
+		if ok != tc.ok || got.pattern != tc.want {
+			t.Fatalf("alias(%q) = %q, %v; want %q, %v", tc.pat, got.pattern, ok, tc.want, tc.ok)
 		}
 	}
 	e, err := NewEngine(&Policy{FileRules: []FileRule{{
