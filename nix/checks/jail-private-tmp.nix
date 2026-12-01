@@ -90,7 +90,10 @@ let
     s.listen(8)
     while True:
         c, _ = s.accept()
-        c.sendall(b"hello\n")
+        try:
+            c.sendall(b"hello\n")
+        except OSError:
+            pass
         c.close()
   '';
 
