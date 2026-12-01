@@ -1317,7 +1317,7 @@ func (a *App) deferNethelperCleanup(
 		return nil
 	}
 	retired, ok := a.nethelperBinding.retiredBinding(binding.Generation, binding.LeaseID)
-	if !ok {
+	if !ok || !nethelperBindingPinsReapable(retired) {
 		return nil
 	}
 	if !nethelperGone(cleanupErr) {

@@ -610,10 +610,12 @@ func (a *App) finishNetworkAttachment(sessionID, commandID string, resolveSetupR
 
 // recordNetworkCleanupDeferred ends a command attachment whose registering
 // helper was retired by a rebind and is gone. The pinned gate keeps the
-// command cgroup fail-closed. The gone helper cannot remove it and each lease
-// has its own pin root, so the pins stay until a later helper bootstrap's
-// stale-lease reaper (reapStaleEphemeralPinLeases) removes them for cgroups
-// that are gone. This is recorded as deferred, not as a sticky failure.
+// command cgroup fail-closed. The gone helper cannot remove it. Only an
+// ephemeral lease's pins are deferred (see nethelperBindingPinsReapable): they
+// are under the lease's own pin root and stay until the next ephemeral helper
+// bootstrap for the same UID runs its stale pin-lease reaper
+// (reapStaleEphemeralPinLeases), which removes them once the cgroups are gone.
+// This is recorded as deferred, not as a sticky failure.
 func (a *App) recordNetworkCleanupDeferred(
 	sessionID, commandID string,
 	deferred *nethelperCleanupDeferredError,
@@ -623,7 +625,7 @@ func (a *App) recordNetworkCleanupDeferred(
 	}
 	fields := map[string]any{
 		"phase":                   "cleanup-retired-helper",
-		"cleanup_deferred_to":     "next-nethelper-bootstrap-stale-lease-reaper",
+		"cleanup_deferred_to":     "next-ephemeral-nethelper-bootstrap-stale-pin-lease-reaper",
 		"network_policy_enforced": false,
 	}
 	if deferred != nil {
@@ -2386,10 +2388,12 @@ func preflightCommandID(report *types.NetworkEnforcement) string {
 // of the authenticated registration count. An old helper whose status RPC
 // found no socket or was refused is acceptable only when every tracked
 // attachment on it is strict-pinned: the kernel gates persist without the
-// helper, and the stale-lease reaper of the next helper bootstrap removes the
-// pins once the command cgroups are gone. Any other status error, including a
-// missing socket reported some other way, is uncertain. Attachments of ended
-// commands were pruned before tracked was read.
+// helper, and for an ephemeral lease the stale pin-lease reaper of the next
+// ephemeral bootstrap removes the pins once the command cgroups are gone. A
+// gone persistent or legacy helper is uncertain, since no reaper covers its
+// pins. Any other status error, including a missing socket reported some
+// other way, is uncertain. Attachments of ended commands were pruned before
+// tracked was read.
 func (a *App) checkOldHelperRegistrations(
 	ctx context.Context,
 	oldBinding nethelperBinding,
@@ -2437,7 +2441,7 @@ func (a *App) checkOldHelperRegistrations(
 	if len(onOld) == 0 {
 		return ""
 	}
-	if !nethelperGone(statusErr) {
+	if !nethelperBindingPinsReapable(oldBinding) || !nethelperGone(statusErr) {
 		return "old helper registration state is uncertain"
 	}
 	for _, attachment := range onOld {
@@ -2446,6 +2450,17 @@ func (a *App) checkOldHelperRegistrations(
 		}
 	}
 	return ""
+}
+
+// nethelperBindingPinsReapable reports whether pins left by a gone helper are
+// removed by something: only an ephemeral lease has its own pin root, which
+// the stale-lease reaper of a later ephemeral bootstrap for the same UID
+// (reapStaleEphemeralPinLeases) removes once the command cgroups are gone.
+// Pins of a persistent or legacy helper are under the shared pin root, which
+// no reaper covers without a target user, so their cleanup stays a sticky
+// failure.
+func nethelperBindingPinsReapable(binding nethelperBinding) bool {
+	return binding.Kind == "ephemeral" && binding.LeaseID != ""
 }
 
 // nethelperGone reports positive evidence that a helper is no longer serving:

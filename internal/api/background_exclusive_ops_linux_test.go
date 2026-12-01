@@ -571,7 +571,7 @@ func TestBackgroundExclusiveOps_RebindDeadHelperPinnedCommitsAndDefersCleanup(t 
 			}
 			if ev.Type == "network_enforcement_cleanup_deferred" && ev.CommandID == "cmd-bg" {
 				if ev.Fields["cleanup_deferred_to"] !=
-					"next-nethelper-bootstrap-stale-lease-reaper" {
+					"next-ephemeral-nethelper-bootstrap-stale-pin-lease-reaper" {
 					t.Fatalf("deferred cleanup names the wrong reaper: %+v", ev.Fields)
 				}
 				if got := h.app.nethelperBinding.retiredBindingCount(); got != 0 {
@@ -1078,6 +1078,49 @@ func TestBackgroundExclusiveOps_CleanupDefersOnlyOnConnectionFailure(t *testing.
 	}
 	if nethelperGone(fmt.Errorf("status timed out")) {
 		t.Fatal("a timeout counted as a gone helper")
+	}
+}
+
+// Pins of a persistent or legacy helper are under the shared pin root, which
+// no reaper covers, so a gone persistent helper keeps the sticky failure:
+// neither cleanup nor a rebind accepts it as deferred.
+func TestBackgroundExclusiveOps_PersistentHelperPinsAreNotDeferred(t *testing.T) {
+	h := newExclusiveOpsHarness(t)
+	persistent := h.app.nethelperBindingSnapshot()
+	persistent.Kind = ""
+	persistent.LeaseID = ""
+	next := h.app.nethelperBindingSnapshot()
+	next.Generation = persistent.Generation + 1
+	next.LeaseID = h.candidate.LeaseID
+	h.app.nethelperBinding.retire(persistent)
+	h.app.nethelperBinding.replace(next)
+	h.stopOld()
+	gone := fmt.Errorf("nethelper cleanup registration: dial: %w", syscall.ECONNREFUSED)
+	if deferred := h.app.deferNethelperCleanup(persistent, true, gone); deferred != nil {
+		t.Fatalf("a gone persistent helper's pinned cleanup was deferred: %v", deferred)
+	}
+
+	// The rebind-side acceptance of a gone helper with pinned attachments is
+	// limited to ephemeral leases the same way.
+	old := h.oldBinding
+	old.Kind = "persistent"
+	h.oldStatusErr = gone
+	tracked := []*types.NetworkAttachmentEvidence{{
+		CommandID:               "cmd-pinned",
+		Status:                  types.NetworkEnforcementStatusActive,
+		Pinned:                  true,
+		HelperBindingGeneration: old.Generation,
+		HelperLeaseID:           old.LeaseID,
+	}}
+	if refusal := h.app.checkOldHelperRegistrations(
+		context.Background(), old, tracked,
+	); refusal == "" {
+		t.Fatal("a gone non-ephemeral helper with pinned attachments was accepted")
+	}
+	if refusal := h.app.checkOldHelperRegistrations(
+		context.Background(), h.oldBinding, tracked,
+	); refusal != "" {
+		t.Fatalf("a gone ephemeral helper with pinned attachments was refused: %s", refusal)
 	}
 }
 
