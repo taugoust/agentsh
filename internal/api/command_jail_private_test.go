@@ -276,6 +276,40 @@ func TestCommandJailAllowedFilesBindBackNamedPaths(t *testing.T) {
 	}
 }
 
+// TestReadFileLeaseFollowsSessionTmp checks that a watch's read lease on a
+// /tmp log names the session temporary directory, as the reads do.
+func TestReadFileLeaseFollowsSessionTmp(t *testing.T) {
+	_, tmp, _, _, _ := privateJailTestRoots(t)
+	f := newReadLeaseFixture(t)
+	f.app.cfg.Sandbox.Network.EBPF.Required = true
+	sessionTmp := filepath.Join(f.workspace, "..", "session-tmp")
+	jailTestMkdirs(t, sessionTmp)
+	sessionTmp, _ = filepath.EvalSymlinks(sessionTmp)
+	f.sess.SetRuntimePaths(filepath.Join(sessionTmp, "..", "home"), sessionTmp, nil)
+	if err := os.WriteFile(
+		filepath.Join(sessionTmp, "watched.log"), []byte("jailed"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(tmp, "watched.log")
+
+	rec, raised := f.read(t, leaseBody(logPath, `{"ttl_ms":60000}`), nil)
+	info := leaseInfo(t, rec)
+	token, _ := info["token"].(string)
+	if raised != 1 || info["status"] != "granted" || token == "" {
+		t.Fatalf("grant raised %d approvals, lease = %#v", raised, info)
+	}
+	rec, raised = f.read(t, leaseBody(logPath, tokenLease(token, "")), nil)
+	info = leaseInfo(t, rec)
+	if raised != 0 || info["status"] != "used" {
+		t.Fatalf("reuse raised %d approvals, lease = %#v", raised, info)
+	}
+	result := resultMap(t, decodeToolResponse(t, rec.Body.Bytes()))
+	if got := byteRangeContent(t, result); got != "jailed" {
+		t.Fatalf("content = %q", got)
+	}
+}
+
 func privateTmpToolRequest(
 	t *testing.T,
 	h http.Handler,
