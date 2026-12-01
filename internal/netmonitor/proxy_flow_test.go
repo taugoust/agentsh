@@ -91,6 +91,8 @@ func newHTTPServer(t *testing.T, handler http.Handler) *httptest.Server {
 		})
 		t.Skipf("skipping HTTP proxy tests: listen tcp4 disallowed (%v)", err)
 	}
+	// The upstream stands in for an external server, not a supervisor listener.
+	t.Cleanup(ExemptListenerForTesting(listener.Addr()))
 	srv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
 	srv.Start()
 	t.Cleanup(srv.Close)
