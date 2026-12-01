@@ -93,8 +93,21 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	pid_t child = __atomic_load_n(&agentsh_relay_child, __ATOMIC_SEQ_CST);
 	pid_t child_group;
 
-	// A forked child keeps this handler until it execs; it never relays.
-	if (info == NULL || self != agentsh_relay_self || child == -1) {
+	// A forked child keeps this handler until it execs when Go did not reset
+	// it: Go resets only signals its runtime handles, not SIGHUP or SIGINT
+	// inherited as ignored. Take the default action, as after Go's reset;
+	// swallowing a terminal signal here would lose it for the command.
+	if (self != agentsh_relay_self) {
+		struct sigaction dfl;
+		memset(&dfl, 0, sizeof(dfl));
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		if (sigaction(sig, &dfl, NULL) == 0) {
+			(void)kill(self, sig);
+		}
+		goto out;
+	}
+	if (info == NULL || child == -1) {
 		goto out;
 	}
 	if (child == 0 || child == AGENTSH_RELAY_STARTING) {
@@ -204,12 +217,16 @@ func Install() error {
 
 // Starting tells the relay that the wrapper is about to start its command in
 // the wrapper's own process group with os/exec or os.StartProcess. Call it
-// right before the start. From then on a terminal signal (SIGINT, SIGQUIT or
-// SIGWINCH from the kernel) reaches the command directly, before or after its
-// exec, so the relay stops keeping it for SetChild; other signals are still
-// kept. Without this, a terminal signal between the command's exec and
-// SetChild reached the command twice. Do not call it when the command leaves
-// the wrapper's group or catches signals before its exec.
+// immediately before the start, with its arguments already built. From then
+// on a terminal signal (SIGINT, SIGQUIT or SIGWINCH from the kernel) reaches
+// the command directly, before or after its exec, so the relay stops keeping
+// it for SetChild; other signals are still kept. Without this, a terminal
+// signal between the command's exec and SetChild reached the command twice.
+// A terminal signal that arrives after Starting but before the start forks
+// (os.StartProcess's own preparation, including waiting for
+// syscall.ForkLock) is dropped while no command exists to receive it and is
+// lost; the API offers no hook at the fork itself. Do not call it when the
+// command leaves the wrapper's group or catches signals before its exec.
 func Starting() {
 	C.agentsh_relay_starting()
 }

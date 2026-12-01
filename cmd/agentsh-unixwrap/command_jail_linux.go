@@ -284,14 +284,17 @@ func runCommandJailStage(
 	}
 	_ = unix.Close(controlFD)
 
-	relayStarting()
-	child, err := os.StartProcess(cmdPath, args, &os.ProcAttr{
+	attr := &os.ProcAttr{
 		Env:   env,
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Sys: &syscall.SysProcAttr{
 			Pdeathsig: syscall.SIGKILL,
 		},
-	})
+	}
+	// Mark the start as late as the API allows: a terminal signal between
+	// here and the fork is lost (see signalrelay.Starting).
+	relayStarting()
+	child, err := os.StartProcess(cmdPath, args, attr)
 	if err != nil {
 		return 127, fmt.Errorf("exec %s in command jail: %w", cmd, err)
 	}
