@@ -2105,13 +2105,11 @@ type internalExecOptions struct {
 
 	// Live progress for streamed exec_bash. onCommandPrepared runs once the
 	// command is admitted and its timeout is resolved, before policy checks.
-	// onCommandStarted runs when the process is released; relaysSignals is true
-	// when the process is an agentsh-unixwrap wrapper that relays signals to
-	// its command (see internal/signalrelay). onOutput receives raw
-	// stdout/stderr chunks as they are written; it is never installed for
+	// onCommandStarted runs when the process is released. onOutput receives
+	// raw stdout/stderr chunks as they are written; it is never installed for
 	// sensitive executions and must be safe for concurrent use.
 	onCommandPrepared func(commandID string, timeout types.CommandTimeout)
-	onCommandStarted  func(relaysSignals bool)
+	onCommandStarted  func()
 	onOutput          func(stream string, chunk []byte)
 }
 
@@ -2802,11 +2800,10 @@ func (a *App) execInSessionCoreWithOptions(
 	}
 
 	commandStarted := false
-	attemptRelaysSignals := false
 	onStarted := func() {
 		commandStarted = true
 		if opts.onCommandStarted != nil {
-			opts.onCommandStarted(attemptRelaysSignals)
+			opts.onCommandStarted()
 		}
 		startedAt := time.Now().UTC()
 		if a.detachedRuntime != nil {
@@ -2904,9 +2901,6 @@ func (a *App) execInSessionCoreWithOptions(
 		}
 		wrappedReq = wrapperResult.wrappedReq
 		extraCfg = configureAttempt(wrapperResult.extraCfg)
-		// API-generated wrapper configs always select the lineage handoff, so
-		// a wrapped command runs under a relaying payload parent or jail init.
-		attemptRelaysSignals = extraCfg != nil && extraCfg.notifyParentSock != nil
 
 		if !envPolicyResolved {
 			cmdDecision := engine.CheckCommandWithExecve(
