@@ -226,6 +226,7 @@ Endpoints:
 ```text
 POST /api/v1/sessions/{id}/tools/exec_bash
 POST /api/v1/sessions/{id}/tools/read_file
+POST /api/v1/sessions/{id}/tools/release_read_lease
 POST /api/v1/sessions/{id}/tools/write_file
 POST /api/v1/sessions/{id}/tools/edit_file
 POST /api/v1/sessions/{id}/tools/spawn_subagent
@@ -346,12 +347,12 @@ Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support 
 {
   "exec_bash_stream": true,
   "background_exec": {"supported": true, "max_concurrency": 4, "signal": true},
-  "read_file": {"byte_range": true, "expect_identity": true},
+  "read_file": {"byte_range": true, "expect_identity": true, "lease": true, "lease_max_ttl_ms": 86400000},
   "approvals": {"request_kinds": ["pane", "process"]}
 }
 ```
 
-`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit the fields. `background_exec.signal` advertises the `exec_bash` signal operation, `read_file.byte_range` the `read_file` `byte_offset` mode and `read_file.expect_identity` that byte mode enforces `expect_device`/`expect_inode`; older supervisors omit them. A supervisor without `expect_identity` ignores those fields, so a client that relies on them must check it. `approvals.request_kinds` lists the kinds [`request_approval`](#request_approval) accepts; it is absent when the supervisor has no approval manager.
+`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit the fields. `background_exec.signal` advertises the `exec_bash` signal operation, `read_file.byte_range` the `read_file` `byte_offset` mode and `read_file.expect_identity` that byte mode enforces `expect_device`/`expect_inode`; older supervisors omit them. A supervisor without `expect_identity` ignores those fields, so a client that relies on them must check it. `read_file.lease` advertises [read leases](#read-leases) and `read_file.lease_max_ttl_ms` their longest lifetime; a supervisor without `lease` ignores the `lease` field and grants nothing. `approvals.request_kinds` lists the kinds [`request_approval`](#request_approval) accepts; it is absent when the supervisor has no approval manager.
 
 ### `request_approval`
 
@@ -502,6 +503,40 @@ Optional `expect_device` and `expect_inode` (unsigned integers, both or neither,
 ```json
 {"ok": false, "code": "file_identity_changed", "error": "file identity changed", "path": "/workspace/app.log", "result": {"path": "/workspace/app.log", "device": 2049, "inode": 7654321}}
 ```
+
+#### Read leases
+
+A watcher that polls one file in byte mode would otherwise raise an approval on every poll when policy requires approval for the file. A read lease lets it skip only the approval step for that file. The optional `lease` object is accepted in byte mode only (anything else is HTTP 400):
+
+```json
+{"path": "/var/log/app.log", "byte_offset": 0, "lease": {"ttl_ms": 3600000}}
+{"path": "/var/log/app.log", "byte_offset": 4096, "expect_device": 2049, "expect_inode": 1234567, "lease": {"token": "…", "fallback": "fail"}}
+```
+
+- `ttl_ms` (positive integer) asks for a new lease. One is granted only when an approval covered this read: an approval requested and approved for it, or a stored scoped approval. The lease lasts `ttl_ms`, at most 24 hours (`lease_max_ttl_ms`); longer requests are shortened. The grant is recorded as one `read_file_lease_granted` audit event naming the lease id, lane, real path, device, inode, expiry and the approvals behind it.
+- `token` presents a lease. Before any policy check the supervisor checks that the lease exists, has not expired, and was granted to this session and lane (the child capability sent in `X-AgentSH-Child-Capability`, or the parent when it is absent), for the same resolved path and symlink target, and, when `expect_device`/`expect_inode` are given, for that identity. A leased read then skips the approval step only: file policy is evaluated as usual, so a deny still refuses it, and the opened file must have the leased device and inode. Each use is recorded as a lightweight `read_file_lease_used` event, not an approval.
+- `fallback` says what happens when the presented lease is refused: `"fail"` (default) returns the refusal; `"approval"` continues with the normal approval path as if no token was sent. With `ttl_ms` as well, an approved fallback read is granted a new lease.
+
+A result carries `lease`:
+
+```json
+{"status": "granted", "token": "…", "lease_id": "lease-…", "ttl_ms": 3600000, "expires_at": "2026-12-01T13:00:00Z"}
+{"status": "used", "lease_id": "lease-…", "expires_at": "2026-12-01T13:00:00Z"}
+{"status": "not_granted", "reason": "approval_not_required"}
+{"status": "refused", "code": "read_lease_expired"}
+```
+
+`not_granted` reasons are `approval_not_required` (policy allowed the read without approval), `lease_limit` (the session already holds 256 live leases), `unsupported_file` and `internal_error`. `refused` appears after a refused token with `fallback: "approval"` and no grant; a granted fallback adds `refused_code`. The token is returned only at grant. It is 32 random bytes in unpadded base64url, kept server side only as its SHA-256 digest and never written to events or logs; events name the lease by `lease_id`.
+
+A refused lease is HTTP 403 with no content and one of these codes:
+
+- `read_lease_invalid`: the token is unknown, released, revoked, or its session ended.
+- `read_lease_expired`: the lease expired. It is reported once; later uses are `read_lease_invalid`.
+- `read_lease_mismatch`: the lease belongs to another session or lane, or names another path or file identity. The lease stays valid for its own file.
+
+A lease ends on expiry, on release, when its session is destroyed or expires, when its child capability is revoked, and when a leased read finds another file at the path: that read returns `file_identity_changed` (HTTP 409) and the lease is gone. Endings other than session teardown are recorded as `read_file_lease_ended` events with a `reason`. Leases are held in memory and do not survive a supervisor restart.
+
+Release a lease with `POST /api/v1/sessions/{id}/tools/release_read_lease` and `{"token": "…"}` from the same session and lane. The result is `{"released": true}`, or `false` when the lease was already gone; a lease of another session or lane is refused with `read_lease_mismatch`.
 
 ### `write_file`
 
