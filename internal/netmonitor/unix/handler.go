@@ -928,21 +928,34 @@ func fileNotificationRequest(
 	fileArgs FileArgs,
 	sessID string,
 ) (FileRequest, error) {
-	rawPath, path, err := resolvePathAtWithRaw(pid, fileArgs.Dirfd, fileArgs.PathPtr)
+	// Whether the tracee shares the supervisor's view decides how its paths
+	// are rendered and resolved. Learn it once, for syscalls whose targets
+	// are checked.
+	view := viewUnknown
+	targets := checksSymlinkTargets(nr, fileArgs.Flags)
+	if targets {
+		view = viewSeparate
+		if sharesSupervisorView(pid) {
+			view = viewShared
+		}
+	}
+	rawPath, path, err := resolvePathAtDetailed(pid, fileArgs.Dirfd, fileArgs.PathPtr, false, view)
 	if err != nil && !isReadOnlyFileOp(nr, fileArgs.Flags) {
-		rawPath, path, err = resolvePathAtWithRawFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
+		rawPath, path, err = resolvePathAtDetailed(
+			pid, fileArgs.Dirfd, fileArgs.PathPtr, true, view,
+		)
 	}
 	if err != nil {
 		return FileRequest{}, fmt.Errorf("resolve path: %w", err)
 	}
 	var rawPath2, path2 string
 	if fileArgs.HasSecondPath {
-		rawPath2, path2, err = resolvePathAtWithRaw(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
+		rawPath2, path2, err = resolvePathAtDetailed(
+			pid, fileArgs.Dirfd2, fileArgs.PathPtr2, false, view,
+		)
 		if err != nil {
-			rawPath2, path2, err = resolvePathAtWithRawFallback(
-				pid,
-				fileArgs.Dirfd2,
-				fileArgs.PathPtr2,
+			rawPath2, path2, err = resolvePathAtDetailed(
+				pid, fileArgs.Dirfd2, fileArgs.PathPtr2, true, view,
 			)
 		}
 		if err != nil {
@@ -953,12 +966,14 @@ func fileNotificationRequest(
 	if inRoot {
 		// RESOLVE_IN_ROOT makes dirfd the root: an absolute path and ".."
 		// stay below it.
-		base, err := traceeDirPath(pid, fileArgs.Dirfd)
+		base, err := traceeDirPath(pid, fileArgs.Dirfd, view)
 		if err != nil {
 			return FileRequest{}, fmt.Errorf("resolve path: %w", err)
 		}
 		path = filepath.Join(base, filepath.Clean("/"+rawPath))
 	}
+	// The paths as written, which are the targets when they hold no symlink.
+	lexical, lexical2 := path, path2
 
 	// Resolve /proc/self/fd/N, /proc/<pid>/fd/N and /dev/fd/N aliases before
 	// policy evaluation and emulation. Without this, emulateOpenat would open
@@ -984,8 +999,11 @@ func fileNotificationRequest(
 		Lookup:    &lookup,
 		SessionID: sessID,
 	}
-	if checksSymlinkTargets(nr, fileArgs.Flags) {
-		resolveFileRequestTargets(&request, fileArgs, rawPath, rawPath2, inRoot)
+	if targets {
+		resolveFileRequestTargets(
+			&request, fileArgs, [2]string{rawPath, rawPath2}, [2]string{lexical, lexical2},
+			inRoot, view,
+		)
 	}
 	return request, nil
 }
@@ -1002,22 +1020,27 @@ func resolvesInRoot(nr int32, fileArgs FileArgs) bool {
 func resolveFileRequestTargets(
 	request *FileRequest,
 	fileArgs FileArgs,
-	rawPath, rawPath2 string,
+	raw, lexical [2]string,
 	inRoot bool,
+	view viewState,
 ) {
 	target, err := resolveTraceePath(traceeLookup{
 		PID:         request.PID,
 		Dirfd:       fileArgs.Dirfd,
-		Raw:         rawPath,
+		Raw:         raw[0],
 		FollowFinal: followsFinalSymlink(request.Syscall, fileArgs),
 		InRoot:      inRoot,
+		View:        view,
+		Lexical:     lexical[0],
 	})
 	var target2 traceePath
 	if err == nil && fileArgs.HasSecondPath {
 		target2, err = resolveTraceePath(traceeLookup{
-			PID:   request.PID,
-			Dirfd: fileArgs.Dirfd2,
-			Raw:   rawPath2,
+			PID:     request.PID,
+			Dirfd:   fileArgs.Dirfd2,
+			Raw:     raw[1],
+			View:    view,
+			Lexical: lexical[1],
 		})
 	}
 	if err != nil {
