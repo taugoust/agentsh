@@ -30,12 +30,22 @@ const (
 // count until the test creates the stop file. With EXIT_ON_TRAP it exits on
 // the first delivery; with SELF_KILL it signals its own process group once
 // the test creates the fire file. With LEAVE_MEMBER it exits at once and
-// leaves a counting member in the wrapper's group.
+// leaves a counting member in the wrapper's group, which signals the group
+// itself with SELF_KILL. With REPORT_SIGIGN it records its ignored signals.
 const signalRelayScript = `n=0
+if [ -n "$REPORT_SIGIGN" ]; then
+  while read -r key value; do
+    if [ "$key" = "SigIgn:" ]; then echo "$value" > "$DIR/sigign"; fi
+  done < "/proc/$$/status"
+fi
 if [ -n "$LEAVE_MEMBER" ]; then
   (
     trap 'n=$((n+1)); echo "$n" > "$DIR/count"' "$TRAPSIG"
     : > "$DIR/ready"
+    if [ -n "$SELF_KILL" ]; then
+      while [ ! -e "$DIR/fire" ]; do sleep 0.02; done
+      kill -s "$TRAPSIG" 0
+    fi
     while [ ! -e "$DIR/stop" ]; do sleep 0.02; done
   ) &
   while [ ! -e "$DIR/ready" ]; do sleep 0.01; done
@@ -72,6 +82,12 @@ type signalRelayOptions struct {
 	delayStart bool
 	// leaveMember makes the command exit and leave a member in the group.
 	leaveMember bool
+	// namedAfterReap keeps the reaped command named until the stop file.
+	namedAfterReap bool
+	// ignoreHUP starts the wrapper with SIGHUP ignored, and reportSigIgn
+	// makes the command record the signals it ignores.
+	ignoreHUP    bool
+	reportSigIgn bool
 	// delayRelay widens the gap between the command's start and relayTo, so
 	// a signal can reach the started command before the relay names it.
 	delayRelay bool
@@ -93,6 +109,12 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 	}
 	dir := t.TempDir()
 	cmd := exec.Command(exe, "-test.run=^TestSignalRelay_HelperProcess$")
+	if opts.ignoreHUP {
+		cmd = exec.Command(
+			bash, "-c", `trap '' HUP; exec "$0" "$@"`,
+			exe, "-test.run=^TestSignalRelay_HelperProcess$",
+		)
+	}
 	cmd.Env = append(os.Environ(),
 		signalRelayHelperEnv+"=1",
 		"DIR="+dir,
@@ -113,6 +135,12 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 	}
 	if opts.leaveMember {
 		cmd.Env = append(cmd.Env, "LEAVE_MEMBER=1")
+	}
+	if opts.namedAfterReap {
+		cmd.Env = append(cmd.Env, "NAMED_AFTER_REAP=1")
+	}
+	if opts.reportSigIgn {
+		cmd.Env = append(cmd.Env, "REPORT_SIGIGN=1")
 	}
 	if opts.delayRelay {
 		cmd.Env = append(cmd.Env, "DELAY_RELAY=1")
@@ -295,23 +323,34 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	stop := relayTo(child.Pid)
 	_ = os.WriteFile(filepath.Join(os.Getenv("DIR"), "relaying"), nil, 0o600)
 	state, err := child.Wait()
+	named := os.Getenv("NAMED_AFTER_REAP") != ""
+	if named {
+		// The command is reaped but the relay still names it.
+		lingerUntilStop("reaped-named")
+	}
 	stop()
 	if err != nil {
 		os.Exit(2)
 	}
-	if os.Getenv("LEAVE_MEMBER") != "" {
+	if os.Getenv("LEAVE_MEMBER") != "" && !named {
 		// Stay alive with relaying stopped, like a wrapper about to report
 		// its command's status.
-		dir := os.Getenv("DIR")
-		_ = os.WriteFile(filepath.Join(dir, "relay-stopped"), nil, 0o600)
-		for {
-			if _, err := os.Stat(filepath.Join(dir, "stop")); err == nil {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		lingerUntilStop("relay-stopped")
 	}
 	os.Exit(processExitCode(state))
+}
+
+// lingerUntilStop announces the helper's phase with a file and waits for the
+// test's stop file.
+func lingerUntilStop(phase string) {
+	dir := os.Getenv("DIR")
+	_ = os.WriteFile(filepath.Join(dir, phase), nil, 0o600)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "stop")); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // A signal sent to the wrapper pid alone (supervisor endpoint, manual kill)
@@ -351,6 +390,97 @@ func TestSignalRelay_SignalAfterCommandExitReachesGroupOnce(t *testing.T) {
 	if got := run.finish(); got != "1" {
 		t.Fatalf("SIGTERM deliveries = %s, want 1", got)
 	}
+}
+
+// In the leftover phase a group signal from a remaining member already
+// reached the whole group, so the wrapper does not pass it on again.
+func TestSignalRelay_LeftoverMemberGroupSignalIsNotRelayed(t *testing.T) {
+	run := startSignalRelayWrapper(t, signalRelayOptions{
+		signal: "TERM", leaveMember: true, selfKill: true,
+	})
+	run.waitFile("relay-stopped")
+	run.holdRelay()
+	if err := os.WriteFile(filepath.Join(run.dir, "fire"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run.releaseRelay()
+	if got := run.finish(); got != "1" {
+		t.Fatalf("SIGTERM deliveries = %s, want 1", got)
+	}
+}
+
+// In the leftover phase a terminal signal already reached the foreground
+// group, so the wrapper does not pass it on again.
+func TestSignalRelay_LeftoverTerminalSignalIsNotRelayed(t *testing.T) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Skipf("pty unavailable: %v", err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	go func() {
+		buffer := make([]byte, 1024)
+		for {
+			if _, err := master.Read(buffer); err != nil {
+				return
+			}
+		}
+	}()
+	// SIGWINCH, unlike SIGINT, is not ignored in the background member.
+	run := startSignalRelayWrapper(t, signalRelayOptions{
+		signal: "WINCH", terminal: slave, leaveMember: true,
+	})
+	run.waitFile("relay-stopped")
+	run.holdRelay()
+	if err := pty.Setsize(master, &pty.Winsize{Rows: 40, Cols: 100}); err != nil {
+		t.Fatal(err)
+	}
+	run.releaseRelay()
+	if got := run.finish(); got != "1" {
+		t.Fatalf("SIGWINCH deliveries = %s, want 1", got)
+	}
+}
+
+// While a reaped command is still named, a signal sent to the wrapper alone
+// reaches the member the command left in the group, once.
+func TestSignalRelay_ReapedButNamedCommandRelaysToGroupOnce(t *testing.T) {
+	run := startSignalRelayWrapper(t, signalRelayOptions{
+		signal: "TERM", leaveMember: true, namedAfterReap: true,
+	})
+	run.waitFile("reaped-named")
+	if err := syscall.Kill(run.cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if got := run.finish(); got != "1" {
+		t.Fatalf("SIGTERM deliveries = %s, want 1", got)
+	}
+}
+
+// A signal the wrapper inherited as ignored stays ignored for the wrapper and
+// for the command it starts.
+func TestSignalRelay_InheritedIgnoreIsKept(t *testing.T) {
+	run := startSignalRelayWrapper(t, signalRelayOptions{
+		signal: "TERM", ignoreHUP: true, reportSigIgn: true,
+	})
+	raw, err := os.ReadFile(filepath.Join(run.dir, "sigign"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mask, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mask&(1<<(uint(syscall.SIGHUP)-1)) == 0 {
+		t.Fatalf("command SigIgn = %s, want SIGHUP ignored", raw)
+	}
+	if err := syscall.Kill(run.cmd.Process.Pid, syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(run.dir, "stop"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run.waitExit()
 }
 
 // A group signal sent from inside the command already reached every member;
