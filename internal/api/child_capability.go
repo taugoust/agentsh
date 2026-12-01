@@ -44,7 +44,11 @@ type childCapabilityRecord struct {
 	sessionRef *session.Session
 	subagentID string
 	// depth is the child's subagent depth. Its own spawns start there.
-	depth int
+	depth           int
+	requestID       string
+	remote          bool
+	remoteExpiresAt time.Time
+	remoteTimer     *time.Timer
 
 	active    bool
 	revoked   bool
@@ -86,6 +90,7 @@ type childCapabilityClaim struct {
 	peerBinding childCapabilityPeerBinding
 	peerBound   bool
 	stablePID   bool
+	remote      bool
 	lifecycle   context.Context
 
 	// peerPin is the request connection's pin, or nil.
@@ -93,7 +98,8 @@ type childCapabilityClaim struct {
 }
 
 func (c *childCapabilityClaim) sharedEligible() bool {
-	return c != nil && c.peerBound && c.peerBinding == childCapabilityExactPID && c.stablePID
+	return c != nil && (c.remote ||
+		(c.peerBound && c.peerBinding == childCapabilityExactPID && c.stablePID))
 }
 
 func (c *childCapabilityClaim) validate() error {
@@ -122,6 +128,80 @@ func parseChildCapabilityToken(token string) ([32]byte, error) {
 		return [32]byte{}, errChildCapabilityInvalid
 	}
 	return sha256.Sum256([]byte(token)), nil
+}
+
+func (a *App) mintRemoteChildCapability(
+	sessionID, subagentID, requestID string,
+	depth int,
+	timeout time.Duration,
+) (*childCapabilityHandle, error) {
+	if !validSubagentRequestID(requestID) || !validSubagentRequestID(subagentID) ||
+		timeout <= 0 {
+		return nil, errChildCapabilityInvalid
+	}
+	handle, err := a.mintChildCapability(sessionID, subagentID, depth)
+	if err != nil {
+		return nil, err
+	}
+	a.childCapabilityMu.Lock()
+	record := a.childCapabilities[handle.digest]
+	if record == nil || record.revoked {
+		a.childCapabilityMu.Unlock()
+		a.revokeChildCapability(handle, errChildCapabilityRevoked)
+		return nil, errChildCapabilityInvalid
+	}
+	record.remote = true
+	record.requestID = requestID
+	record.remoteExpiresAt = time.Now().Add(timeout)
+	record.remoteTimer = time.AfterFunc(timeout, func() {
+		a.revokeChildCapabilityDigest(handle.digest, errChildCapabilityRevoked)
+	})
+	a.childCapabilityMu.Unlock()
+	return handle, nil
+}
+
+func (a *App) activateRemoteChildCapability(sessionID, token string) error {
+	digest, err := parseChildCapabilityToken(token)
+	if err != nil {
+		return err
+	}
+	a.childCapabilityMu.Lock()
+	record := a.childCapabilities[digest]
+	current, ok := a.sessions.Get(sessionID)
+	if record == nil || !record.remote || record.sessionID != sessionID ||
+		!ok || current != record.sessionRef || record.revoked {
+		a.childCapabilityMu.Unlock()
+		return errChildCapabilityInvalid
+	}
+	if !time.Now().Before(record.remoteExpiresAt) {
+		a.childCapabilityMu.Unlock()
+		a.revokeChildCapabilityDigest(digest, errChildCapabilityRevoked)
+		return errChildCapabilityRevoked
+	}
+	if record.active {
+		a.childCapabilityMu.Unlock()
+		return nil
+	}
+	record.active = true
+	closeChildCapabilityReady(record)
+	a.childCapabilityMu.Unlock()
+	return nil
+}
+
+func (a *App) revokeRemoteChildCapability(sessionID, token string) error {
+	digest, err := parseChildCapabilityToken(token)
+	if err != nil {
+		return err
+	}
+	a.childCapabilityMu.Lock()
+	record := a.childCapabilities[digest]
+	valid := record != nil && record.remote && record.sessionID == sessionID
+	a.childCapabilityMu.Unlock()
+	if !valid {
+		return errChildCapabilityInvalid
+	}
+	a.revokeChildCapabilityDigest(digest, errChildCapabilityRevoked)
+	return nil
 }
 
 func (a *App) mintChildCapability(
@@ -227,12 +307,17 @@ func (a *App) revokeChildCapabilityDigest(digest [32]byte, cause error) {
 		a.childCapabilityMu.Unlock()
 		return
 	}
+	timer := record.remoteTimer
+	record.remoteTimer = nil
 	record.revoked = true
 	record.revokedAt = time.Now()
 	record.active = false
 	closeChildCapabilityReady(record)
 	cancel := record.cancel
 	a.childCapabilityMu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	cancel(cause)
 }
 
@@ -394,7 +479,16 @@ func (a *App) authenticateChildCapability(
 			a.childCapabilityMu.Unlock()
 			return nil, errChildCapabilityRevoked
 		}
+		if record.remote && !time.Now().Before(record.remoteExpiresAt) {
+			a.childCapabilityMu.Unlock()
+			a.revokeChildCapabilityDigest(digest, errChildCapabilityRevoked)
+			return nil, errChildCapabilityRevoked
+		}
 		if !record.active {
+			if record.remote {
+				a.childCapabilityMu.Unlock()
+				return nil, errChildCapabilityInvalid
+			}
 			ready := record.ready
 			a.childCapabilityMu.Unlock()
 			select {
@@ -411,11 +505,23 @@ func (a *App) authenticateChildCapability(
 		startIdentity := record.processStartIdentity
 		bootID := record.bootID
 		stableIdentity := record.stableProcessIdentity
+		remote := record.remote
 		laneID := record.subagentID
 		depth := record.depth
 		lifecycle := record.lifecycle
 		a.childCapabilityMu.Unlock()
 
+		if remote {
+			peer := unixHTTPPeerFromRequest(r)
+			if !peer.Supported || peer.pin == nil || peer.pin.Alive() != nil {
+				return nil, errChildCapabilityInvalid
+			}
+			return &childCapabilityClaim{
+				app: a, digest: digest, sessionID: sessionID, sessionRef: currentSession,
+				laneID: laneID, depth: depth, peerPID: peer.PID, peerPin: peer.pin,
+				remote: true, lifecycle: lifecycle,
+			}, nil
+		}
 		if stableIdentity && !detached.ProcessIdentityMatches(pid, startIdentity, bootID) {
 			a.revokeChildCapabilityDigest(digest, errChildCapabilityRevoked)
 			return nil, errChildCapabilityRevoked
@@ -507,7 +613,7 @@ func (a *App) validateChildCapabilityClaim(claim *childCapabilityClaim) error {
 	record := a.childCapabilities[claim.digest]
 	if record == nil || record.sessionID != claim.sessionID ||
 		record.sessionRef != claim.sessionRef ||
-		record.subagentID != claim.laneID {
+		record.subagentID != claim.laneID || record.remote != claim.remote {
 		a.childCapabilityMu.Unlock()
 		return errChildCapabilityInvalid
 	}
@@ -519,6 +625,11 @@ func (a *App) validateChildCapabilityClaim(claim *childCapabilityClaim) error {
 	}
 	if record.revoked || !record.active {
 		a.childCapabilityMu.Unlock()
+		return errChildCapabilityRevoked
+	}
+	if record.remote && !time.Now().Before(record.remoteExpiresAt) {
+		a.childCapabilityMu.Unlock()
+		a.revokeChildCapabilityDigest(claim.digest, errChildCapabilityRevoked)
 		return errChildCapabilityRevoked
 	}
 	pid := record.pid
@@ -546,9 +657,13 @@ func (a *App) validateChildCapabilityClaim(claim *childCapabilityClaim) error {
 		a.revokeChildCapabilityDigest(claim.digest, errChildCapabilityRevoked)
 		return errChildCapabilityRevoked
 	}
-	// The claim is checked while its request is served, so the pin is still
-	// open. A bound peer that has exited no longer owns its PID.
-	if claim.peerBound && unixPeerPinGone(claim.peerPin) {
+	// Remote guest claims must carry the guest relay's live pidfd. Native
+	// claims retain the original optional-pin behavior for older listeners.
+	if claim.remote {
+		if claim.peerPin == nil || claim.peerPin.Alive() != nil {
+			return errChildCapabilityInvalid
+		}
+	} else if claim.peerBound && unixPeerPinGone(claim.peerPin) {
 		return errChildCapabilityInvalid
 	}
 	select {
@@ -600,8 +715,13 @@ func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string
 		return false, "the session network namespace attributes commands per session"
 	}
 
-	if commandJailRequired(a.cfg) {
-		proxyURL := strings.TrimSpace(sess.ProxyURL())
+	proxyURL := strings.TrimSpace(sess.ProxyURL())
+	externalProxy := sess.ExternalProxy()
+	// ExternalProxy is launcher-owned guest VSOCK egress, enforced and counted
+	// per Draft by the strict host broker, not by a mutable guest command proxy.
+	// Never use the native strict-proxy shortcut for it: all guest-local
+	// monitoring must remain disabled and the relay must be exact loopback.
+	if !externalProxy && commandJailRequired(a.cfg) {
 		if proxyURL == "" {
 			return false, "strict network enforcement has no session proxy"
 		}
@@ -614,7 +734,7 @@ func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string
 	switch {
 	case a.cfg.Sandbox.Network.Transparent.Enabled:
 		return false, "transparent network interception attributes commands per session"
-	case strings.TrimSpace(sess.ProxyURL()) != "":
+	case proxyURL != "" && !externalProxy:
 		return false, "the session network proxy attributes commands per session"
 	case a.cfg.Sandbox.Cgroups.Enabled:
 		return false, "cgroup enforcement without strict network enforcement is serialized"
@@ -624,6 +744,11 @@ func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string
 	ebpf := a.cfg.Sandbox.Network.EBPF
 	if ebpf.Enabled || ebpf.Enforce || ebpf.Required {
 		return false, "eBPF network enforcement without strict network enforcement is serialized"
+	}
+	if externalProxy {
+		if _, err := exactLoopbackProxyAddrPort(proxyURL); err != nil {
+			return false, "trusted guest host-broker proxy is not an exact loopback endpoint"
+		}
 	}
 	return true, ""
 }

@@ -130,35 +130,44 @@ func (b HostEgressApprovalBinding) Validate() error {
 }
 
 type HostMonitorRequest struct {
-	SchemaVersion           int                        `json:"schema_version"`
-	MonitorID               string                     `json:"monitor_id"`
-	SessionID               string                     `json:"session_id"`
-	StateDir                string                     `json:"state_dir"`
-	SourceWorkspace         string                     `json:"source_workspace"`
-	VolumeID                string                     `json:"volume_id,omitempty"`
-	ProfileFile             string                     `json:"profile_file"`
-	ProfileFileSHA256       string                     `json:"profile_file_sha256"`
-	ProfileName             string                     `json:"profile_name"`
-	ProfileDigest           string                     `json:"profile_digest"`
-	ProfileSchema           string                     `json:"profile_schema,omitempty"`
-	WorkspaceVolume         *WorkspaceVolumeSpec       `json:"workspace_volume,omitempty"`
-	HostEgress              *HostEgressSpec            `json:"host_egress,omitempty"`
-	EgressPort              uint32                     `json:"egress_port,omitempty"`
-	HostEgressApproval      *HostEgressApprovalBinding `json:"host_egress_approval,omitempty"`
-	InputArtifact           *artifact.Descriptor       `json:"input_artifact,omitempty"`
-	GuestProfileDigest      string                     `json:"guest_profile_digest"`
-	GuestPolicy             string                     `json:"guest_policy"`
-	GuestControlPort        uint32                     `json:"guest_control_port"`
-	GuestSupervisorPort     uint32                     `json:"guest_supervisor_port"`
-	GuestManifestSHA256     string                     `json:"guest_manifest_sha256"`
-	ExpectedGuestGeneration uint64                     `json:"expected_guest_generation"`
-	LaunchNonce             string                     `json:"launch_nonce"`
-	CIDLeaseRoot            string                     `json:"cid_lease_root"`
-	CIDLease                CIDLease                   `json:"cid_lease"`
-	CreatedAt               time.Time                  `json:"created_at"`
+	SchemaVersion           int                               `json:"schema_version"`
+	MonitorID               string                            `json:"monitor_id"`
+	SessionID               string                            `json:"session_id"`
+	StateDir                string                            `json:"state_dir"`
+	SourceWorkspace         string                            `json:"source_workspace"`
+	VolumeID                string                            `json:"volume_id,omitempty"`
+	ProfileFile             string                            `json:"profile_file"`
+	ProfileFileSHA256       string                            `json:"profile_file_sha256"`
+	ProfileName             string                            `json:"profile_name"`
+	ProfileDigest           string                            `json:"profile_digest"`
+	ProfileSchema           string                            `json:"profile_schema,omitempty"`
+	WorkspaceVolume         *WorkspaceVolumeSpec              `json:"workspace_volume,omitempty"`
+	HostEgress              *HostEgressSpec                   `json:"host_egress,omitempty"`
+	EgressPort              uint32                            `json:"egress_port,omitempty"`
+	HostEgressApproval      *HostEgressApprovalBinding        `json:"host_egress_approval,omitempty"`
+	HostSubagents           *guestcontrol.HostSubagentRuntime `json:"host_subagents,omitempty"`
+	InputArtifact           *artifact.Descriptor              `json:"input_artifact,omitempty"`
+	GuestProfileDigest      string                            `json:"guest_profile_digest"`
+	GuestPolicy             string                            `json:"guest_policy"`
+	GuestControlPort        uint32                            `json:"guest_control_port"`
+	GuestSupervisorPort     uint32                            `json:"guest_supervisor_port"`
+	GuestManifestSHA256     string                            `json:"guest_manifest_sha256"`
+	ExpectedGuestGeneration uint64                            `json:"expected_guest_generation"`
+	LaunchNonce             string                            `json:"launch_nonce"`
+	CIDLeaseRoot            string                            `json:"cid_lease_root"`
+	CIDLease                CIDLease                          `json:"cid_lease"`
+	CreatedAt               time.Time                         `json:"created_at"`
 }
 
 func (r HostMonitorRequest) Validate(stateDir string) error {
+	if r.HostSubagents != nil {
+		if r.SchemaVersion == HostMonitorSchemaVersionV1 {
+			return fmt.Errorf("host subagents require a workspace-volume guest")
+		}
+		if err := r.HostSubagents.ValidateForStateDir(stateDir); err != nil {
+			return err
+		}
+	}
 	if (r.SchemaVersion != HostMonitorSchemaVersionV1 &&
 		r.SchemaVersion != HostMonitorSchemaVersionV2 &&
 		r.SchemaVersion != HostMonitorSchemaVersionV3) ||
@@ -391,7 +400,9 @@ type HostMonitorGuestSecret struct {
 	SessionID     string `json:"session_id"`
 	Generation    uint64 `json:"generation"`
 	IncarnationID string `json:"incarnation_id"`
-	EventToken    string `json:"event_token"`
+	// EventToken is host-frontend authority, never the guest credential.
+	EventToken      string `json:"event_token"`
+	GuestEventToken string `json:"guest_event_token"`
 }
 
 func (s HostMonitorGuestSecret) Validate(request HostMonitorRequest) error {
@@ -399,7 +410,8 @@ func (s HostMonitorGuestSecret) Validate(request HostMonitorRequest) error {
 		s.SessionID != request.SessionID ||
 		s.Generation != request.ExpectedGuestGeneration ||
 		!canonicalHostMonitorUUID(s.IncarnationID) ||
-		!validHexSecret(s.EventToken) {
+		!validHexSecret(s.EventToken) || !validHexSecret(s.GuestEventToken) ||
+		s.EventToken == s.GuestEventToken {
 		return fmt.Errorf("host monitor guest secret identity is invalid")
 	}
 	return nil

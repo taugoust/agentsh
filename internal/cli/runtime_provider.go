@@ -255,8 +255,12 @@ func (i *nativeRuntimeInstance) Probe(ctx context.Context) (runtimeprovider.Stat
 	if status.SessionID == "" ||
 		(status.LifecycleState != detached.LifecycleStopped &&
 			status.LifecycleState != detached.LifecycleFinalized) {
-		client := client.NewWithTimeout("unix://"+meta.SupervisorSock, "", 3*time.Second)
-		status, err = detachedRuntimeHandshakeStatus(ctx, client, meta)
+		controlClient := client.NewWithTimeout("unix://"+meta.SupervisorSock, "", 3*time.Second)
+		controlClient, err = authenticateDetachedRelayClient(controlClient, meta)
+		if err != nil {
+			return runtimeprovider.Status{}, err
+		}
+		status, err = detachedRuntimeHandshakeStatus(ctx, controlClient, meta)
 		if err != nil {
 			return runtimeprovider.Status{}, err
 		}
@@ -292,8 +296,12 @@ func (i *nativeRuntimeInstance) ControlPlane(
 		snapshot.Session = *i.startedSession
 	}
 	if snapshot.Status.SessionID == "" {
-		client := client.NewWithTimeout("unix://"+meta.SupervisorSock, "", 3*time.Second)
-		snapshot.Status, err = detachedRuntimeHandshakeStatus(ctx, client, meta)
+		controlClient := client.NewWithTimeout("unix://"+meta.SupervisorSock, "", 3*time.Second)
+		controlClient, err = authenticateDetachedRelayClient(controlClient, meta)
+		if err != nil {
+			return runtimeprovider.ControlPlaneSnapshot{}, err
+		}
+		snapshot.Status, err = detachedRuntimeHandshakeStatus(ctx, controlClient, meta)
 		if err != nil {
 			return runtimeprovider.ControlPlaneSnapshot{}, err
 		}

@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -54,6 +56,10 @@ func listSupervisorMetadata() ([]supervisorMetadata, error) {
 		}
 		if meta.ProtocolVersion >= 2 {
 			c := client.NewWithTimeout("unix://"+meta.SupervisorSock, "", 2*time.Second)
+			c, authErr := authenticateDetachedRelayClient(c, meta)
+			if authErr != nil {
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			err := validateDetachedRuntimeHandshake(ctx, c, meta)
 			cancel()
@@ -80,6 +86,24 @@ func listSupervisorMetadataFromRoot(
 
 func validateSupervisorMetadataUsable(meta supervisorMetadata) error {
 	return detached.ValidateUsable(meta, supervisorPIDAlive)
+}
+
+// Child helper CLIs use only their inherited cap, never protected metadata's
+// frontend token. Legacy metadata without a credential keeps read compatibility.
+func authenticateDetachedRelayClient(
+	c *client.Client, meta supervisorMetadata,
+) (*client.Client, error) {
+	frontend, child := meta.EventToken, os.Getenv("AGENTSH_CHILD_CAPABILITY")
+	if child != "" {
+		if os.Getenv("AGENTSH_DETACHED_CONTROL_TOKEN") != "" {
+			return nil, fmt.Errorf("child helper has frontend credentials")
+		}
+		frontend = ""
+	}
+	if frontend == "" && child == "" {
+		return c, nil
+	}
+	return c.WithUnixRelayCredentials(frontend, child)
 }
 
 func detachedSessionsRoot() string {

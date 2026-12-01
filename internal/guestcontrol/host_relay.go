@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,10 +16,13 @@ import (
 // HostRelay owns the mode-0600 Unix endpoint consumed by existing AgentSH
 // clients and opens one authenticated guest supervisor stream per connection.
 type HostRelay struct {
-	path     string
-	identity os.FileInfo
-	listener *net.UnixListener
-	client   *Client
+	path      string
+	identity  os.FileInfo
+	listener  *net.UnixListener
+	client    *Client
+	subagents *hostSubagents
+	server    *http.Server
+	serverMu  sync.Mutex
 
 	closeOnce sync.Once
 	closeErr  error
@@ -100,8 +102,22 @@ func (r *HostRelay) Close() error {
 	}
 	r.closeOnce.Do(func() {
 		var closeErr error
+		if r.subagents != nil {
+			r.subagents.stop()
+		}
 		if r.listener != nil {
 			closeErr = r.listener.Close()
+		}
+		r.serverMu.Lock()
+		server := r.server
+		r.serverMu.Unlock()
+		if server != nil {
+			if err := server.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				closeErr = errors.Join(closeErr, err)
+			}
+		}
+		if r.subagents != nil {
+			closeErr = errors.Join(closeErr, r.subagents.close())
 		}
 		var removeErr error
 		current, statErr := os.Lstat(r.path)
@@ -123,61 +139,16 @@ func (r *HostRelay) Serve(ctx context.Context) error {
 	if r == nil || r.listener == nil || r.client == nil {
 		return fmt.Errorf("host guest-relay is not initialized")
 	}
-	closed := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = r.Close()
-		case <-closed:
-		}
-	}()
-	defer close(closed)
-
-	var connections sync.WaitGroup
-	defer connections.Wait()
-	for {
-		host, err := r.listener.AcceptUnix()
-		if err != nil {
-			if ctx.Err() != nil {
-				return errors.Join(ctx.Err(), r.Close())
-			}
-			return fmt.Errorf("accept host guest-relay connection: %w", err)
-		}
-		connections.Add(1)
-		go func() {
-			defer connections.Done()
-			defer host.Close()
-			// The relay forwards the full guest supervisor API. A strict command
-			// jail of the same user must not reach it through this socket, so
-			// apply the same peer check as the supervisor's own listener.
-			if verdict := classifyRelayPeer(host); verdict.Refused {
-				slog.Warn("refused host guest-relay connection", "reason", verdict.Reason)
-				return
-			}
-			guest, connectErr := r.client.ConnectSupervisor(ctx)
-			if connectErr != nil {
-				return
-			}
-			defer guest.Close()
-			bridgeRelayStreams(ctx, host, guest)
-		}()
+	if r.subagents == nil {
+		return errors.Join(
+			fmt.Errorf("host guest-relay authentication is not configured"),
+			r.Close(),
+		)
 	}
+	return r.serveAuthenticated(ctx)
 }
 
 // classifyRelayPeer is peerns.ClassifyConn. Tests replace it.
 var classifyRelayPeer = func(conn net.Conn) peerns.Verdict {
 	return peerns.ClassifyConn(conn, peerns.Options{})
-}
-
-func bridgeRelayStreams(ctx context.Context, left, right io.ReadWriteCloser) {
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(left, right); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(right, left); done <- struct{}{} }()
-	select {
-	case <-ctx.Done():
-	case <-done:
-	}
-	_ = left.Close()
-	_ = right.Close()
-	<-done
 }

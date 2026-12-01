@@ -2,6 +2,7 @@ package api
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -36,6 +37,52 @@ func TestMergeEnv_MarksInSession(t *testing.T) {
 
 	if got["AGENTSH_IN_SESSION"] != "1" {
 		t.Fatalf("expected AGENTSH_IN_SESSION=1, got %q", got["AGENTSH_IN_SESSION"])
+	}
+}
+
+func TestBuildCommandEnvironmentPropagatesOnlyTrustedPIAutoMarker(t *testing.T) {
+	sessions := session.NewManager(2)
+	workspace := t.TempDir()
+	sess, err := sessions.Create(workspace, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetEnvRuntimeConfig("minimal", nil)
+	policyEnv := policy.ResolvedEnvPolicy{Allow: []string{"PATH"}}
+	t.Setenv(piAutoModeEnvironment, "1")
+	env, err := buildCommandEnvironment(
+		&config.Config{}, policyEnv,
+		[]string{"PATH=/usr/bin", "PI_AUTO=0"}, sess,
+		map[string]string{"PI_AUTO": "0"}, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := envSliceToMap(env)[piAutoModeEnvironment]; got != "1" {
+		t.Fatalf("trusted PI_AUTO = %q, want 1", got)
+	}
+	command := exec.Command("sh", "-c", `test "$PI_AUTO" = 1`)
+	command.Env = env
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("guest command did not inherit trusted PI_AUTO: %v: %s", err, output)
+	}
+
+	t.Setenv(piAutoModeEnvironment, "")
+	env, err = buildCommandEnvironment(
+		&config.Config{}, policyEnv,
+		[]string{"PATH=/usr/bin", "PI_AUTO=1"}, sess,
+		map[string]string{"PI_AUTO": "1"}, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := envSliceToMap(env)[piAutoModeEnvironment]; got != "" {
+		t.Fatalf("untrusted PI_AUTO was propagated: %q", got)
+	}
+	command = exec.Command("sh", "-c", `test -z "$PI_AUTO"`)
+	command.Env = env
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("guest command inherited spoofed PI_AUTO: %v: %s", err, output)
 	}
 }
 

@@ -190,6 +190,7 @@ func TestHostMonitorV3StartsBrokerBeforeRunnerAndStopsItWithLifecycle(t *testing
 
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
+	defer cancel()
 	go func() { result <- runHostMonitor(ctx, stateDir, deps) }()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -205,7 +206,8 @@ func TestHostMonitorV3StartsBrokerBeforeRunnerAndStopsItWithLifecycle(t *testing
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("v3 monitor did not become ready: %v", readErr)
+			t.Fatalf("v3 monitor did not become ready: state=%s error=%q read=%v",
+				status.State, status.LastError, readErr)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

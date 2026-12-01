@@ -535,12 +535,13 @@ func writeReadyProviderFixture(
 	}
 	handshake := testHostHandshake(manifest)
 	secret := HostMonitorGuestSecret{
-		SchemaVersion: HostMonitorSchemaVersionV1,
-		MonitorID:     request.MonitorID,
-		SessionID:     request.SessionID,
-		Generation:    handshake.Generation,
-		IncarnationID: handshake.IncarnationID,
-		EventToken:    handshake.EventToken,
+		SchemaVersion:   HostMonitorSchemaVersionV1,
+		MonitorID:       request.MonitorID,
+		SessionID:       request.SessionID,
+		Generation:      handshake.Generation,
+		IncarnationID:   handshake.IncarnationID,
+		EventToken:      strings.Repeat("8", 64),
+		GuestEventToken: handshake.EventToken,
 	}
 	if err := WriteHostMonitorGuestSecret(stateDir, request, secret); err != nil {
 		t.Fatal(err)

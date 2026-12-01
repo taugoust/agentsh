@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,91 +17,25 @@ import (
 )
 
 func TestHostRelayPublishesAuthenticatedGuestSupervisor(t *testing.T) {
-	manifest := testManifest(t.TempDir())
-	guestSocket := filepath.Join(t.TempDir(), "guest-supervisor.sock")
-	guestListener, err := net.Listen("unix", guestSocket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer guestListener.Close()
-	guestDone := make(chan error, 1)
-	go func() {
-		conn, acceptErr := guestListener.Accept()
-		if acceptErr != nil {
-			guestDone <- acceptErr
-			return
-		}
-		defer conn.Close()
-		request := make([]byte, 4)
-		if _, readErr := io.ReadFull(conn, request); readErr != nil {
-			guestDone <- readErr
-			return
-		}
-		if string(request) != "ping" {
-			guestDone <- fmt.Errorf("request = %q", request)
-			return
-		}
-		_, writeErr := conn.Write([]byte("pong"))
-		guestDone <- writeErr
-	}()
-
-	dial := func(_ context.Context, cid, port uint32) (controlConn, error) {
-		if cid != manifest.VSockCID || port != manifest.SupervisorPort {
-			return nil, fmt.Errorf("unexpected endpoint %d:%d", cid, port)
-		}
-		server, client := net.Pipe()
-		go func() {
-			_ = relaySupervisorConnection(context.Background(), server, manifest, guestSocket)
-		}()
-		return client, nil
-	}
-	client, err := newClient(manifest, dial, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostParent := t.TempDir()
-	if err := os.Chmod(hostParent, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hostPath := filepath.Join(hostParent, "host-supervisor.sock")
-	relay, err := ListenHostRelay(hostPath, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Lstat(hostPath)
+	f := newHostSubagentFixture(t)
+	info, err := os.Lstat(f.relay.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
 		t.Fatalf("host relay mode = %v", info.Mode())
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- relay.Serve(ctx) }()
-
-	host, err := net.Dial("unix", hostPath)
-	if err != nil {
-		t.Fatal(err)
+	response, body := f.request(t, "/health", "", hostFixtureToken, "")
+	if response.StatusCode != http.StatusOK ||
+		!strings.Contains(string(body), "same guest session") {
+		t.Fatalf("authenticated relay response = %d, %s", response.StatusCode, body)
 	}
-	if _, err := host.Write([]byte("ping")); err != nil {
-		t.Fatal(err)
+	guest := <-f.guestRequests
+	if guest.header.Get("X-AgentSH-Detached-Control-Token") != guestFixtureToken {
+		t.Fatal("guest did not receive translated frontend credential")
 	}
-	response := make([]byte, 4)
-	if _, err := io.ReadFull(host, response); err != nil {
-		t.Fatal(err)
-	}
-	if string(response) != "pong" {
-		t.Fatalf("response = %q", response)
-	}
-	_ = host.Close()
-	if err := <-guestDone; err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	if err := <-serveDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("host relay shutdown error = %v", err)
-	}
-	if _, err := os.Lstat(hostPath); !errors.Is(err, os.ErrNotExist) {
+	f.close(t)
+	if _, err := os.Lstat(f.relay.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("host relay socket survived shutdown: %v", err)
 	}
 }
@@ -135,6 +70,10 @@ func TestHostRelayRefusesJailedPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := relay.ConfigureSubagents("fixture-session", hostFixtureToken,
+		guestFixtureToken, nil); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- relay.Serve(ctx) }()
@@ -161,6 +100,45 @@ func TestHostRelayRefusesJailedPeers(t *testing.T) {
 	cancel()
 	if err := <-serveDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("host relay shutdown error = %v", err)
+	}
+}
+
+func TestHostRelayUnconfiguredServeFailsWithoutGuestConnection(t *testing.T) {
+	manifest := testManifest(t.TempDir())
+	dialed := false
+	client, err := newClient(manifest, func(context.Context, uint32, uint32) (controlConn, error) {
+		dialed = true
+		return nil, fmt.Errorf("unconfigured relay must not connect to guest")
+	}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	relay, err := ListenHostRelay(filepath.Join(parent, "r"), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	conn, err := net.Dial("unix", relay.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: unix\r\n\r\n")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := relay.Serve(ctx); err == nil {
+		t.Fatal("unconfigured relay started an anonymous byte bridge")
+	}
+	if dialed {
+		t.Fatal("unconfigured relay opened guest connection")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || err == nil {
+		t.Fatal("unconfigured relay forwarded response bytes")
 	}
 }
 

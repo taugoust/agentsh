@@ -36,7 +36,12 @@ func testHandshake(manifest Manifest) Handshake {
 	capabilities := []string{"exec_probe", "shutdown", "supervisor_proxy"}
 	if manifest.ProtocolVersion == ProtocolVersionV3 ||
 		manifest.ProtocolVersion == ProtocolVersionV4 {
-		capabilities = append(capabilities, "artifact_import", "artifact_export")
+		capabilities = append(
+			capabilities,
+			"artifact_import",
+			"artifact_export",
+			"remote_subagents",
+		)
 	}
 	if manifest.ProtocolVersion == ProtocolVersionV4 {
 		capabilities = append(capabilities, "host_egress_proxy")
