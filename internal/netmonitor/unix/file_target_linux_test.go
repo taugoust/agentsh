@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -330,15 +331,156 @@ func TestResolveTraceePath_ProcfsLinks(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, resolved.Path)
 
-	// Opening a namespace link has no further target, going through it fails.
-	resolved, err = resolveOwn(t, "/proc/self/ns/net")
+	// A namespace link names no file, so there is no target either.
+	for _, raw := range []string{"/proc/self/ns/net", "/proc/self/ns/net/x"} {
+		resolved, err = resolveOwn(t, raw)
+		require.NoError(t, err, raw)
+		require.Empty(t, resolved.Path, raw)
+	}
+}
+
+// startOtherProcess runs a process with its working directory in dir and the
+// file file open as fd 3.
+func startOtherProcess(t *testing.T, dir, file string) int {
+	t.Helper()
+	opened, err := os.Open(file)
 	require.NoError(t, err)
-	require.Empty(t, resolved.Path)
-	_, err = resolveOwn(t, "/proc/self/ns/net/x")
-	require.ErrorIs(t, err, errTraceeMagicLink)
-	// Another process's root is not followed.
-	_, err = resolveOwn(t, "/proc/1/root"+f.secret)
-	require.ErrorIs(t, err, errTraceeMagicLink)
+	defer opened.Close()
+	cmd := exec.Command("sleep", "60")
+	cmd.Dir = dir
+	cmd.ExtraFiles = []*os.File{opened}
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	return cmd.Process.Pid
+}
+
+func TestFileSymlinkTarget_OtherProcessMagicLinksAreChecked(t *testing.T) {
+	f := newSymlinkFixture(t)
+	other := strconv.Itoa(startOtherProcess(t, f.keys, f.secret))
+
+	// `exec 3<secret; sleep 99 & echo x >/proc/$!/fd/3` reaches secret.
+	for _, raw := range []string{
+		"/proc/" + other + "/fd/3",
+		"/proc/" + other + "/task/" + other + "/fd/3",
+		"/proc/" + other + "/cwd/id",
+		"/proc/" + other + "/root" + f.secret,
+	} {
+		resolved, err := resolveOwn(t, raw)
+		require.NoError(t, err, raw)
+		require.NotEmpty(t, resolved.Path, raw)
+		requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_WRONLY))
+		requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_RDONLY))
+	}
+	requireAllowed(t, f.handle(
+		unix.SYS_OPENAT, atFDCWD, cstr("/proc/"+other+"/fd/0"), unix.O_RDONLY,
+	))
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_ThreadWithOwnWorkingDirectory(t *testing.T) {
+	f := newSymlinkFixture(t)
+	// A thread that unshared CLONE_FS has its own working directory.
+	tids := make(chan int)
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		runtime.LockOSThread()
+		// The thread exits with the goroutine because it stays locked.
+		if err := unix.Unshare(unix.CLONE_FS); err != nil {
+			close(tids)
+			return
+		}
+		if err := unix.Chdir(f.keys); err != nil {
+			close(tids)
+			return
+		}
+		tids <- unix.Gettid()
+		<-release
+	}()
+	tid, ok := <-tids
+	if !ok {
+		t.Skip("cannot unshare CLONE_FS")
+	}
+	thread := strconv.Itoa(tid)
+	pid := strconv.Itoa(os.Getpid())
+
+	resolved, err := resolveOwn(t, "/proc/self/task/"+thread+"/cwd/id")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(f.keys, "id"), resolved.Path)
+	requireDenied(t, f.handle(
+		unix.SYS_OPENAT, atFDCWD, cstr("/proc/self/task/"+thread+"/cwd/id"), unix.O_RDONLY,
+	))
+	// /proc/<tgid>/cwd is the thread group leader's working directory.
+	resolved, err = resolveOwn(t, "/proc/"+pid+"/cwd/secret")
+	require.NoError(t, err)
+	require.Equal(t, f.secret, resolved.Path)
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_LookupsStartingInsideProcfs(t *testing.T) {
+	f := newSymlinkFixture(t)
+	proc, err := os.Open("/proc")
+	require.NoError(t, err)
+	defer proc.Close()
+	procFD := uint64(proc.Fd())
+	pid := strconv.Itoa(os.Getpid())
+
+	// openat(procfd, ...) starts at the procfs root without crossing it.
+	for _, raw := range []string{"self/status", "net/dev", "thread-self/status"} {
+		requireAllowed(t, f.handle(unix.SYS_OPENAT, procFD, cstr(raw), unix.O_RDONLY))
+	}
+	requireDenied(t, f.handle(
+		unix.SYS_OPENAT, procFD, cstr("self/root"+f.secret), unix.O_RDONLY,
+	))
+
+	// So does `cd /proc && cat self/status`, and a lookup from a pid directory.
+	t.Chdir("/proc")
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("self/status"), unix.O_RDONLY))
+	requireDenied(t, f.handle(
+		unix.SYS_OPENAT, atFDCWD, cstr("self/root"+f.secret), unix.O_RDONLY,
+	))
+	t.Chdir("/proc/" + pid)
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("../self/status"), unix.O_RDONLY))
+	requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("root"+f.secret), unix.O_RDONLY))
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_ResolutionErrorInAuditAndEnforceModes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory without permission")
+	}
+	f := newSymlinkFixture(t)
+	noSearch := filepath.Join(f.dir, "nosearch")
+	require.NoError(t, os.Mkdir(noSearch, 0o700))
+	require.NoError(t, os.Symlink("../secret", filepath.Join(noSearch, "k")))
+	require.NoError(t, os.Chmod(noSearch, 0o600))
+	t.Cleanup(func() { _ = os.Chmod(noSearch, 0o700) })
+
+	call := SyscallArgs{
+		Nr: unix.SYS_OPENAT, Arg0: atFDCWD, Arg1: cstr("nosearch/k"), Arg2: unix.O_RDONLY,
+	}
+	request, err := fileNotificationRequest(os.Getpid(), call.Nr, extractFileArgs(call), "s")
+	require.NoError(t, err)
+	require.NotEmpty(t, request.TargetError)
+
+	// Enforcing: denied for the unknown target.
+	result, _ := NewFileHandler(f.policy, nil, nil, true).Handle(context.Background(), request)
+	requireDenied(t, result)
+
+	// Audit: the visible path's own decision is still made and recorded.
+	prepared := NewFileHandler(f.policy, nil, nil, false).Prepare(context.Background(), request)
+	rules := map[FilePolicyAttribution]string{}
+	for _, obligation := range prepared.Obligations {
+		rules[obligation.Attribution] = obligation.Rule
+	}
+	require.Equal(t, "default_allow", rules[FilePolicyVisiblePath])
+	require.Equal(t, "symlink-target-resolution", rules[FilePolicyResolvedTarget])
+	result, _ = NewFileHandler(f.policy, nil, nil, false).Handle(context.Background(), request)
+	requireAllowed(t, result)
+	runtime.KeepAlive(pinnedPathnames)
 }
 
 func TestFileSymlinkTarget_ProcfsMagicLinksAreChecked(t *testing.T) {
@@ -353,8 +495,6 @@ func TestFileSymlinkTarget_ProcfsMagicLinksAreChecked(t *testing.T) {
 		"/proc/" + pid + "/root" + f.secret,
 		"/proc/self/cwd/secret",
 		"/proc/self/fd/" + strconv.Itoa(int(keys.Fd())) + "/id",
-		"/proc/1/root" + f.secret,
-		"/proc/self/ns/net/x",
 	} {
 		requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_RDONLY))
 	}

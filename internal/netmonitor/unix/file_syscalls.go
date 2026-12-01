@@ -577,17 +577,27 @@ func traceeDirPath(pid int, dirfd int32) (string, error) {
 // renders relative to the supervisor's root, into the path the tracee sees
 // when its root is a directory below the supervisor's root.
 func traceeViewPath(pid int, path string) string {
+	view, _ := traceeViewPathBelowRoot(pid, path)
+	return view
+}
+
+// traceeViewPathBelowRoot is traceeViewPath that also reports whether the
+// path lies below the tracee's root, so the tracee can reach it by name.
+func traceeViewPathBelowRoot(pid int, path string) (string, bool) {
 	root, err := os.Readlink(fmt.Sprintf("/proc/%d/root", pid))
-	if err != nil || root == "/" || !filepath.IsAbs(root) {
-		return path
+	if err != nil || !filepath.IsAbs(root) {
+		return path, false
+	}
+	if root == "/" {
+		return path, true
 	}
 	if path == root {
-		return "/"
+		return "/", true
 	}
 	if rest, ok := strings.CutPrefix(path, root+"/"); ok {
-		return "/" + rest
+		return "/" + rest, true
 	}
-	return path
+	return path, false
 }
 
 // resolveProcFD detects and resolves /proc/self/fd/N, /proc/thread-self/fd/N,

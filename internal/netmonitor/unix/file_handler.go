@@ -366,8 +366,8 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 	}
 	req.ResolvedPath = normalizeResolvedTarget(req.PID, req.ResolvedPath, req.Path)
 	req.ResolvedPath2 = normalizeResolvedTarget(req.PID, req.ResolvedPath2, req.Path2)
-	if req.TargetError != "" {
-		return h.targetResolutionFailure(req)
+	if req.TargetError != "" && h.enforce {
+		return targetResolutionFailure(req)
 	}
 
 	if h.internalControlAccessAllowed(req) {
@@ -527,6 +527,11 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 		return *failure
 	}
 	obligations = append(obligations, targetObligations...)
+	if req.TargetError != "" {
+		// Audit mode: the visible-path decision stands, and the unknown
+		// target is recorded as a shadow denial.
+		obligations = append(obligations, targetResolutionObligation(req))
+	}
 
 	if h.enforce && isReadOnlyFileOp(req.Syscall, req.Flags) {
 		for i := range obligations {
@@ -696,9 +701,9 @@ func (h *FileHandler) Resolve(
 	return prepared.result, h.preparedFileEvent(prepared), resolutionErr
 }
 
-// targetResolutionFailure refuses a syscall whose symlink targets are unknown,
-// so policy cannot be checked on the file it would reach.
-func (h *FileHandler) targetResolutionFailure(req FileRequest) PreparedFileDecision {
+// targetResolutionObligation records that the symlink targets of a request
+// are unknown, so policy cannot be checked on the file it would reach.
+func targetResolutionObligation(req FileRequest) FilePolicyObligation {
 	dec := FilePolicyDecision{
 		Decision:          "deny",
 		EffectiveDecision: "deny",
@@ -706,14 +711,13 @@ func (h *FileHandler) targetResolutionFailure(req FileRequest) PreparedFileDecis
 		Message:           "symlink target resolution failed: " + req.TargetError,
 		CacheOutcome:      FileApprovalCacheNotApplicable,
 	}
-	obligations := []FilePolicyObligation{
-		newFilePolicyObligation(req.Path, req.Operation, FilePolicyVisiblePath, dec),
-	}
-	if !h.enforce {
-		return terminalPreparedFileDecision(
-			req, obligations, FileResult{Action: ActionContinue}, false, true, true,
-		)
-	}
+	return newFilePolicyObligation(req.Path, req.Operation, FilePolicyResolvedTarget, dec)
+}
+
+// targetResolutionFailure refuses, when enforcing, a syscall whose symlink
+// targets are unknown.
+func targetResolutionFailure(req FileRequest) PreparedFileDecision {
+	obligations := []FilePolicyObligation{targetResolutionObligation(req)}
 	return terminalPreparedFileDecision(
 		req,
 		obligations,

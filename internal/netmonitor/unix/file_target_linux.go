@@ -16,14 +16,15 @@ import (
 // maxTraceeSymlinks matches the kernel's limit on followed symlinks.
 const maxTraceeSymlinks = 40
 
+// procRootIno is the inode number of every procfs root.
+const procRootIno = 1
+
 var (
-	// errTraceeMagicLink means the path goes on through a procfs link, such as
-	// another process's root or a namespace file, that the supervisor cannot
-	// follow the way the kernel would for the tracee.
-	errTraceeMagicLink = errors.New("path continues through a procfs magic link")
 	// errTraceeProcSelf means the tracee could not be found in the procfs
 	// that a /proc/self path refers to.
 	errTraceeProcSelf = errors.New("tracee not found in procfs")
+	// errTraceeLinkChanged means a procfs link changed while it was followed.
+	errTraceeLinkChanged = errors.New("procfs link changed while followed")
 )
 
 // traceePath is a pathname resolved the way the kernel resolves it for the
@@ -34,8 +35,8 @@ type traceePath struct {
 	// Empty when the path names no file that policy applies to, such as a
 	// pipe, or when the syscall fails before reaching a file.
 	Path string
-	// Exact is false when the path ends in a procfs link, such as a
-	// namespace file, that only the tracee can open.
+	// Exact is false when the tracee cannot reach Path by name, for example
+	// a deleted file or a file outside its root reached through /proc.
 	Exact bool
 	// Info identifies the final component when it exists.
 	Info *unix.Stat_t
@@ -54,20 +55,14 @@ type traceeLookup struct {
 
 // walkDir is a directory of the walk, held open with O_PATH.
 type walkDir struct {
-	fd       int
-	text     string // the directory as the tracee sees it
-	dev, ino uint64
+	fd            int
+	dev, ino, mnt uint64
+	// parts are the directory's path components as the tracee sees it.
+	parts []string
 }
 
 // noWalkDir holds no fd.
 var noWalkDir = walkDir{fd: -1}
-
-// procPosition locates the walk inside a procfs mount.
-type procPosition struct {
-	rootFD int      // the procfs root
-	dev    uint64   // the procfs instance
-	rel    []string // components below the procfs root
-}
 
 // procIDs are the tracee's thread group and thread IDs in one procfs.
 type procIDs struct {
@@ -75,14 +70,15 @@ type procIDs struct {
 }
 
 // traceeWalk resolves one pathname. Each directory is held as an O_PATH fd,
-// so the walk has no PATH_MAX limit and costs one lookup per component.
+// so the walk has no PATH_MAX limit and costs one lookup per component. The
+// current directory's components grow in place, so building its path is
+// linear too.
 type traceeWalk struct {
 	pid    int
 	inRoot bool
 	root   walkDir
 	cur    walkDir
 	links  int
-	proc   *procPosition
 	ids    map[uint64]procIDs
 }
 
@@ -93,8 +89,8 @@ func resolveTraceePath(lookup traceeLookup) (traceePath, error) {
 	w := &traceeWalk{
 		pid:    lookup.PID,
 		inRoot: lookup.InRoot,
-		root:   walkDir{fd: -1},
-		cur:    walkDir{fd: -1},
+		root:   noWalkDir,
+		cur:    noWalkDir,
 		ids:    map[uint64]procIDs{},
 	}
 	defer w.close()
@@ -102,7 +98,7 @@ func resolveTraceePath(lookup traceeLookup) (traceePath, error) {
 	if lookup.InRoot {
 		w.root, err = w.openDirfd(lookup.Dirfd)
 	} else {
-		w.root, err = w.openLink(w.procLink("root"), "/")
+		w.root, err = w.openLink(w.procPath("root"), "/")
 	}
 	if err != nil {
 		return traceePath{}, err
@@ -139,10 +135,10 @@ func (w *traceeWalk) withoutSymlinks(raw string, followFinal bool) (traceePath, 
 		return traceePath{}, false
 	}
 	resolve := uint64(unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS)
-	path := filepath.Join(w.cur.text, filepath.Clean(raw))
+	path := filepath.Join(w.render(), filepath.Clean(raw))
 	if scoped {
 		resolve |= unix.RESOLVE_IN_ROOT
-		path = filepath.Join(w.cur.text, filepath.Clean("/"+raw))
+		path = filepath.Join(w.render(), filepath.Clean("/"+raw))
 	}
 	flags := uint64(unix.O_PATH | unix.O_CLOEXEC)
 	if !followFinal {
@@ -151,11 +147,11 @@ func (w *traceeWalk) withoutSymlinks(raw string, followFinal bool) (traceePath, 
 	fd, err := unix.Openat2(w.cur.fd, raw, &unix.OpenHow{Flags: flags, Resolve: resolve})
 	if err == nil {
 		defer unix.Close(fd)
-		var st unix.Stat_t
-		if unix.Fstat(fd, &st) != nil {
+		st, err := statxAt(fd, "", unix.AT_EMPTY_PATH)
+		if err != nil {
 			return traceePath{}, false
 		}
-		return traceePath{Path: path, Exact: true, Info: &st}, true
+		return traceePath{Path: path, Exact: true, Info: statInfo(&st)}, true
 	}
 	last := parts[len(parts)-1]
 	if !errors.Is(err, unix.ENOENT) || last == "." || last == ".." {
@@ -171,11 +167,7 @@ func (w *traceeWalk) withoutSymlinks(raw string, followFinal bool) (traceePath, 
 		return traceePath{}, false
 	}
 	defer unix.Close(dirFD)
-	var st unix.Stat_t
-	if err := unix.Fstatat(dirFD, last, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(
-		err,
-		unix.ENOENT,
-	) {
+	if _, err := statxAt(dirFD, last, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 		return traceePath{}, false
 	}
 	return traceePath{Path: path, Exact: true}, true
@@ -195,8 +187,7 @@ func (w *traceeWalk) walk(pending []string, followFinal bool) (traceePath, error
 			}
 			continue
 		}
-		var st unix.Stat_t
-		err := unix.Fstatat(w.cur.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		st, err := statxAt(w.cur.fd, name, unix.AT_SYMLINK_NOFOLLOW)
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
 			// Nothing exists below a missing component. Without a "..", the
 			// rest holds no symlinks and the syscall creates or fails on this
@@ -204,20 +195,20 @@ func (w *traceeWalk) walk(pending []string, followFinal bool) (traceePath, error
 			if slices.Contains(pending, "..") {
 				return traceePath{}, nil
 			}
-			return traceePath{Path: joinTraceePath(w.cur.text, name, pending), Exact: true}, nil
+			return traceePath{
+				Path:  w.render(append([]string{name}, pending...)...),
+				Exact: true,
+			}, nil
 		}
 		if err != nil {
-			return traceePath{}, &os.PathError{Op: "fstatat", Path: name, Err: err}
+			return traceePath{}, &os.PathError{Op: "statx", Path: name, Err: err}
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFLNK || (last && !followFinal) {
+		mode := uint32(st.Mode) & unix.S_IFMT
+		if mode != unix.S_IFLNK || (last && !followFinal) {
 			if last {
-				return traceePath{
-					Path:  filepath.Join(w.cur.text, name),
-					Exact: true,
-					Info:  &st,
-				}, nil
+				return traceePath{Path: w.render(name), Exact: true, Info: statInfo(&st)}, nil
 			}
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			if mode != unix.S_IFDIR {
 				// The syscall fails with ENOTDIR.
 				return traceePath{}, nil
 			}
@@ -232,11 +223,11 @@ func (w *traceeWalk) walk(pending []string, followFinal bool) (traceePath, error
 		}
 		pending = next
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(w.cur.fd, &st); err != nil {
+	st, err := statxAt(w.cur.fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
 		return traceePath{}, err
 	}
-	return traceePath{Path: w.cur.text, Exact: true, Info: &st}, nil
+	return traceePath{Path: w.render(), Exact: true, Info: statInfo(&st)}, nil
 }
 
 // symlink handles a symlink at name in the current directory. It returns the
@@ -246,11 +237,16 @@ func (w *traceeWalk) symlink(
 	pending []string,
 	last bool,
 ) ([]string, traceePath, bool, error) {
-	if w.proc != nil && w.proc.dev == w.cur.dev {
-		if len(w.proc.rel) > 0 {
-			return w.procMagicLink(name, pending, last)
+	w.links++
+	if w.links > maxTraceeSymlinks {
+		// The syscall fails with ELOOP.
+		return nil, traceePath{}, true, nil
+	}
+	if isProcFSFD(w.cur.fd) {
+		if w.cur.ino != procRootIno {
+			return w.followProcLink(name, pending, last)
 		}
-		// At the procfs root, self and thread-self name the reader. Map them
+		// At a procfs root, self and thread-self name the reader. Map them
 		// to the tracee. Other links there, such as mounts, are plain.
 		if name == "self" || name == "thread-self" {
 			ids, err := w.procIDs()
@@ -262,15 +258,6 @@ func (w *traceeWalk) symlink(
 			}
 			return append([]string{ids.tgid, "task", ids.tid}, pending...), traceePath{}, false, nil
 		}
-	} else if isProcFSFD(w.cur.fd) {
-		// A procfs directory reached without passing its root, for example
-		// through a working directory below /proc.
-		return w.magicLink(last)
-	}
-	w.links++
-	if w.links > maxTraceeSymlinks {
-		// The syscall fails with ELOOP.
-		return nil, traceePath{}, true, nil
 	}
 	link, err := readlinkat(w.cur.fd, name)
 	if err != nil {
@@ -281,86 +268,61 @@ func (w *traceeWalk) symlink(
 		if err != nil {
 			return nil, traceePath{}, true, err
 		}
-		w.setCur(root)
-		w.stopProc()
+		w.setCur(root, w.root.parts)
 	}
 	return append(splitTraceePath(link), pending...), traceePath{}, false, nil
 }
 
-// procMagicLink handles a symlink inside a procfs pid directory. The tracee's
-// own root, cwd, exe and fd links are followed as the kernel would for it.
-func (w *traceeWalk) procMagicLink(
+// followProcLink follows a magic link in a procfs directory, such as a
+// process's root, cwd, exe or fd/N, through the walk's own procfs fd. The
+// kernel jumps to the object the link names, so the walk does too. A link
+// whose text is not a path, such as a pipe, socket or namespace, has no file
+// for policy to apply to.
+func (w *traceeWalk) followProcLink(
 	name string,
 	pending []string,
 	last bool,
 ) ([]string, traceePath, bool, error) {
-	ids, err := w.procIDs()
-	owner := w.proc.rel[0]
-	if err != nil || (owner != ids.tgid && owner != ids.tid) || w.inRoot {
-		// Another process, or a lookup scoped by RESOLVE_IN_ROOT, where the
-		// kernel refuses magic-link jumps.
-		if w.inRoot {
-			return nil, traceePath{}, true, nil
-		}
-		return w.magicLink(last)
-	}
-	sub := w.proc.rel[1:]
-	if len(sub) >= 2 && sub[0] == "task" {
-		sub = sub[2:]
-	}
-	var jump string
-	switch {
-	case len(sub) == 0 && (name == "root" || name == "cwd" || name == "exe"):
-		jump = w.procLink(name)
-	case len(sub) == 1 && sub[0] == "fd" && isDecimal(name):
-		jump = w.procLink("fd/" + name)
-	default:
-		return w.magicLink(last)
-	}
-	text, err := os.Readlink(jump)
-	if err != nil {
-		return nil, traceePath{}, true, &os.PathError{Op: "readlink", Path: jump, Err: err}
-	}
-	if !filepath.IsAbs(text) || strings.HasSuffix(text, " (deleted)") {
-		// A pipe, socket, anonymous inode or deleted file has no path.
+	if w.inRoot {
+		// RESOLVE_IN_ROOT refuses magic-link jumps.
 		return nil, traceePath{}, true, nil
 	}
-	if name == "root" {
-		text = "/"
-	} else {
-		text = traceeViewPath(w.pid, text)
+	text, err := readlinkat(w.cur.fd, name)
+	if err != nil {
+		return nil, traceePath{}, true, &os.PathError{Op: "readlinkat", Path: name, Err: err}
 	}
-	dir, err := w.openLink(jump, text)
+	path, deleted := strings.CutSuffix(text, " (deleted)")
+	if !filepath.IsAbs(path) {
+		return nil, traceePath{}, true, nil
+	}
+	fd, err := unix.Openat(w.cur.fd, name, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, traceePath{}, true, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	// The object, not the text, is what the walk goes on from. Make sure the
+	// text still describes it.
+	if again, err := readlinkat(w.cur.fd, name); err != nil || again != text {
+		_ = unix.Close(fd)
+		return nil, traceePath{}, true, errTraceeLinkChanged
+	}
+	dir, err := newWalkDir(fd)
 	if err != nil {
 		return nil, traceePath{}, true, err
 	}
-	w.setCur(dir)
-	w.stopProc()
+	view, belowRoot := traceeViewPathBelowRoot(w.pid, path)
+	w.setCur(dir, splitTraceePath(view))
 	if last {
-		var st unix.Stat_t
-		if err := unix.Fstat(w.cur.fd, &st); err != nil {
+		st, err := statxAt(w.cur.fd, "", unix.AT_EMPTY_PATH)
+		if err != nil {
 			return nil, traceePath{}, true, err
 		}
-		return nil, traceePath{Path: w.cur.text, Exact: true, Info: &st}, true, nil
-	}
-	if isProcFSFD(w.cur.fd) && w.cur.ino == 1 {
-		if err := w.startProc(w.cur.dev); err != nil {
-			return nil, traceePath{}, true, err
-		}
+		result := traceePath{Path: w.render(), Exact: belowRoot && !deleted, Info: statInfo(&st)}
+		return nil, result, true, nil
 	}
 	return pending, traceePath{}, false, nil
 }
 
-// magicLink ends the walk at a procfs link it cannot follow. Opening the link
-// itself has no further target; going on through it is refused.
-func (w *traceeWalk) magicLink(last bool) ([]string, traceePath, bool, error) {
-	if last {
-		return nil, traceePath{}, true, nil
-	}
-	return nil, traceePath{}, true, errTraceeMagicLink
-}
-
-func (w *traceeWalk) enter(name string, st *unix.Stat_t) error {
+func (w *traceeWalk) enter(name string, st *unix.Statx_t) error {
 	fd, err := unix.Openat(
 		w.cur.fd,
 		name,
@@ -370,64 +332,46 @@ func (w *traceeWalk) enter(name string, st *unix.Stat_t) error {
 	if err != nil {
 		return &os.PathError{Op: "openat", Path: name, Err: err}
 	}
-	w.setCur(walkDir{fd: fd, text: filepath.Join(w.cur.text, name), dev: st.Dev, ino: st.Ino})
-	switch {
-	case st.Ino == 1 && isProcFSFD(fd):
-		return w.startProc(st.Dev)
-	case w.proc != nil:
-		w.proc.rel = append(w.proc.rel, name)
-	}
+	_ = unix.Close(w.cur.fd)
+	w.cur.fd = fd
+	w.cur.dev, w.cur.ino, w.cur.mnt = statxIdentity(st)
+	w.cur.parts = append(w.cur.parts, name)
 	return nil
 }
 
 func (w *traceeWalk) dotdot() error {
-	if w.cur.dev == w.root.dev && w.cur.ino == w.root.ino {
+	if w.cur.dev == w.root.dev && w.cur.ino == w.root.ino && w.cur.mnt == w.root.mnt {
 		return nil
 	}
 	fd, err := unix.Openat(w.cur.fd, "..", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return &os.PathError{Op: "openat", Path: "..", Err: err}
 	}
-	dir, err := newWalkDir(fd, filepath.Dir(w.cur.text))
+	dir, err := newWalkDir(fd)
 	if err != nil {
 		return err
 	}
-	w.setCur(dir)
-	if w.proc != nil {
-		if len(w.proc.rel) == 0 {
-			w.stopProc()
-		} else {
-			w.proc.rel = w.proc.rel[:len(w.proc.rel)-1]
-		}
+	parts := w.cur.parts
+	if len(parts) > 0 {
+		parts = parts[:len(parts)-1]
 	}
+	w.setCur(dir, parts)
 	return nil
 }
 
-func (w *traceeWalk) startProc(dev uint64) error {
-	w.stopProc()
-	fd, err := unix.Dup(w.cur.fd)
-	if err != nil {
-		return err
-	}
-	w.proc = &procPosition{rootFD: fd, dev: dev}
-	return nil
-}
-
-func (w *traceeWalk) stopProc() {
-	if w.proc != nil {
-		_ = unix.Close(w.proc.rootFD)
-		w.proc = nil
-	}
-}
-
-// procIDs finds the tracee's IDs in the procfs at w.proc. In a nested pid
-// namespace the procfs counts in its own namespace, so each level of the
-// tracee's NStgid is tried and checked through that procfs.
+// procIDs finds the tracee's IDs in the procfs whose root is the current
+// directory. In a nested pid namespace the procfs counts in its own
+// namespace, so each level of the tracee's NStgid is tried and checked
+// through that procfs, by its NStgid and its pid namespace.
 func (w *traceeWalk) procIDs() (procIDs, error) {
-	if ids, ok := w.ids[w.proc.dev]; ok {
+	if ids, ok := w.ids[w.cur.dev]; ok {
 		return ids, nil
 	}
-	status, err := os.ReadFile(w.procLink("status"))
+	status, err := os.ReadFile(w.procPath("status"))
+	if err != nil {
+		return procIDs{}, err
+	}
+	pidNS, err := os.Readlink(w.procPath("ns/pid"))
 	if err != nil {
 		return procIDs{}, err
 	}
@@ -437,7 +381,7 @@ func (w *traceeWalk) procIDs() (procIDs, error) {
 		return procIDs{}, errTraceeProcSelf
 	}
 	for level, tgid := range tgids {
-		fd, err := unix.Openat(w.proc.rootFD, tgid+"/status", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		fd, err := unix.Openat(w.cur.fd, tgid+"/status", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			continue
 		}
@@ -448,12 +392,16 @@ func (w *traceeWalk) procIDs() (procIDs, error) {
 			continue
 		}
 		// Through the right procfs, the tracee's NStgid starts at this level
-		// and ends at its innermost ID.
-		if slices.Equal(statusIDs(seen, "NStgid:", "Tgid:"), tgids[level:]) {
-			ids := procIDs{tgid: tgid, tid: tids[level]}
-			w.ids[w.proc.dev] = ids
-			return ids, nil
+		// and ends at its innermost ID, and it is in the tracee's namespace.
+		if !slices.Equal(statusIDs(seen, "NStgid:", "Tgid:"), tgids[level:]) {
+			continue
 		}
+		if ns, err := readlinkat(w.cur.fd, tgid+"/ns/pid"); err != nil || ns != pidNS {
+			continue
+		}
+		ids := procIDs{tgid: tgid, tid: tids[level]}
+		w.ids[w.cur.dev] = ids
+		return ids, nil
 	}
 	return procIDs{}, errTraceeProcSelf
 }
@@ -480,8 +428,18 @@ func readAllBounded(f *os.File, limit int) ([]byte, error) {
 	return buf[:n], nil
 }
 
-func (w *traceeWalk) procLink(name string) string {
+func (w *traceeWalk) procPath(name string) string {
 	return "/proc/" + strconv.Itoa(w.pid) + "/" + name
+}
+
+// render returns the current directory, followed by more components, as a
+// path the tracee sees.
+func (w *traceeWalk) render(more ...string) string {
+	parts := w.cur.parts
+	if len(more) > 0 {
+		parts = append(slices.Clip(parts), more...)
+	}
+	return filepath.Clean("/" + strings.Join(parts, "/"))
 }
 
 // openLink opens the object a /proc/<pid> link names, as seen by the tracee.
@@ -490,7 +448,12 @@ func (w *traceeWalk) openLink(link, text string) (walkDir, error) {
 	if err != nil {
 		return noWalkDir, &os.PathError{Op: "open", Path: link, Err: err}
 	}
-	return newWalkDir(fd, text)
+	dir, err := newWalkDir(fd)
+	if err != nil {
+		return noWalkDir, err
+	}
+	dir.parts = splitTraceePath(text)
+	return dir, nil
 }
 
 func (w *traceeWalk) openDirfd(dirfd int32) (walkDir, error) {
@@ -498,17 +461,19 @@ func (w *traceeWalk) openDirfd(dirfd int32) (walkDir, error) {
 	if err != nil {
 		return noWalkDir, err
 	}
-	link := w.procLink("cwd")
+	link := w.procPath("cwd")
 	if dirfd != int32(unix.AT_FDCWD) {
-		link = w.procLink("fd/" + strconv.Itoa(int(dirfd)))
+		link = w.procPath("fd/" + strconv.Itoa(int(dirfd)))
 	}
 	return w.openLink(link, text)
 }
 
-func (w *traceeWalk) setCur(dir walkDir) {
+// setCur makes dir the current directory, with a private copy of parts.
+func (w *traceeWalk) setCur(dir walkDir, parts []string) {
 	if w.cur.fd >= 0 {
 		_ = unix.Close(w.cur.fd)
 	}
+	dir.parts = append(make([]string, 0, len(parts)+8), parts...)
 	w.cur = dir
 }
 
@@ -518,16 +483,17 @@ func (w *traceeWalk) close() {
 			_ = unix.Close(fd)
 		}
 	}
-	w.stopProc()
 }
 
-func newWalkDir(fd int, text string) (walkDir, error) {
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+func newWalkDir(fd int) (walkDir, error) {
+	st, err := statxAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
 		_ = unix.Close(fd)
 		return noWalkDir, err
 	}
-	return walkDir{fd: fd, text: text, dev: st.Dev, ino: st.Ino}, nil
+	dir := walkDir{fd: fd}
+	dir.dev, dir.ino, dir.mnt = statxIdentity(&st)
+	return dir, nil
 }
 
 func (d walkDir) dup() (walkDir, error) {
@@ -536,7 +502,28 @@ func (d walkDir) dup() (walkDir, error) {
 		return noWalkDir, err
 	}
 	d.fd = fd
+	d.parts = slices.Clone(d.parts)
 	return d, nil
+}
+
+// statxMask asks for what identifies a file, including its mount, so the walk
+// can tell a bind mount of the root from the root itself.
+const statxMask = unix.STATX_TYPE | unix.STATX_MODE | unix.STATX_INO | unix.STATX_MNT_ID
+
+func statxAt(dirfd int, name string, flags int) (unix.Statx_t, error) {
+	var st unix.Statx_t
+	err := unix.Statx(dirfd, name, flags, statxMask, &st)
+	return st, err
+}
+
+func statxIdentity(st *unix.Statx_t) (dev, ino, mnt uint64) {
+	return unix.Mkdev(st.Dev_major, st.Dev_minor), st.Ino, st.Mnt_id
+}
+
+// statInfo is the part of a stat result that identifies a file.
+func statInfo(st *unix.Statx_t) *unix.Stat_t {
+	dev, ino, _ := statxIdentity(st)
+	return &unix.Stat_t{Dev: dev, Ino: ino, Mode: uint32(st.Mode)}
 }
 
 func readlinkat(dirfd int, name string) (string, error) {
@@ -577,10 +564,6 @@ func splitTraceePath(path string) []string {
 		}
 	}
 	return parts
-}
-
-func joinTraceePath(base, name string, rest []string) string {
-	return filepath.Join(append([]string{base, name}, rest...)...)
 }
 
 // followsFinalSymlink reports whether a file syscall follows a symlink in the
