@@ -125,6 +125,14 @@ type NetworkRule struct {
 	Message     string   `yaml:"message"`
 	Timeout     duration `yaml:"timeout"`
 
+	// HostService marks the local services this rule allows as reachable
+	// through the session proxy even though no command of the session owns
+	// their listener. Without it the proxy connects to a loopback or other
+	// local address only when the listener belongs to the session's own
+	// commands. It requires an allow decision, CIDRs, ports and no domains,
+	// and is valid only on top-level rules of a trusted policy.
+	HostService bool `yaml:"host_service,omitempty"`
+
 	// ProjectOverlayBoundary inserts validated project-local network rules
 	// immediately before this trusted base-policy rule.
 	ProjectOverlayBoundary bool `yaml:"project_overlay_boundary,omitempty"`
@@ -795,6 +803,49 @@ func validateProjectOverlayBoundaries(p Policy) error {
 }
 
 // Validate performs minimal semantic validation of a policy.
+// validateHostServiceRules checks host_service network rules. A host service
+// opt-in names exact addresses and ports, so it must not rely on domain
+// names that DNS could point at another local service.
+func validateHostServiceRules(p Policy) error {
+	for i, rule := range p.NetworkRules {
+		if !rule.HostService {
+			continue
+		}
+		if strings.ToLower(rule.Decision) != string(types.DecisionAllow) {
+			return fmt.Errorf("network_rules[%d]: host_service requires an allow decision", i)
+		}
+		if len(rule.Ports) == 0 || len(rule.CIDRs) == 0 {
+			return fmt.Errorf("network_rules[%d]: host_service requires cidrs and ports", i)
+		}
+		if len(rule.Domains) > 0 {
+			return fmt.Errorf("network_rules[%d]: host_service must not list domains", i)
+		}
+		for _, port := range rule.Ports {
+			if port <= 0 || port > 65535 {
+				return fmt.Errorf("network_rules[%d]: host_service port %d is invalid", i, port)
+			}
+		}
+	}
+	names := make([]string, 0, len(p.ProcessContexts))
+	for name := range p.ProcessContexts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, rule := range p.ProcessContexts[name].NetworkRules {
+			if rule.HostService {
+				return fmt.Errorf(
+					"process_contexts[%q].network_rules rule %q: host_service is supported "+
+						"only on top-level rules",
+					name,
+					rule.Name,
+				)
+			}
+		}
+	}
+	return nil
+}
+
 func (p Policy) Validate() error {
 	if p.Version <= 0 {
 		return fmt.Errorf("version must be > 0")
@@ -828,6 +879,10 @@ func (p Policy) Validate() error {
 	}
 
 	if err := rejectDisabledRules(p); err != nil {
+		return err
+	}
+
+	if err := validateHostServiceRules(p); err != nil {
 		return err
 	}
 

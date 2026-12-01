@@ -84,5 +84,8 @@ pkgs.lib.mergeAttrsList [
     detached-supervisor-systemd-expiry = onLinux "agentsh-detached-supervisor-systemd-expiry" (
       import ./detached-supervisor-systemd-expiry.nix { inherit pkgs self; }
     );
+    proxy-loopback-ownership = onLinux "agentsh-proxy-loopback-ownership" (
+      import ./proxy-loopback-ownership.nix { inherit pkgs self; }
+    );
   }
 ]

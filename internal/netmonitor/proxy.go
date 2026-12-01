@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
@@ -466,34 +465,29 @@ func connectDialTarget(in connectDialTargetInput) resolvedConnectDialTarget {
 }
 
 func (p *Proxy) dial(ctx context.Context, network string, address string) (net.Conn, error) {
+	guard := p.listenerGuard()
 	if p != nil && p.dialContext != nil {
 		if _, err := netip.ParseAddrPort(address); err == nil {
-			if err := p.refuseSupervisorListenerDial(network, address, nil); err != nil {
+			if err := guard.control(network, address, nil); err != nil {
 				return nil, err
 			}
 		}
 		return p.dialContext(ctx, network, address)
 	}
-	dialer := &net.Dialer{Timeout: 20 * time.Second, Control: p.refuseSupervisorListenerDial}
-	return dialer.DialContext(ctx, network, address)
+	return guard.dial(ctx, &net.Dialer{Timeout: 20 * time.Second}, network, address)
 }
 
-// refuseSupervisorListenerDial is the net.Dialer Control hook for upstream
-// dials; see refuseSupervisorListenerDialFor.
-func (p *Proxy) refuseSupervisorListenerDial(
-	network string,
-	address string,
-	c syscall.RawConn,
-) error {
-	var sess *session.Session
-	if p != nil {
-		sess = p.sess
+// listenerGuard returns the guard for upstream dials; see listenerGuard.
+func (p *Proxy) listenerGuard() listenerGuard {
+	if p == nil {
+		return listenerGuard{}
 	}
-	return refuseSupervisorListenerDialFor(sess, network, address, c)
+	return listenerGuard{sess: p.sess, engine: p.policyEngine()}
 }
 
-// refuseSupervisorListener reports a dial refused by the supervisor listener
-// guard as a denied connection and answers the client with 403.
+// refuseSupervisorListener reports a dial refused by the supervisor or
+// session listener guard as a denied connection and answers the client with
+// 403.
 func (p *Proxy) refuseSupervisorListener(
 	client net.Conn,
 	commandID string,
@@ -505,10 +499,11 @@ func (p *Proxy) refuseSupervisorListener(
 	dialErr error,
 	writeResponse bool,
 ) {
+	rule, message, _ := listenerGuardRefusal(dialErr)
 	denied := dec
 	denied.EffectiveDecision = types.DecisionDeny
-	denied.Rule = supervisorListenerRule
-	denied.Message = ErrSupervisorListenerTarget.Error()
+	denied.Rule = rule
+	denied.Message = message
 	fields["proxy_error"] = dialErr.Error()
 	ev := p.emitNetEvent(
 		context.Background(),
@@ -521,7 +516,7 @@ func (p *Proxy) refuseSupervisorListener(
 		fields,
 	)
 	if writeResponse {
-		msg := ErrSupervisorListenerTarget.Error() + "\n"
+		msg := message + "\n"
 		_, _ = io.WriteString(
 			client,
 			"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: "+
@@ -1067,7 +1062,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	)
 
 	up, err := p.dial(ctx, dialTarget.Network, dialTarget.Address)
-	if errors.Is(err, ErrSupervisorListenerTarget) {
+	if _, _, refused := listenerGuardRefusal(err); refused {
 		p.refuseSupervisorListener(
 			client,
 			commandID,
@@ -1437,7 +1432,7 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	}
 
 	resp, err := transport.RoundTrip(req)
-	if errors.Is(err, ErrSupervisorListenerTarget) {
+	if _, _, refused := listenerGuardRefusal(err); refused {
 		p.refuseSupervisorListener(
 			client,
 			commandID,

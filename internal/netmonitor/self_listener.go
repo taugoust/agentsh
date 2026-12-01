@@ -61,9 +61,10 @@ var errExemptOutsideTests = errors.New(
 
 // ExemptListenerForTesting tells the proxy that a TCP listener opened by a
 // test stands in for an external upstream rather than a supervisor listener,
-// even though it lives in the same process. It returns a function that
+// even though it lives in the same process. The session listener guard also
+// accepts it without a session command cgroup. It returns a function that
 // removes the exemption. Outside a test binary it panics, so production code
-// cannot switch the supervisor listener guard off.
+// cannot switch the listener guards off.
 func ExemptListenerForTesting(addr net.Addr) func() {
 	if !runningTests() {
 		panic(errExemptOutsideTests)

@@ -377,6 +377,32 @@ signal_rules:
     decision: deny
 ```
 
+## Local Destinations Through the Session Proxy
+
+A network rule that allows loopback, such as `cidrs: ["127.0.0.0/8"]`, lets commands reach their own dev servers through the session proxy. It does not open every service on the host. The explicit and transparent proxies connect to a local address (anything in `127.0.0.0/8`, `::1`, `0.0.0.0`, `::` or an address of a local interface) only when the listener that would accept the connection belongs to the session's own commands. Everything else is refused with a `net_connect` deny event whose rule is `session-listener-guard`. That covers other sessions' proxies, agentsh helpers, approval UIs, other sessions' dev servers and services the user runs on the host. Listeners of the agentsh supervisor process itself are refused with the rule `supervisor-listener-guard`.
+
+A listener belongs to the session when its socket was created in one of the cgroups agentsh placed the session's commands in. agentsh creates such a cgroup for every command when `sandbox.cgroups.enabled` or `sandbox.network.ebpf.enabled` is set, which includes every jailed command. The kernel reports each socket's cgroup through `NETLINK_SOCK_DIAG`, and accepted connections inherit the cgroup of their listener. A dev server a command starts in the background stays reachable from later commands of the same session for as long as it runs.
+
+The proxy checks ownership twice. Before connecting it requires every listener that could accept the connection, including `0.0.0.0` and dual-stack `::` listeners on the same port, to belong to the session. After the handshake it looks up the socket that accepted the connection and checks its cgroup again, so a listener that closes and is replaced by another process's listener between the two steps is caught. The connection is closed before any byte reaches it.
+
+The check fails closed. A local destination is refused when the listeners cannot be listed, when the accepting socket cannot be attributed within 250ms (for example a server that uses `TCP_DEFER_ACCEPT` and waits for data), or when the session has no command cgroup at all. Sessions without per-command cgroups therefore cannot reach any local service through the proxy. Their commands are not confined to the proxy either, and the `NO_PROXY` agentsh sets sends `localhost` and `127.0.0.1` directly.
+
+### Opting a Host Service In
+
+To let commands reach a specific service on the host through the proxy, add an allow rule that names its addresses and ports and sets `host_service: true`:
+
+```yaml
+network_rules:
+  - name: host-postgres
+    description: Shared development database on the host
+    cidrs: ["127.0.0.1/32", "::1/128"]
+    ports: [5432]
+    decision: allow
+    host_service: true
+```
+
+The rule both allows the connection and lifts the ownership check for exactly those addresses and ports. A `host_service` rule must have an `allow` decision, at least one CIDR and one port, and no domains, because a domain could resolve to another local service. It is accepted only in top-level `network_rules` of the operator's policy. Project overlays and `process_contexts` cannot set it. The supervisor's own listeners stay refused even when a `host_service` rule covers them.
+
 ## Network Redirect Rules
 
 Network redirect rules transparently reroute DNS queries and TCP connections, enabling use cases like routing LLM API calls through corporate proxies or switching AI providers without code changes.

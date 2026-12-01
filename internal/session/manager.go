@@ -174,6 +174,11 @@ type Session struct {
 	// attachments cannot overwrite one another.
 	networkEnforcement        *types.NetworkEnforcement
 	networkCommandEnforcement map[string]*types.NetworkEnforcement
+
+	// commandCgroups holds the IDs of the cgroups this session placed its
+	// commands in. The network proxy uses them to tell the session's own
+	// loopback listeners from other local services.
+	commandCgroups map[uint64]int
 }
 
 // SetPolicyEngine stores the session-specific policy engine with expanded variables.
