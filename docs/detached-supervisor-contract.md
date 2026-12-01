@@ -574,6 +574,12 @@ The detached supervisor Unix socket is local and file-permission protected. Stag
 
 Approval resolution over this socket is therefore trusted by local socket access. Do not expose `supervisor.sock` outside the local user/session boundary.
 
+Commands in a strict command jail run as the same user, so file permissions alone do not keep them out. Three layers do:
+
+- The jail hides the whole agentsh state root (`<platform user-state>/agentsh`, every session's metadata and `supervisor.sock`). Only the running session's `runtime/` and `workspace/` directories stay visible.
+- The Unix socket policy checks a pathname address both as typed and after resolving its symlinks in the command's own root and working directory. Both must be allowed, and an address that cannot be resolved is denied. When no rule matches the resolved path, the typed path still decides for root-owned system aliases such as `/var/run` to `/run`. A rule that names a user-owned symlink, such as an `SSH_AUTH_SOCK` link, must name the real socket instead. The check runs before the kernel performs the call, so it is racy and the other layers do not rely on it.
+- Every Unix socket API listener refuses a peer that runs in a deeper pid namespace than the supervisor, which every strict command jail does, with HTTP 403. A peer that cannot be classified is refused too, including one outside the supervisor's pid namespace. The parent Pi, child Pi processes, the CLI and AgentSH's helpers run in the supervisor's pid namespace and are unaffected.
+
 ## Known unsupported / partial features
 
 Unsupported or partial by design in the current detached supervisor:

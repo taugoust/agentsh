@@ -102,10 +102,51 @@ func TestResolveUnixSocketTargetFollowsTheProcessView(t *testing.T) {
 	if _, err := resolveUnixSocketTarget(pid, "loop"); !errors.Is(err, errSocketPathLoop) {
 		t.Fatalf("loop: %v", err)
 	}
-	if info, err := socketTargetForPolicy(pid, "missing", false); info != nil || err != nil {
-		t.Fatalf("missing: %v %v", info, err)
+
+	// The policy resolver reports the path the process ends up at.
+	for _, path := range []string{
+		sock,
+		"daemon-socket/socket",
+		"./link",
+		dir + "/a/L/../daemon-socket/socket",
+		"a/b/rel",
+	} {
+		got, err := resolveUnixSocketPath(pid, path, false)
+		if err != nil {
+			t.Errorf("%s: %v", path, err)
+			continue
+		}
+		if got.Path != sock || got.Target == nil || !os.SameFile(got.Target, want) {
+			t.Errorf("%s resolved to %q", path, got.Path)
+		}
 	}
-	if _, err := socketTargetForPolicy(pid, "loop", false); err == nil {
-		t.Fatal("loop must fail closed")
+	if got, err := resolveUnixSocketPath(pid, "./link", false); err != nil ||
+		len(got.Links) != 1 || got.Links[0] != uint32(os.Getuid()) {
+		t.Fatalf("link owners not recorded: %+v %v", got, err)
+	}
+	// Bind resolves the directory only, the socket does not exist yet.
+	got, err := resolveUnixSocketPath(pid, "a/L/new.sock", true)
+	if err != nil || got.Path != filepath.Join(daemonDir, "new.sock") || got.Target != nil {
+		t.Fatalf("bind: %+v %v", got, err)
+	}
+	// Every failure is reported so the policy can fail closed.
+	if _, err := resolveUnixSocketPath(pid, "missing", false); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("missing: %v", err)
+	}
+	if _, err := resolveUnixSocketPath(pid, "loop", false); !errors.Is(err, errSocketPathLoop) {
+		t.Fatalf("loop: %v", err)
+	}
+	magic := "/proc/self/fd/" + strconv.Itoa(fd)
+	// A magic link has no path to match, but guards still see the target.
+	got, err = resolveUnixSocketPath(pid, magic, false)
+	if !errors.Is(err, errSocketPathMagicLink) || got.Target == nil ||
+		!os.SameFile(got.Target, want) {
+		t.Fatalf("magic link: %+v %v", got, err)
+	}
+	if _, err := resolveUnixSocketPath(pid, "missing/new.sock", true); err == nil {
+		t.Fatal("bind into a missing directory must fail")
+	}
+	if _, err := resolveUnixSocketPath(pid, dir+"/", true); !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("bind without a name: %v", err)
 	}
 }

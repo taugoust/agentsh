@@ -90,23 +90,19 @@ func ServeNotify(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				var target os.FileInfo
-				var resolveErr error
-				if pol.HasUnixSocketGuard() {
-					target, resolveErr = socketTargetForPolicy(
-						int(ctxReq.PID),
-						path,
-						abstract,
-					)
-				}
-				dec := pol.CheckUnixSocketTarget(path, target, resolveErr, op)
-				allow = dec.EffectiveDecision == types.DecisionAllow
+				verdict := evaluateUnixSocket(pol, ctxReq.PID, path, abstract, op)
+				allow = verdict.Allowed()
 				if !allow {
-					errno = int32(unix.EACCES)
-					ev = buildUnixSocketEvent(emit, sessID, dec, path, abstract, op)
+					errno = int32(verdict.Errno)
+					if verdict.Audit {
+						ev = buildUnixSocketEvent(
+							emit, sessID, verdict.Decision, path, abstract, op,
+						)
+					}
 				}
 			}
 		}
+		// Continuing is racy for path checks. See evaluateUnixSocket.
 		if allow {
 			if err := NotifRespondContinue(int(scmpFD), req.ID); err != nil {
 				slog.Debug("unix socket: continue response failed", "error", err)
@@ -441,23 +437,19 @@ func ServeNotifyWithExecve(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				var target os.FileInfo
-				var resolveErr error
-				if pol.HasUnixSocketGuard() {
-					target, resolveErr = socketTargetForPolicy(
-						int(ctxReq.PID),
-						path,
-						abstract,
-					)
-				}
-				dec := pol.CheckUnixSocketTarget(path, target, resolveErr, op)
-				allow = dec.EffectiveDecision == types.DecisionAllow
+				verdict := evaluateUnixSocket(pol, ctxReq.PID, path, abstract, op)
+				allow = verdict.Allowed()
 				if !allow {
-					errno = int32(unix.EACCES)
-					ev = buildUnixSocketEvent(emit, sessID, dec, path, abstract, op)
+					errno = int32(verdict.Errno)
+					if verdict.Audit {
+						ev = buildUnixSocketEvent(
+							emit, sessID, verdict.Decision, path, abstract, op,
+						)
+					}
 				}
 			}
 		}
+		// Continuing is racy for path checks. See evaluateUnixSocket.
 		if allow {
 			if err := NotifRespondContinue(int(scmpFD), req.ID); err != nil {
 				slog.Debug("unix socket: continue response failed", "error", err)

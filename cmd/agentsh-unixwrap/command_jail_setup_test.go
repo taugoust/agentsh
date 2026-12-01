@@ -4,8 +4,10 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 )
 
@@ -74,6 +76,34 @@ func TestPathHiddenByDirectoryTreesPreservesOnlyExplicitRuntimeSubtrees(t *testi
 	}
 	if pathHiddenByDirectoryTrees(filepath.Join(string(filepath.Separator), "unrelated"), trees) {
 		t.Fatal("unrelated path is hidden by detached state tree")
+	}
+}
+
+func TestMkdirTraversableKeepsDeepMountpointParentsWalkable(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	root := t.TempDir()
+	relative := filepath.Join("sessions", "session-1", "workspace")
+	if err := mkdirTraversable(root, relative); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		filepath.Join(root, "sessions"),
+		filepath.Join(root, "sessions", "session-1"),
+		filepath.Join(root, relative),
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("%s mode = %o, want 755", path, info.Mode().Perm())
+		}
+	}
+	// A second preserved directory reuses the existing parents.
+	sibling := filepath.Join("sessions", "session-1", "runtime")
+	if err := mkdirTraversable(root, sibling); err != nil {
+		t.Fatal(err)
 	}
 }
 

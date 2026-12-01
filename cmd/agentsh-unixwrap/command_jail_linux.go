@@ -589,7 +589,7 @@ func maskDirectoryTree(tree HiddenDirectoryTree) error {
 			return fmt.Errorf("preserved directory %s escapes hidden tree", directory.path)
 		}
 		target := filepath.Join(tree.Path, relative)
-		if err := os.MkdirAll(target, 0o700); err != nil {
+		if err := mkdirTraversable(tree.Path, relative); err != nil {
 			return fmt.Errorf("create preserved directory mountpoint %s: %w", target, err)
 		}
 		source := filepath.Join(
@@ -605,6 +605,28 @@ func maskDirectoryTree(tree HiddenDirectoryTree) error {
 	}
 	if err := unix.Mount("", tree.Path, "", flags|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		return fmt.Errorf("remount hidden directory tree read-only: %w", err)
+	}
+	return nil
+}
+
+// mkdirTraversable creates the mountpoint root/relative in a fresh mask.
+// Preserved directories can sit several levels below the masked root, so
+// the empty parents get mode 0755 whatever the umask is. A non-root jail
+// identity must be able to walk through them. The bind mount covers the
+// mode of the last directory.
+func mkdirTraversable(root, relative string) error {
+	current := root
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		if err := os.Mkdir(current, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := os.Chmod(current, 0o755); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -543,8 +543,7 @@ func buildCommandJailConfig(
 			jail.HidePaths = append(jail.HidePaths, path)
 		}
 	}
-	if stateDir := strings.TrimSpace(detachedStateDir); stateDir != "" && filepath.IsAbs(stateDir) {
-		stateDir = filepath.Clean(stateDir)
+	if roots := commandJailStateRoots(detachedStateDir, sess); len(roots) > 0 {
 		var preserve []string
 		for _, candidate := range []string{
 			cfg.Sessions.BaseDir,
@@ -567,10 +566,7 @@ func buildCommandJailConfig(
 				sess.WorkspaceMount,
 			)
 		}
-		jail.HideDirectoryTrees = append(jail.HideDirectoryTrees, commandJailDirectoryTree{
-			Path:                stateDir,
-			PreserveDirectories: cleanPreservedDirectories(stateDir, preserve),
-		})
+		jail.HideDirectoryTrees = commandJailStateTrees(roots, preserve)
 	}
 	jail.HideDirectories = filterPathsOutsideHiddenTrees(
 		cleanUniqueAbsolutePaths(jail.HideDirectories),

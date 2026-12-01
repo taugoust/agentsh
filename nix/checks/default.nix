@@ -84,5 +84,8 @@ pkgs.lib.mergeAttrsList [
     detached-supervisor-systemd-expiry = onLinux "agentsh-detached-supervisor-systemd-expiry" (
       import ./detached-supervisor-systemd-expiry.nix { inherit pkgs self; }
     );
+    jail-supervisor-socket-isolation = onLinux "agentsh-jail-supervisor-socket-isolation" (
+      import ./jail-supervisor-socket-isolation.nix { inherit pkgs self; }
+    );
   }
 ]
