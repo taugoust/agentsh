@@ -29,18 +29,21 @@ import (
 // parent, so the group and ancestry matches are safe against reuse too. Revoked
 // records are ignored.
 //
+// The peer is pinned when its connection is accepted. Where the kernel offers
+// SO_PEERPIDFD the pin holds a pidfd for the process that connected. After
+// reading /proc the guard confirms through the pin that this process still
+// exists. A peer that exited and left its PID to another process is then
+// refused like a peer whose /proc entry is gone, instead of being judged as
+// the new process. Kernels before 6.5 have no SO_PEERPIDFD, and there the
+// guard goes by the PID alone.
+//
 // The guard fails closed. While any child record exists, a peer whose /proc
 // entry cannot be read (it exited after connecting, or it is hidden) is
-// refused. A peer that exited and left its PID to another process would be
-// read as that process. Where the kernel offers SO_PEERPIDFD the connection
-// pins the peer, and after reading /proc the guard confirms through the pin
-// that the process that connected still exists. If it does not, the peer is
-// refused too. Kernels before 6.5 have no SO_PEERPIDFD, and there the guard
-// goes by the PID alone. So is a peer with an unreadable ancestor that could hide a child
-// above it. Other users' processes, such as sudo or a root sshd, are
-// unreadable only when /proc is mounted with hidepid. Such an
-// ancestor X, reached from the readable process Y just below it, cannot hide
-// a child when
+// refused. So is a pinned peer that no longer exists, and so is a peer with
+// an unreadable ancestor that could hide a child above it. Other users'
+// processes, such as sudo or a root sshd, are unreadable only when /proc is
+// mounted with hidepid. Such an ancestor X, reached from the readable
+// process Y just below it, cannot hide a child when
 //   - X is an ancestor of this supervisor. Every child is below the
 //     supervisor, so no child is X or above it.
 //   - Y started before every child's process. A descendant is always

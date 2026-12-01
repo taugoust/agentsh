@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
+	"strconv"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -89,6 +91,10 @@ func Pin(conn net.Conn) (*Peer, error) {
 // to the process that connected. Alive returns ErrUnpinned when the kernel
 // has no SO_PEERPIDFD. Every other error means the process that connected
 // is gone or cannot be checked, and the caller should not trust its pid.
+//
+// The pidfd's fdinfo says Pid -1 once the process is reaped. Only when the
+// fdinfo cannot be read does Alive fall back to signal 0, whose permission
+// checks (including SELinux or AppArmor) never decide liveness.
 func (p *Peer) Alive() error {
 	if p == nil {
 		return ErrUnpinned
@@ -104,11 +110,20 @@ func (p *Peer) Alive() error {
 		// The kernel refuses a pidfd for a peer that has already exited.
 		return fmt.Errorf("%w: %v", ErrPeerGone, p.pidfdErr)
 	}
+	fdinfo := filepath.Join(procRoot, "self", "fdinfo", strconv.Itoa(p.pidfd))
+	if pid, err := readPIDFDPid(fdinfo); err == nil {
+		// 0 is a live process outside procfs's pid namespace.
+		if pid < 0 {
+			return ErrPeerGone
+		}
+		return nil
+	}
 	// Signal 0 only checks the target. The kernel looks the process up
-	// before it checks permission, so EPERM means it exists.
+	// before it checks permission, so EPERM or an LSM's EACCES means it
+	// exists.
 	err := pidfdSignal(p.pidfd, 0, nil, 0)
 	switch {
-	case err == nil, errors.Is(err, unix.EPERM):
+	case err == nil, errors.Is(err, unix.EPERM), errors.Is(err, unix.EACCES):
 		return nil
 	case errors.Is(err, unix.ESRCH):
 		return ErrPeerGone

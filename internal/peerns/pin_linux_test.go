@@ -104,13 +104,42 @@ func TestPinFollowsTheProcessThatConnected(t *testing.T) {
 		t.Fatalf("pin fd %d points to %q, want a pidfd", pidfd, target)
 	}
 
+	// aliveBySignal hides procfs so Alive falls back to signal 0.
+	aliveBySignal := func() error {
+		old := procRoot
+		procRoot = t.TempDir()
+		defer func() { procRoot = old }()
+		return peer.Alive()
+	}
+	if err := aliveBySignal(); err != nil {
+		t.Fatalf("live peer by signal: %v", err)
+	}
+
+	// An exited but unreaped peer is a zombie. It keeps its pid, so it
+	// still counts as alive.
 	_ = stdin.Close()
+	var info unix.Siginfo
+	if err := unix.Waitid(
+		unix.P_PID, helper.Process.Pid, &info, unix.WEXITED|unix.WNOWAIT, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Alive(); err != nil {
+		t.Fatalf("zombie peer: Alive() = %v, want nil", err)
+	}
+	if err := aliveBySignal(); err != nil {
+		t.Fatalf("zombie peer by signal: Alive() = %v, want nil", err)
+	}
+
 	if err := helper.Wait(); err != nil {
 		t.Fatalf("helper: %v", err)
 	}
 	reaped = true
 	if err := peer.Alive(); !errors.Is(err, ErrPeerGone) {
 		t.Fatalf("reaped peer: Alive() = %v, want ErrPeerGone", err)
+	}
+	if err := aliveBySignal(); !errors.Is(err, ErrPeerGone) {
+		t.Fatalf("reaped peer by signal: Alive() = %v, want ErrPeerGone", err)
 	}
 
 	peer.Close()
@@ -163,16 +192,33 @@ func TestPinRefusesNonUnixConnections(t *testing.T) {
 }
 
 func TestPinAliveMapsKernelResults(t *testing.T) {
+	// errNotSignalled marks cases decided by the fdinfo alone. The fake
+	// signal returns it, so a case that falls back fails.
+	errNotSignalled := errors.New("signal 0 was not expected")
 	cases := []struct {
 		name     string
 		pidfd    int
 		pidfdErr error
-		signal   error
-		want     error
-		wantNil  bool
+		// fdinfo is the Pid line of the pidfd's fdinfo. "" leaves the
+		// fdinfo out, so Alive falls back to signal 0.
+		fdinfo  string
+		signal  error
+		want    error
+		wantNil bool
 	}{
+		{name: "fdinfo live", pidfd: 7, fdinfo: "555", signal: errNotSignalled, wantNil: true},
+		{
+			name: "fdinfo outside the pid namespace", pidfd: 7, fdinfo: "0",
+			signal: errNotSignalled, wantNil: true,
+		},
+		{
+			name: "fdinfo reaped", pidfd: 7, fdinfo: "-1", signal: errNotSignalled,
+			want: ErrPeerGone,
+		},
+		{name: "fdinfo unparsable", pidfd: 7, fdinfo: "x", wantNil: true},
 		{name: "live", pidfd: 7, wantNil: true},
 		{name: "other user's process", pidfd: 7, signal: unix.EPERM, wantNil: true},
+		{name: "refused by an LSM", pidfd: 7, signal: unix.EACCES, wantNil: true},
 		{name: "reaped", pidfd: 7, signal: unix.ESRCH, want: ErrPeerGone},
 		{name: "gone before accept", pidfd: -1, pidfdErr: unix.EINVAL, want: ErrPeerGone},
 		{name: "old kernel", pidfd: -1, pidfdErr: unix.ENOPROTOOPT, want: ErrUnpinned},
@@ -180,6 +226,14 @@ func TestPinAliveMapsKernelResults(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeProc(t, "100")
+			if tc.fdinfo != "" {
+				f.write(filepath.Join(strconv.Itoa(os.Getpid()), "fdinfo",
+					strconv.Itoa(tc.pidfd)), "pos:\t0\nPid:\t"+tc.fdinfo+"\n")
+			}
+			oldRoot := procRoot
+			procRoot = f.root
+			t.Cleanup(func() { procRoot = oldRoot })
 			old := pidfdSignal
 			pidfdSignal = func(fd int, sig unix.Signal, _ *unix.Siginfo, _ int) error {
 				if fd != tc.pidfd || sig != 0 {

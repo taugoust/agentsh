@@ -44,7 +44,6 @@ func NewUnixSocketPeers(allowNested bool) *UnixSocketPeers {
 func (s *UnixSocketPeers) ConnContext(ctx context.Context, conn net.Conn) context.Context {
 	pin, err := peerns.Pin(conn)
 	if err != nil {
-		ctx = UnixSocketConnContext(ctx, conn)
 		return context.WithValue(ctx, ctxKeyUnixPeerVerdict, peerns.Verdict{
 			Refused: true, Reason: err.Error(),
 		})
@@ -55,7 +54,11 @@ func (s *UnixSocketPeers) ConnContext(ctx context.Context, conn net.Conn) contex
 	}
 	s.pins[conn] = pin
 	s.mu.Unlock()
-	ctx = unixSocketConnContext(ctx, conn, pin)
+	if pin.PID > 0 {
+		ctx = context.WithValue(ctx, ctxKeyUnixPeer, unixHTTPPeer{
+			PID: pin.PID, UID: pin.UID, Supported: true, pin: pin,
+		})
+	}
 	return context.WithValue(ctx, ctxKeyUnixPeerVerdict, pin.Classify(s.opts))
 }
 

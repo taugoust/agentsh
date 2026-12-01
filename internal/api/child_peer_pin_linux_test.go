@@ -26,12 +26,128 @@ type fakeUnixPeerPin struct{ err error }
 
 func (p fakeUnixPeerPin) Alive() error { return p.err }
 
+// switchPin is a pin whose result a test changes between checks.
+type switchPin struct{ err error }
+
+func (p *switchPin) Alive() error { return p.err }
+
 func childPeerRequestWithPin(path string, peerPID int, pin unixPeerPin) *http.Request {
 	ctx := context.WithValue(context.Background(), ctxKeyUnixSocket, true)
 	ctx = context.WithValue(ctx, ctxKeyUnixPeer, unixHTTPPeer{
 		PID: peerPID, Supported: true, pin: pin,
 	})
 	return httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+}
+
+// TestChildExecutionCapability_HeaderBindingChecksThePin covers the paths
+// that bind a header to the calling process: exact PID, process group and
+// the recheck of an issued claim. A pinned caller that has exited does not
+// own the child's PID or group any more.
+func TestChildExecutionCapability_HeaderBindingChecksThePin(t *testing.T) {
+	app, sess, _ := newChildLaneTest(t, 2)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	handle := activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	request := func(pin unixPeerPin) *http.Request {
+		req := childPeerRequestWithPin("/api/v1/sessions", child, pin)
+		req.Header.Set(childCapabilityHeader, handle.token)
+		return req
+	}
+	authenticators := map[string]func(*http.Request) (*childCapabilityClaim, error){
+		"exact pid": func(r *http.Request) (*childCapabilityClaim, error) {
+			return app.authenticateChildCapability(context.Background(), r, sess.ID)
+		},
+		"process group": func(r *http.Request) (*childCapabilityClaim, error) {
+			return app.authenticateChildCapabilityProcessGroup(r, sess.ID)
+		},
+	}
+	for name, authenticate := range authenticators {
+		t.Run(name, func(t *testing.T) {
+			for pinName, pin := range map[string]unixPeerPin{
+				"no pin":            nil,
+				"kernel cannot pin": fakeUnixPeerPin{err: peerns.ErrUnpinned},
+			} {
+				if _, err := authenticate(request(pin)); err != nil {
+					t.Fatalf("%s: %v", pinName, err)
+				}
+			}
+			exited := request(fakeUnixPeerPin{err: peerns.ErrPeerGone})
+			if _, err := authenticate(exited); !errors.Is(err, errChildCapabilityInvalid) {
+				t.Fatalf("exited caller: %v, want errChildCapabilityInvalid", err)
+			}
+
+			pin := &switchPin{}
+			claim, err := authenticate(request(pin))
+			if err != nil {
+				t.Fatalf("live caller: %v", err)
+			}
+			if !claim.peerBound {
+				t.Fatal("claim is not bound to the caller")
+			}
+			if err := claim.validate(); err != nil {
+				t.Fatalf("recheck with a live caller: %v", err)
+			}
+			pin.err = peerns.ErrPeerGone
+			if err := claim.validate(); !errors.Is(err, errChildCapabilityInvalid) {
+				t.Fatalf("recheck after the caller exited: %v, want errChildCapabilityInvalid",
+					err)
+			}
+		})
+	}
+}
+
+// TestChildExecutionCapability_PeerGuardAllowsLiveParentOverPinnedSocket runs
+// the real listener hooks with a child record active. The test process plays
+// the parent. Its connection is pinned and it is alive, so it gets through.
+func TestChildExecutionCapability_PeerGuardAllowsLiveParentOverPinnedSocket(t *testing.T) {
+	app, sess, _ := newChildLaneTest(t, 2)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	dir, err := os.MkdirTemp(os.TempDir(), "agentsh-pin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "s.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := NewUnixSocketPeers(false)
+	peerSeen := make(chan unixHTTPPeer, 1)
+	server := &http.Server{
+		Handler: MarkUnixSocketRequests(RefuseJailedUnixPeers(http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case peerSeen <- unixHTTPPeerFromRequest(r):
+				default:
+				}
+				app.Router().ServeHTTP(w, r)
+			},
+		))),
+		ConnContext:       peers.ConnContext,
+		ConnState:         peers.ConnState,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	resp, err := unixSocketHTTPClient(socket).Get("http://unix/api/v1/sessions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("live parent over a pinned socket = %d", resp.StatusCode)
+	}
+	seen := <-peerSeen
+	if seen.PID != os.Getpid() || seen.pin == nil {
+		t.Fatalf("request peer = %+v, want pid %d with a pin", seen, os.Getpid())
+	}
+	if kernelPinsUnixPeers(t) {
+		if err := seen.pin.Alive(); err != nil && !errors.Is(err, peerns.ErrPeerClosed) {
+			t.Fatalf("parent pin: %v", err)
+		}
+	}
 }
 
 // TestChildExecutionCapability_PeerGuardRefusesReusedPIDOfDeadPeer covers a

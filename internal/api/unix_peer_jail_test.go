@@ -103,10 +103,10 @@ func TestUnixSocketPeersReleasePinWithConnection(t *testing.T) {
 			peer := unixHTTPPeerFromRequest(
 				httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx),
 			)
-			if !peer.Supported {
-				t.Skip("peer credentials are unavailable in this build")
-			}
-			if peer.pin != pin || peer.PID != os.Getpid() {
+			// The pin's own SO_PEERCRED read names the peer, with or
+			// without cgo.
+			if !peer.Supported || peer.pin != pin || peer.PID != os.Getpid() ||
+				peer.UID != uint32(os.Getuid()) {
 				t.Fatalf("request peer = %+v, want pid %d with the connection's pin",
 					peer, os.Getpid())
 			}

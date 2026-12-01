@@ -139,6 +139,25 @@ func readNSpidDepth(path string) (int, error) {
 	return 0, errNoNSpid
 }
 
+// readPIDFDPid returns the Pid line of a pidfd's fdinfo. It is -1 once the
+// process has been reaped and 0 when it is outside procfs's pid namespace.
+func readPIDFDPid(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Pid:"); ok {
+			pid, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err != nil {
+				return 0, fmt.Errorf("parse pidfd pid: %w", err)
+			}
+			return pid, nil
+		}
+	}
+	return 0, errors.New("not a pidfd")
+}
+
 // readPIDFDInfo returns the pid and NSpid depth from a pidfd's fdinfo. Pid is
 // -1 once the process has exited and 0 when it is outside procfs's pid
 // namespace. In both cases there is no NSpid line.
