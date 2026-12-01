@@ -366,11 +366,11 @@ func TestRequestApprovalTool_ChildCapabilityUsesChildLane(t *testing.T) {
 		t.Fatalf("header-less child approval origin = %#v", origin)
 	}
 	id, _ = listed["id"].(string)
-	if rec := tt.resolve(id, map[string]any{"decision": "deny"}); rec.Code != http.StatusOK {
+	if rec := tt.resolve(id, map[string]any{"decision": "approve"}); rec.Code != http.StatusOK {
 		t.Fatalf("resolve header-less child = %d %s", rec.Code, rec.Body.String())
 	}
 	if code, resp := awaitRequestApproval(t, result); code != http.StatusOK ||
-		resp["approved"] != false {
+		resp["approved"] != true {
 		t.Fatalf("header-less child response = %d %#v", code, resp)
 	}
 
