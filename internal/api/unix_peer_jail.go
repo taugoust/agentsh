@@ -5,24 +5,26 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-)
 
-// unixPeerVerdict says whether a Unix socket API peer may use the API. It is
-// computed once per connection, right after accept.
-type unixPeerVerdict struct {
-	Refused bool
-	Reason  string
-}
+	"github.com/agentsh/agentsh/internal/peerns"
+)
 
 const ctxKeyUnixPeerVerdict ctxKey = "unix_peer_verdict"
 
-// GuardedUnixSocketConnContext is UnixSocketConnContext plus a check that
-// the peer does not run inside a strict command jail. A jailed command must
-// not drive any supervisor API, its own or another session's. The verdict
+// GuardedUnixSocketConnContext returns UnixSocketConnContext plus a check
+// that the peer does not run in a deeper pid namespace, which every strict
+// command jail does. A jailed command must not drive any supervisor API, its
+// own or another session's. allowNested is the
+// server.unix_socket.allow_nested_pid_namespace_peers opt-out. The verdict
 // is enforced by RefuseJailedUnixPeers.
-func GuardedUnixSocketConnContext(ctx context.Context, conn net.Conn) context.Context {
-	ctx = UnixSocketConnContext(ctx, conn)
-	return context.WithValue(ctx, ctxKeyUnixPeerVerdict, classifyUnixPeerConn(conn))
+func GuardedUnixSocketConnContext(
+	allowNested bool,
+) func(context.Context, net.Conn) context.Context {
+	opts := peerns.Options{AllowNested: allowNested}
+	return func(ctx context.Context, conn net.Conn) context.Context {
+		ctx = UnixSocketConnContext(ctx, conn)
+		return context.WithValue(ctx, ctxKeyUnixPeerVerdict, peerns.ClassifyConn(conn, opts))
+	}
 }
 
 // RefuseJailedUnixPeers answers 403 to every request on a connection whose
@@ -31,9 +33,9 @@ func GuardedUnixSocketConnContext(ctx context.Context, conn net.Conn) context.Co
 // ConnContext fails closed.
 func RefuseJailedUnixPeers(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		verdict, ok := r.Context().Value(ctxKeyUnixPeerVerdict).(unixPeerVerdict)
+		verdict, ok := r.Context().Value(ctxKeyUnixPeerVerdict).(peerns.Verdict)
 		if !ok {
-			verdict = unixPeerVerdict{Refused: true, Reason: "peer was not classified"}
+			verdict = peerns.Verdict{Refused: true, Reason: "peer was not classified"}
 		}
 		if verdict.Refused {
 			slog.Warn("refused unix socket API request",

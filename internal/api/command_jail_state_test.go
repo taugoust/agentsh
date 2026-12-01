@@ -122,15 +122,137 @@ func TestCommandJailStateRootsSkipMissingAndForeignDirectories(t *testing.T) {
 	if len(roots) != 1 || roots[0] != filepath.Dir(other) {
 		t.Fatalf("foreign sessions dir: %v", roots)
 	}
-	// A symlinked root is not trusted as a mount target.
+	// A symlinked root is masked at its target, which hides both names.
 	link := filepath.Join(stateHome, "agentsh")
 	if err := os.Symlink(plain, link); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_STATE_HOME", stateHome)
-	if roots := commandJailStateRoots("", nil); len(roots) != 0 {
-		t.Fatalf("symlinked root was returned: %v", roots)
+	if roots := commandJailStateRoots("", nil); len(roots) != 1 || roots[0] != plain {
+		t.Fatalf("symlinked root: %v", roots)
 	}
+	// A dangling link cannot be resolved. It is kept as it is so the wrapper
+	// refuses to mask it and the command fails closed.
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	if roots := commandJailStateRoots("", nil); len(roots) != 1 || roots[0] != link {
+		t.Fatalf("dangling root link: %v", roots)
+	}
+}
+
+// TestCommandJailMasksSymlinkedStateRoot covers a state root reached through
+// a symlink, for example ~/.local/state on another disk. The mask and the
+// preserved directories use the resolved paths, which the wrapper requires.
+func TestCommandJailMasksSymlinkedStateRoot(t *testing.T) {
+	base := resolvedTempDir(t)
+	target := filepath.Join(base, "persist", "agentsh")
+	stateHome := filepath.Join(base, "state")
+	jailTestMkdirs(t, stateHome)
+	if err := os.Symlink(target, filepath.Join(stateHome, "agentsh")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	own := filepath.Join(stateHome, "agentsh", "sessions", "session-1")
+	jailTestMkdirs(t,
+		filepath.Join(target, "sessions", "session-1", "runtime"),
+		filepath.Join(target, "sessions", "session-1", "workspace"),
+	)
+	jailTestTouch(t, filepath.Join(target, "sessions", "session-2", "supervisor.sock"))
+	cfg := &config.Config{}
+	cfg.Sessions.BaseDir = filepath.Join(own, "runtime")
+	cfg.Sessions.WorkspaceShadow.BaseDir = filepath.Join(own, "workspace")
+
+	jail := buildCommandJailConfig(cfg, nil, own, "", "", "", "", "")
+	if len(jail.HideDirectoryTrees) != 1 || jail.HideDirectoryTrees[0].Path != target {
+		t.Fatalf("symlinked state root not masked at its target: %+v", jail.HideDirectoryTrees)
+	}
+	tree := jail.HideDirectoryTrees[0]
+	for _, name := range []string{"runtime", "workspace"} {
+		want := filepath.Join(target, "sessions", "session-1", name)
+		if !containsString(tree.PreserveDirectories, want) {
+			t.Fatalf("%s not preserved by its resolved path: %+v", want, tree)
+		}
+	}
+	if !pathHiddenByCommandJailTree(
+		filepath.Join(target, "sessions", "session-2", "supervisor.sock"), tree) {
+		t.Fatalf("other session stays visible: %+v", tree)
+	}
+}
+
+// TestCommandJailPreservesOnlyOwnEntryOfSharedSessionsDir covers a
+// non-detached server whose sessions dir lies in the agentsh state root, as
+// the detached sessions' does. Only this session's entry stays visible.
+func TestCommandJailPreservesOnlyOwnEntryOfSharedSessionsDir(t *testing.T) {
+	stateHome := resolvedTempDir(t)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	sessions := filepath.Join(stateHome, "agentsh", "sessions")
+	jailTestMkdirs(t, filepath.Join(sessions, "s1"), filepath.Join(sessions, "workspaces", "s1"))
+	jailTestTouch(t, filepath.Join(sessions, "session-2", "supervisor.sock"))
+	cfg := &config.Config{}
+	cfg.Sessions.BaseDir = sessions
+	cfg.Sessions.WorkspaceShadow.BaseDir = filepath.Join(sessions, "workspaces")
+	sess := &session.Session{ID: "s1"}
+
+	jail := buildCommandJailConfig(cfg, sess, "", "", "", "", "", "")
+	if len(jail.HideDirectoryTrees) != 1 {
+		t.Fatalf("trees = %+v", jail.HideDirectoryTrees)
+	}
+	tree := jail.HideDirectoryTrees[0]
+	for _, path := range []string{
+		filepath.Join(sessions, "session-2", "supervisor.sock"),
+		filepath.Join(sessions, "workspaces", "s2"),
+	} {
+		if !pathHiddenByCommandJailTree(path, tree) {
+			t.Fatalf("%s stays visible: %+v", path, tree)
+		}
+	}
+	for _, path := range []string{
+		filepath.Join(sessions, "s1"),
+		filepath.Join(sessions, "workspaces", "s1"),
+	} {
+		if pathHiddenByCommandJailTree(path, tree) {
+			t.Fatalf("own entry %s is hidden: %+v", path, tree)
+		}
+	}
+}
+
+func TestCommandJailMasksHostRelayDir(t *testing.T) {
+	base := resolvedTempDir(t)
+	dir := filepath.Join(base, "agentsh-relay-test")
+	old := jailHostRelayDir
+	jailHostRelayDir = func() string { return dir }
+	t.Cleanup(func() { jailHostRelayDir = old })
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "missing"))
+
+	// A missing relay dir is created so a relay started later is masked.
+	jail := buildCommandJailConfig(&config.Config{}, nil, "", "", "", "", "", "")
+	if !containsString(jail.HideDirectories, dir) {
+		t.Fatalf("relay dir not masked: %+v", jail.HideDirectories)
+	}
+	if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("relay dir not created private: %v %v", info, err)
+	}
+	// A planted symlink is skipped. The relay refuses it too.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, dir); err != nil {
+		t.Fatal(err)
+	}
+	jail = buildCommandJailConfig(&config.Config{}, nil, "", "", "", "", "", "")
+	if containsString(jail.HideDirectories, dir) {
+		t.Fatalf("symlinked relay dir was used: %+v", jail.HideDirectories)
+	}
+}
+
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func TestCommandJailStateTreesDropCoveredRoots(t *testing.T) {

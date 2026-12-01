@@ -107,6 +107,39 @@ func TestMkdirTraversableKeepsDeepMountpointParentsWalkable(t *testing.T) {
 	}
 }
 
+func TestRestoreCommandJailWorkingDirReentersOnlyTheSameDirectory(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "work")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	saved, err := captureCommandJailWorkingDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreCommandJailWorkingDir(saved); err != nil {
+		t.Fatalf("same directory refused: %v", err)
+	}
+	// A different directory at the same path, as a mask would leave, fails.
+	if err := os.Rename(dir, filepath.Join(base, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreCommandJailWorkingDir(saved); err == nil {
+		t.Fatal("replaced directory was accepted")
+	}
+	// A starting directory that the masks removed fails too.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreCommandJailWorkingDir(saved); err == nil {
+		t.Fatal("missing directory was accepted")
+	}
+}
+
 func TestScrubCommandJailEnvRemovesHelperRuntimeControls(t *testing.T) {
 	got := scrubCommandJailEnv([]string{
 		"PATH=/bin",

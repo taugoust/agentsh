@@ -514,6 +514,9 @@ func buildCommandJailConfig(
 		// future recovery authority.
 		jail.HideDirectories = append(jail.HideDirectories, filepath.Dir(tokenFile))
 	}
+	if relayDir := commandJailHostRelayDir(); relayDir != "" {
+		jail.HideDirectories = append(jail.HideDirectories, relayDir)
+	}
 	if cfg == nil {
 		jail.HideDirectories = cleanUniqueAbsolutePaths(jail.HideDirectories)
 		return jail
@@ -544,28 +547,8 @@ func buildCommandJailConfig(
 		}
 	}
 	if roots := commandJailStateRoots(detachedStateDir, sess); len(roots) > 0 {
-		var preserve []string
-		for _, candidate := range []string{
-			cfg.Sessions.BaseDir,
-			cfg.Sessions.WorkspaceShadow.BaseDir,
-			cfg.Sessions.WorkspaceOverlay.BaseDir,
-		} {
-			if info, err := os.Lstat(
-				candidate,
-			); err == nil && info.IsDir() &&
-				info.Mode()&os.ModeSymlink == 0 {
-				preserve = append(preserve, candidate)
-			}
-		}
-		if sess != nil {
-			preserve = append(preserve,
-				sess.RuntimeHomePath(),
-				sess.RuntimeTmpPath(),
-				sess.ProcessHomePath(),
-				sess.Workspace,
-				sess.WorkspaceMount,
-			)
-		}
+		detached := strings.TrimSpace(detachedStateDir) != ""
+		preserve := commandJailStatePreserve(cfg, sess, detached)
 		jail.HideDirectoryTrees = commandJailStateTrees(roots, preserve)
 	}
 	jail.HideDirectories = filterPathsOutsideHiddenTrees(

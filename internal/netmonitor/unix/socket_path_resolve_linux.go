@@ -21,6 +21,10 @@ var (
 	// errSocketPathMagicLink reports a procfs link such as /proc/self/fd/N
 	// in a policy path. Its target has no path the policy could match.
 	errSocketPathMagicLink = errors.New("socket path goes through a procfs magic link")
+	// errSocketPathTypedOnly reports a path that may only be judged as typed:
+	// a relative path of a process whose working directory the supervisor
+	// may not read. See resolveUnixSocketPath.
+	errSocketPathTypedOnly = errors.New("socket path can only be checked as typed")
 )
 
 // socketPathWalk is the result of walking a socket address for a process.
@@ -47,11 +51,29 @@ type socketPathWalk struct {
 // process's root or working directory, both reached through magic links.
 // With followMagic false a magic link is an error.
 func walkUnixSocketPath(pid int, path string, followMagic bool) (socketPathWalk, error) {
+	return walkUnixSocketPathIn(pid, path, followMagic, false)
+}
+
+// walkUnixSocketPathIn is walkUnixSocketPath. With supervisorView set it
+// walks from the supervisor's own root instead of the process's, and a
+// relative path fails with errSocketPathTypedOnly.
+func walkUnixSocketPathIn(
+	pid int,
+	path string,
+	followMagic bool,
+	supervisorView bool,
+) (socketPathWalk, error) {
 	if pid <= 0 || path == "" {
 		return socketPathWalk{}, os.ErrNotExist
 	}
 	proc := filepath.Join(string(filepath.Separator), "proc", strconv.Itoa(pid))
 	root := filepath.Join(proc, "root")
+	if supervisorView {
+		if !strings.HasPrefix(path, "/") {
+			return socketPathWalk{}, errSocketPathTypedOnly
+		}
+		root = string(filepath.Separator)
+	}
 
 	walk := socketPathWalk{host: root, process: "/"}
 	rest := path
@@ -109,7 +131,7 @@ func walkUnixSocketPath(pid int, path string, followMagic bool) (socketPathWalk,
 		if len(walk.links) >= maxSocketPathSymlinks {
 			return socketPathWalk{}, errSocketPathLoop
 		}
-		walk.links = append(walk.links, fileOwner(info))
+		walk.links = append(walk.links, symlinkOwner(info))
 		target, err := os.Readlink(next)
 		if err != nil {
 			return socketPathWalk{}, err
@@ -121,6 +143,10 @@ func walkUnixSocketPath(pid int, path string, followMagic bool) (socketPathWalk,
 		rest = target + "/" + rest
 	}
 }
+
+// symlinkOwner returns the owner of a followed symlink. Tests replace it to
+// stand in for root-owned system links.
+var symlinkOwner = fileOwner
 
 func fileOwner(info os.FileInfo) uint32 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -159,9 +185,34 @@ type unixSocketPath struct {
 // that names nothing, is returned so the caller can fail closed. A path
 // through a procfs magic link fails with errSocketPathMagicLink but still
 // carries the Target, so identity checks can name the socket it reaches.
+//
+// The supervisor may not open /proc/<pid>/root and cwd of a non-dumpable
+// process such as ssh-agent. A strict command jail always runs in its own
+// pid namespace and keeps failing closed then. A process in the
+// supervisor's own pid namespace was not jailed by agentsh and shares the
+// supervisor's mount namespace unless it made its own, which a non-strict
+// session does not prevent anyway. Its absolute paths are resolved in the
+// supervisor's view instead, and a relative path fails with
+// errSocketPathTypedOnly so the caller judges it as typed, as before path
+// resolution existed.
 func resolveUnixSocketPath(pid int, path string, bind bool) (unixSocketPath, error) {
+	resolved, err := resolveUnixSocketPathIn(pid, path, bind, false)
+	if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+		if sharesSupervisorPIDNamespace(pid) {
+			return resolveUnixSocketPathIn(pid, path, bind, true)
+		}
+	}
+	return resolved, err
+}
+
+func resolveUnixSocketPathIn(
+	pid int,
+	path string,
+	bind bool,
+	supervisorView bool,
+) (unixSocketPath, error) {
 	if !bind {
-		walk, err := walkUnixSocketPath(pid, path, true)
+		walk, err := walkUnixSocketPathIn(pid, path, true, supervisorView)
 		if err != nil {
 			return unixSocketPath{}, err
 		}
@@ -185,7 +236,7 @@ func resolveUnixSocketPath(pid int, path string, bind bool) (unixSocketPath, err
 	if base == "" || base == "." || base == ".." {
 		return unixSocketPath{}, unix.EINVAL
 	}
-	walk, err := walkUnixSocketPath(pid, dir, false)
+	walk, err := walkUnixSocketPathIn(pid, dir, false, supervisorView)
 	if err != nil {
 		return unixSocketPath{}, err
 	}
@@ -197,6 +248,33 @@ func resolveUnixSocketPath(pid int, path string, bind bool) (unixSocketPath, err
 		return unixSocketPath{}, unix.ENOTDIR
 	}
 	return unixSocketPath{Path: filepath.Join(walk.process, base), Links: walk.links}, nil
+}
+
+// sharesSupervisorPIDNamespace reports whether pid runs in this process's
+// pid namespace. The NSpid lines of both status files must be readable and
+// equally long. Status files stay readable for non-dumpable processes.
+func sharesSupervisorPIDNamespace(pid int) bool {
+	own, err := nspidDepth(filepath.Join("/proc", "self", "status"))
+	if err != nil {
+		return false
+	}
+	peer, err := nspidDepth(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	return err == nil && peer == own
+}
+
+func nspidDepth(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "NSpid:"); ok {
+			if depth := len(strings.Fields(rest)); depth > 0 {
+				return depth, nil
+			}
+		}
+	}
+	return 0, errors.New("no NSpid entry")
 }
 
 func isProcFS(path string) bool {

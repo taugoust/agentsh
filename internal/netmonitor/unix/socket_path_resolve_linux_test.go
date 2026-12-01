@@ -4,12 +4,15 @@ package unix
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
 
+	"github.com/agentsh/agentsh/internal/policy"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,6 +28,92 @@ func resolveTestDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+// nonDumpableHelperEnv gates the re-exec body of
+// TestResolveUnixSocketPathFallsBackForNonDumpableProcesses.
+const nonDumpableHelperEnv = "AGENTSH_TEST_NON_DUMPABLE_HELPER"
+
+// TestResolveUnixSocketPathFallsBackForNonDumpableProcesses covers programs
+// like ssh-agent that make themselves non-dumpable in a session without a
+// command jail. The supervisor may not open their /proc root and cwd, so
+// absolute paths resolve in the supervisor's view and relative paths are
+// judged as typed.
+func TestResolveUnixSocketPathFallsBackForNonDumpableProcesses(t *testing.T) {
+	if os.Getenv(nonDumpableHelperEnv) == "1" {
+		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = os.Stdout.WriteString("ready\n")
+		_, _ = os.Stdin.Read(make([]byte, 1))
+		return
+	}
+	dir := resolveTestDir(t)
+	sock := filepath.Join(dir, "real", "agent.sock")
+	listenPolicyTestSocket(t, sock)
+	symlinkPolicyTest(t, sock, filepath.Join(dir, "link.sock"))
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe,
+		"-test.run=^TestResolveUnixSocketPathFallsBackForNonDumpableProcesses$")
+	cmd.Env = append(os.Environ(), nonDumpableHelperEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	})
+	ready := make([]byte, 6)
+	if _, err := io.ReadFull(stdout, ready); err != nil || string(ready) != "ready\n" {
+		t.Fatalf("helper did not start: %q %v", ready, err)
+	}
+	pid := cmd.Process.Pid
+	if _, err := os.Lstat(filepath.Join("/proc", strconv.Itoa(pid), "root", "/")); err == nil {
+		t.Skip("this process may read the /proc root of non-dumpable processes")
+	}
+	got, err := resolveUnixSocketPath(pid, filepath.Join(dir, "link.sock"), false)
+	if err != nil || got.Path != sock || got.Target == nil {
+		t.Fatalf("absolute path: %+v %v", got, err)
+	}
+	if _, err := resolveUnixSocketPath(pid, "link.sock", false); !errors.Is(
+		err, errSocketPathTypedOnly,
+	) {
+		t.Fatalf("relative path: %v", err)
+	}
+	got, err = resolveUnixSocketPath(pid, filepath.Join(dir, "real", "new.sock"), true)
+	if err != nil || got.Path != filepath.Join(dir, "real", "new.sock") {
+		t.Fatalf("bind: %+v %v", got, err)
+	}
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "agent",
+		UnixRules: []policy.UnixSocketRule{{
+			Name:       "allow-agent",
+			Paths:      []string{sock, "link.sock"},
+			Operations: []string{"connect"},
+			Decision:   "allow",
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{sock, "link.sock"} {
+		if v := evaluateUnixSocket(engine, pid, path, false, "connect"); !v.Allowed() {
+			t.Fatalf("%s denied for a non-dumpable process: %+v", path, v)
+		}
+	}
 }
 
 func TestResolveUnixSocketTargetFollowsTheProcessView(t *testing.T) {

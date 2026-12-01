@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -75,6 +74,11 @@ func evaluateUnixSocket(
 	if typed.EffectiveDecision != types.DecisionAllow {
 		return unixSocketVerdictFor(typed)
 	}
+	if errors.Is(resolveErr, errSocketPathTypedOnly) {
+		// A relative path of a non-dumpable process outside any command jail.
+		// See resolveUnixSocketPath.
+		return unixSocketVerdictFor(typed)
+	}
 	if resolveErr != nil {
 		return unresolvedUnixSocketVerdict(path, resolveErr)
 	}
@@ -127,9 +131,9 @@ func unresolvedUnixSocketVerdict(path string, err error) unixSocketVerdict {
 // trustedSocketAlias reports whether a typed path may stand for its resolved
 // target. It must be absolute and clean, so ".." cannot walk out of a
 // directory a rule allows, and every followed symlink must be owned by root
-// or by the overflow uid that unmapped root shows as. Links owned by the
-// process's own uids never count, so a process that runs as root gets no
-// aliases at all.
+// as this process sees it. The overflow uid does not count: any unmapped
+// owner shows as that uid, not only root. Links owned by the process's own
+// uids never count, so a process that runs as root gets no aliases at all.
 func trustedSocketAlias(pid int, path string, links []uint32) bool {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return false
@@ -138,9 +142,8 @@ func trustedSocketAlias(pid int, path string, links []uint32) bool {
 	if err != nil {
 		return false
 	}
-	overflow := overflowUID()
 	for _, owner := range links {
-		if owner != 0 && owner != overflow {
+		if owner != 0 {
 			return false
 		}
 		if _, mine := own[owner]; mine {
@@ -175,22 +178,4 @@ func processUIDs(pid int) (map[uint32]struct{}, error) {
 		}
 	}
 	return nil, errors.New("no Uid entry")
-}
-
-var (
-	overflowUIDOnce  sync.Once
-	overflowUIDValue uint32 = 65534
-)
-
-func overflowUID() uint32 {
-	overflowUIDOnce.Do(func() {
-		data, err := os.ReadFile("/proc/sys/kernel/overflowuid")
-		if err != nil {
-			return
-		}
-		if uid, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32); err == nil {
-			overflowUIDValue = uint32(uid)
-		}
-	})
-	return overflowUIDValue
 }

@@ -197,6 +197,13 @@ func runCommandJailStage(
 		return 127, err
 	}
 
+	// The starting directory was entered before any mask existed. Pin it now
+	// and re-enter it by path once the masks are in place.
+	workingDir, err := captureCommandJailWorkingDir()
+	if err != nil {
+		return 127, err
+	}
+
 	var compositionSetup *compositionSetupState
 	var mounts []mountedFilesystem
 	var hiddenProcRoots []string
@@ -244,7 +251,14 @@ func runCommandJailStage(
 			return err
 		},
 		installRemainingMounts: func() error {
-			return installCommandJailRemainingMounts(cfg.CommandJail, mounts, hiddenProcRoots)
+			if err := installCommandJailRemainingMounts(
+				cfg.CommandJail,
+				mounts,
+				hiddenProcRoots,
+			); err != nil {
+				return err
+			}
+			return restoreCommandJailWorkingDir(workingDir)
 		},
 		publishComposition: func() error { return publishCompositionSetup(compositionSetup) },
 		// Landlock rejects mount topology changes. Apply the ruleset only after
@@ -302,6 +316,67 @@ func runCommandJailStage(
 		return 127, fmt.Errorf("wait jailed command: %w", waitErr)
 	}
 	return processExitCode(state), nil
+}
+
+// commandJailWorkingDir is the stage's starting directory as it was before
+// the masks were mounted.
+type commandJailWorkingDir struct {
+	path string
+	dev  uint64
+	ino  uint64
+}
+
+func captureCommandJailWorkingDir() (commandJailWorkingDir, error) {
+	path, err := unix.Getwd()
+	if err != nil || !filepath.IsAbs(path) {
+		if err == nil {
+			err = fmt.Errorf("%q is not absolute", path)
+		}
+		return commandJailWorkingDir{}, fmt.Errorf(
+			"stage=working_directory: read starting directory: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(".", &st); err != nil {
+		return commandJailWorkingDir{}, fmt.Errorf(
+			"stage=working_directory: stat starting directory: %w", err)
+	}
+	return commandJailWorkingDir{path: path, dev: st.Dev, ino: st.Ino}, nil
+}
+
+// restoreCommandJailWorkingDir re-enters the starting directory by path
+// after the masks are mounted. The old working directory still points into
+// the unmasked mount, so ".." from a directory inside a masked tree, such as
+// a shadow workspace or the private home, would walk the real tree and reach
+// every session's state. Entering it again goes through the new topology.
+// The directory must be the same one as before, otherwise setup fails.
+//
+// The other references taken before the masks cannot reach a masked tree.
+// The root is never masked, the command is executed by path after the
+// masks, and the command inherits only stdio, checked here not to be a
+// directory. Every other descriptor is close-on-exec.
+func restoreCommandJailWorkingDir(saved commandJailWorkingDir) error {
+	if err := unix.Chdir(saved.path); err != nil {
+		return fmt.Errorf(
+			"stage=working_directory: re-enter %s after masking: %w", saved.path, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(".", &st); err != nil {
+		return fmt.Errorf("stage=working_directory: stat %s after masking: %w", saved.path, err)
+	}
+	if st.Dev != saved.dev || st.Ino != saved.ino {
+		return fmt.Errorf(
+			"stage=working_directory: %s names another directory after masking", saved.path)
+	}
+	for fd := 0; fd <= 2; fd++ {
+		var fdStat unix.Stat_t
+		if err := unix.Fstat(fd, &fdStat); err != nil {
+			continue
+		}
+		if fdStat.Mode&unix.S_IFMT == unix.S_IFDIR {
+			return fmt.Errorf("stage=working_directory: stdio descriptor %d is a directory", fd)
+		}
+	}
+	return nil
 }
 
 func validateCommandJailHideTarget(target string, wantDirectory bool) error {

@@ -4,7 +4,11 @@
 # session 2's supervisor.sock cannot be reached directly or through a symlink
 # named like the allowed approval UI socket, that the unix socket policy
 # judges the resolved path, and that a supervisor refuses a jailed peer even
-# when its socket is reachable. Session 1's ordinary exec keeps working.
+# when its socket is reachable. Session 1's ordinary exec keeps working. A
+# third session in shadow mode starts inside the masked state root and must
+# not walk out of it with ".." or hard link another session's socket. A
+# /var/run alias is judged by its /run target because the per-user
+# supervisor cannot see that root owns the link.
 {
   pkgs,
   self,
@@ -48,8 +52,14 @@ let
         paths: ["/tmp/agentsh-approval-ui-*/approval-ui.sock"]
         operations: [connect]
         decision: allow
+      # /var/run links to /run. No rule names the target. The typed path
+      # would decide only if the supervisor saw root own the link.
+      - name: allow-var-run-alias
+        paths: ["/var/run/agentsh-alias/*.sock"]
+        operations: [connect]
+        decision: allow
       - name: deny-system-sockets
-        paths: ["/var/run/**", "/run/**"]
+        paths: ["/var/run/**", "/run/user/**", "/run/dbus/**"]
         operations: [connect, bind, listen, sendto]
         decision: deny
 
@@ -105,6 +115,76 @@ let
     connect("GOOD", link(work + "/ok/a.sock", "good"))
     connect("EVIL", link(work + "/secret.sock", "evil"))
     connect("DIRECT", work + "/secret.sock")
+  '';
+
+  aliasListener = pkgs.writeText "alias-listener.py" ''
+    import os
+    import socket
+
+    os.makedirs("/run/agentsh-alias", exist_ok=True)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind("/run/agentsh-alias/a.sock")
+    os.chmod("/run/agentsh-alias/a.sock", 0o666)
+    s.listen(8)
+    while True:
+        c, _ = s.accept()
+        c.close()
+  '';
+
+  aliasProbe = pkgs.writeText "alias-probe.py" ''
+    import socket
+
+    for label, path in (("ALIAS", "/var/run/agentsh-alias/a.sock"),
+                        ("TARGET", "/run/agentsh-alias/a.sock")):
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            c.connect(path)
+            print(label + "-CONNECTED")
+        except OSError as e:
+            print(label + "-REFUSED", e.errno)
+        finally:
+            c.close()
+  '';
+
+  # Runs in the shadow session, whose working directory lies inside the
+  # masked state root. Walks up with ".." and tries to hard link the other
+  # session's socket.
+  escapeProbe = pkgs.writeText "escape-probe.py" ''
+    import os
+    import sys
+
+    other_sid, other_sock = sys.argv[1], sys.argv[2]
+    print("CWD", os.getcwd())
+    os.listdir(".")
+    found = []
+    for start in (".", os.path.expanduser("~")):
+        for depth in range(1, 12):
+            rel = os.path.join(start, *([".."] * depth))
+            try:
+                names = os.listdir(rel)
+            except OSError:
+                continue
+            if other_sid in names or "supervisor.sock" in names:
+                found.append(rel)
+            if "sessions" in names:
+                try:
+                    if other_sid in os.listdir(os.path.join(rel, "sessions")):
+                        found.append(rel + "/sessions")
+                except OSError:
+                    pass
+            target = os.path.join(rel, "sessions", other_sid, "supervisor.sock")
+            try:
+                os.link(target, "hardlink.sock")
+                found.append("linked " + target)
+                os.unlink("hardlink.sock")
+            except OSError:
+                pass
+    try:
+        os.link(other_sock, "hardlink.sock")
+        found.append("linked " + other_sock)
+    except OSError as e:
+        print("ABSOLUTE-LINK-REFUSED", e.errno)
+    print("FOUND", found)
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -204,11 +284,12 @@ pkgs.testers.runNixOSTest {
         return ("cd /home/alice/work && runuser -u alice -- env " + env + " " + BASH + " -c " +
                 shlex.quote(". /etc/profile.d/agentsh-nethelper.sh; " + cmd))
 
-    def start_session():
+    def start_session(mode="direct", real_home=True):
+        home = "--runtime-home real " if real_home else ""
         rc, out = agent.execute(alice(
             f"{AG} --client-timeout 2h --api-key sk-test-key session start --detach "
-            "--policy isolation --workspace /home/alice/work --workspace-mode direct "
-            "--runtime-home real --env-inherit PATH --json") + " 2>/tmp/session-start.err")
+            f"--policy isolation --workspace /home/alice/work --workspace-mode {mode} "
+            f"{home}--env-inherit PATH --json") + " 2>/tmp/session-start.err")
         print("session start rc", rc, out, agent.succeed("cat /tmp/session-start.err"))
         assert rc == 0
         return json.loads(out)
@@ -240,6 +321,11 @@ pkgs.testers.runNixOSTest {
 
     s1 = start_session()
     s2 = start_session()
+    # Shadow mode with a private home: the working directory and HOME both
+    # lie inside the masked state root. Start it before the workspace holds
+    # any sockets.
+    s3 = start_session("shadow", real_home=False)
+    S3_DIR = s3["state_dir"]
     S1_SOCK, S2_SOCK = s1["supervisor_sock"], s2["supervisor_sock"]
     S1_DIR, S2_DIR = s1["state_dir"], s2["state_dir"]
     SID1, SID2 = s1["session_id"], s2["session_id"]
@@ -333,6 +419,42 @@ pkgs.testers.runNixOSTest {
                          f"--unix-socket {own} http://localhost/api/v1/sessions")
         assert "HTTP=403" in out, out
         agent.succeed(f"rm -f {hard} {own}")
+
+    with subtest("a shadow session cannot walk out of the masked state root"):
+        rc, out = sx(s3, f"python3 ${escapeProbe} {SID2} {S2_SOCK}")
+        assert rc == 0, out
+        cwd = re.search(r"^CWD (\S+)$", out, re.M)
+        assert cwd is not None and cwd.group(1).startswith(S3_DIR + "/"), out
+        assert "FOUND []" in out, out
+        assert "ABSOLUTE-LINK-REFUSED" in out, out
+        agent.succeed(f"test -S {S2_SOCK}")
+
+    with subtest("a /var/run alias under a per-user supervisor must name its target"):
+        # The per-user systemd manager runs the supervisor in a user namespace
+        # that does not map root (PrivateTmp implies PrivateUsers there). The
+        # root-owned /var/run link then shows as the overflow uid, which is not
+        # trusted, so the alias is denied and the event names the target.
+        agent.succeed("systemd-run --unit agentsh-alias-listener "
+                      "${pkgs.python3}/bin/python3 ${aliasListener}")
+        agent.wait_until_succeeds("test -S /run/agentsh-alias/a.sock")
+        seen = len(socket_events(s1))
+        rc, out = sx(s1, "python3 ${aliasProbe}")
+        assert rc == 0, out
+        assert "ALIAS-REFUSED 13" in out, out
+        assert "TARGET-REFUSED 13" in out, out
+        alias = "/var/run/agentsh-alias/a.sock"
+        denial = None
+        for _ in range(30):
+            for ev in socket_events(s1)[seen:]:
+                if ev.get("path") == alias:
+                    denial = ev
+            if denial is not None:
+                break
+            agent.sleep(1)
+        print("alias denial:", denial)
+        assert denial is not None, socket_events(s1)[seen:]
+        message = (denial.get("policy") or {}).get("message") or ""
+        assert "resolves to /run/agentsh-alias/a.sock" in message, denial
 
     with subtest("normal exec in session 1 still works"):
         rc, out = sx(s1, "echo still-fine")

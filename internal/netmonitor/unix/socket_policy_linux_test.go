@@ -186,6 +186,67 @@ func TestEvaluateUnixSocketMagicLinksFailClosedAfterTheGuard(t *testing.T) {
 	}
 }
 
+// TestEvaluateUnixSocketHonorsRootOwnedSystemAliases covers policies that
+// name /var/run/docker.sock where /var/run links to /run. The test cannot
+// create root-owned links, so it reports every followed link as root's.
+func TestEvaluateUnixSocketHonorsRootOwnedSystemAliases(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root-owned links are the process's own when running as root")
+	}
+	old := symlinkOwner
+	symlinkOwner = func(os.FileInfo) uint32 { return 0 }
+	t.Cleanup(func() { symlinkOwner = old })
+
+	dir := resolveTestDir(t)
+	run := filepath.Join(dir, "run")
+	denied := filepath.Join(dir, "denied")
+	listenPolicyTestSocket(t, filepath.Join(run, "docker.sock"))
+	listenPolicyTestSocket(t, filepath.Join(denied, "docker.sock"))
+	symlinkPolicyTest(t, run, filepath.Join(dir, "var-run"))
+	symlinkPolicyTest(t, denied, filepath.Join(dir, "var-denied"))
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "alias",
+		UnixRules: []policy.UnixSocketRule{
+			{
+				Name:       "allow-docker",
+				Paths:      []string{dir + "/var-*/docker.sock"},
+				Operations: []string{"connect"},
+				Decision:   "allow",
+			},
+			{
+				Name:       "deny-denied",
+				Paths:      []string{denied + "/**"},
+				Operations: []string{"connect"},
+				Decision:   "deny",
+			},
+		},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	// No rule names the target: the root-owned alias decides.
+	if got := evaluateUnixSocket(
+		engine, pid, dir+"/var-run/docker.sock", false, "connect",
+	); !got.Allowed() {
+		t.Fatalf("root-owned alias was denied: %+v", got)
+	}
+	// A rule that denies the target still wins.
+	if got := evaluateUnixSocket(
+		engine, pid, dir+"/var-denied/docker.sock", false, "connect",
+	); got.Allowed() || got.Decision.Rule != "deny-denied" {
+		t.Fatalf("alias to a denied target: %+v", got)
+	}
+	// Without root-owned links there is no alias.
+	symlinkOwner = old
+	if got := evaluateUnixSocket(
+		engine, pid, dir+"/var-run/docker.sock", false, "connect",
+	); got.Allowed() || got.Decision.Rule != defaultDenyUnixRule {
+		t.Fatalf("user-owned alias was allowed: %+v", got)
+	}
+}
+
 func TestTrustedSocketAliasNeedsRootOwnedLinksAndACleanPath(t *testing.T) {
 	pid := os.Getpid()
 	uid := uint32(os.Getuid())
@@ -193,9 +254,9 @@ func TestTrustedSocketAliasNeedsRootOwnedLinksAndACleanPath(t *testing.T) {
 	if got := trustedSocketAlias(pid, "/var/run/docker.sock", []uint32{root}); got != (uid != 0) {
 		t.Fatalf("root-owned alias trusted = %v for uid %d", got, uid)
 	}
-	if overflowUID() != uid &&
-		!trustedSocketAlias(pid, "/var/run/docker.sock", []uint32{overflowUID()}) {
-		t.Fatal("alias owned by unmapped root was not trusted")
+	// Any unmapped owner shows as the overflow uid, so it proves nothing.
+	if trustedSocketAlias(pid, "/var/run/docker.sock", []uint32{65534}) {
+		t.Fatal("alias owned by the overflow uid was trusted")
 	}
 	if trustedSocketAlias(pid, "/tmp/link.sock", []uint32{uid}) {
 		t.Fatal("alias owned by the process was trusted")
