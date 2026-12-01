@@ -51,11 +51,7 @@ func runTrustedPayloadParent(
 		argv:             launch.args,
 		env:              environment,
 	}
-	// The payload stays in this group and keeps signals blocked until just
-	// before its exec, where they get their default action. So it receives a
-	// terminal signal itself from the fork on, and the relay must stop keeping
-	// those for relayTo (see signalrelay.Starting).
-	relayStarting()
+	// forkPayload marks the start for the relay right before its fork.
 	child, err := forkPayload(config)
 	if err != nil {
 		return 127, err

@@ -22,8 +22,9 @@ import (
 const payloadSignalHelperEnv = "AGENTSH_TEST_PAYLOAD_SIGNAL_HELPER"
 
 // TestPayloadFork_SignalHelperProcess runs a payload parent the way
-// runTrustedPayloadParent does: install the relay, mark the start, fork the
-// payload, hand off, release and only then name the payload with relayTo. It
+// runTrustedPayloadParent does: install the relay, fork the payload (which
+// marks the start for the relay), hand off, release and only then name the
+// payload with relayTo. It
 // waits for the test between hand-off and release and exits with the
 // payload's status.
 func TestPayloadFork_SignalHelperProcess(t *testing.T) {
@@ -69,7 +70,6 @@ func runPayloadSignalHelper(dir string) (int, error) {
 		baseProgram: program.BPFProgram(), waitKillable: false,
 		execPath: sleepPath, argv: []string{"sleep", "30"}, env: []string{},
 	}
-	relayStarting()
 	child, err := forkPayload(config)
 	_ = childControl.Close()
 	if err != nil {
