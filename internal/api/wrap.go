@@ -520,6 +520,11 @@ func (a *App) wrapInitCore(
 	if err != nil {
 		return types.WrapInitResponse{}, http.StatusServiceUnavailable, errWrapperNotFound
 	}
+	if toolJailRequired {
+		if err := requireCommandJailWrapper(wrapperPath); err != nil {
+			return types.WrapInitResponse{}, http.StatusServiceUnavailable, err
+		}
+	}
 
 	// Resolve stub binary (optional, for redirect support)
 	stubBin := "agentsh-stub"

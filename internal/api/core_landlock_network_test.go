@@ -93,7 +93,7 @@ func TestSetupSeccompWrapperDefersCompositionUntilStartedWrapperPID(t *testing.T
 	cfg := &config.Config{}
 	cfg.Landlock.Enabled = true
 	cfg.Sandbox.UnixSockets.Enabled = &enabled
-	cfg.Sandbox.UnixSockets.WrapperBin = testNoopExecutable(t)
+	cfg.Sandbox.UnixSockets.WrapperBin = testCommandJailWrapper(t)
 	cfg.Sandbox.Network.EBPF.Required = true
 	cfg.Sandbox.Seccomp.Execve.Enabled = true
 	cfg.Sandbox.Seccomp.FileMonitor.Enabled = &enabled

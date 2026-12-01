@@ -200,6 +200,11 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		)
 		return skipMonitoring("the wrapper binary is missing")
 	}
+	if jailRequired {
+		if err := requireCommandJailWrapper(wrapperPath); err != nil {
+			return &wrapperSetupResult{wrappedReq: req, setupErr: err}
+		}
+	}
 
 	sp := createUnixSocketPair()
 	if sp == nil {

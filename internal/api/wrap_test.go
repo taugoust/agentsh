@@ -400,7 +400,7 @@ func TestWrapInit_UnixSocketsDisabledButEBPFRequiresWrapper(t *testing.T) {
 	disabled := false
 	cfg := &config.Config{}
 	cfg.Sandbox.UnixSockets.Enabled = &disabled
-	cfg.Sandbox.UnixSockets.WrapperBin = testNoopExecutable(t)
+	cfg.Sandbox.UnixSockets.WrapperBin = testCommandJailWrapper(t)
 	cfg.Sandbox.Network.EBPF.Required = true
 	app, mgr := newTestAppForWrap(t, cfg)
 
@@ -1198,7 +1198,7 @@ func TestWrapInit_ForcesNotifyHandoffWhenEBPFRequiresPreAckCgroup(t *testing.T) 
 	disabled := false
 	cfg := &config.Config{}
 	cfg.Sandbox.UnixSockets.Enabled = &disabled
-	cfg.Sandbox.UnixSockets.WrapperBin = testNoopExecutable(t)
+	cfg.Sandbox.UnixSockets.WrapperBin = testCommandJailWrapper(t)
 	cfg.Sandbox.Cgroups.Enabled = true
 	cfg.Sandbox.Network.EBPF.Required = true
 	app, mgr := newTestAppForWrap(t, cfg)
