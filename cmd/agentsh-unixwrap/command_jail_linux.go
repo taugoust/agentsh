@@ -446,11 +446,7 @@ func installCommandJailRemainingMounts(
 		hiddenRoots = append(hiddenRoots, mount.Path)
 	}
 
-	hideTrees := append([]HiddenDirectoryTree(nil), cfg.HideDirectoryTrees...)
-	sort.Slice(
-		hideTrees,
-		func(i, j int) bool { return len(hideTrees[i].Path) < len(hideTrees[j].Path) },
-	)
+	hideTrees := commandJailTreesToMask(cfg.HideDirectoryTrees)
 	for _, tree := range hideTrees {
 		if pathCoveredByRoot(tree.Path, hiddenRoots) {
 			continue
@@ -483,6 +479,26 @@ func installCommandJailRemainingMounts(
 		}
 	}
 	return nil
+}
+
+// commandJailTreesToMask orders hidden trees shallow first and drops a tree
+// that an earlier tree already hides: once the outer tree is masked the inner
+// path is gone, so pinning it would fail every strict command. A tree below a
+// directory the outer tree preserves is still visible and is kept.
+func commandJailTreesToMask(trees []HiddenDirectoryTree) []HiddenDirectoryTree {
+	sorted := append([]HiddenDirectoryTree(nil), trees...)
+	sort.SliceStable(
+		sorted,
+		func(i, j int) bool { return len(sorted[i].Path) < len(sorted[j].Path) },
+	)
+	result := sorted[:0]
+	for _, tree := range sorted {
+		if pathHiddenByDirectoryTrees(tree.Path, result) {
+			continue
+		}
+		result = append(result, tree)
+	}
+	return result
 }
 
 func pathHiddenByDirectoryTrees(path string, trees []HiddenDirectoryTree) bool {

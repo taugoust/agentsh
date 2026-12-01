@@ -599,6 +599,7 @@ func buildCommandJailConfig(
 			PreserveDirectories: cleanPreservedDirectories(stateDir, preserve),
 		})
 	}
+	jail.HideDirectoryTrees = mergeNestedHiddenTrees(jail.HideDirectoryTrees)
 	jail.HideDirectories = filterPathsOutsideHiddenTrees(
 		cleanUniqueAbsolutePaths(jail.HideDirectories),
 		jail.HideDirectoryTrees,
@@ -664,6 +665,45 @@ func nethelperRuntimeRootTree(
 func existingPlainDirectory(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+}
+
+// mergeNestedHiddenTrees folds a tree that an outer tree already hides into
+// that outer tree. Masking the outer tree first removes the inner tree's path
+// from view, so the wrapper could not pin it; the inner tree's preserved
+// directories are kept by preserving them in the outer tree instead. A tree
+// below a directory the outer tree preserves stays visible and is kept.
+func mergeNestedHiddenTrees(trees []commandJailDirectoryTree) []commandJailDirectoryTree {
+	sorted := append([]commandJailDirectoryTree(nil), trees...)
+	sort.SliceStable(
+		sorted,
+		func(i, j int) bool { return len(sorted[i].Path) < len(sorted[j].Path) },
+	)
+	var result []commandJailDirectoryTree
+	for _, tree := range sorted {
+		tree.Path = filepath.Clean(tree.Path)
+		merged := false
+		for i := range result {
+			if tree.Path != result[i].Path && !pathWithinRoot(tree.Path, result[i].Path) {
+				continue
+			}
+			if len(filterPathsOutsideHiddenTrees([]string{tree.Path}, result[i:i+1])) != 0 {
+				continue // below a preserved directory of the outer tree
+			}
+			result[i].PreserveDirectories = cleanPreservedDirectories(
+				result[i].Path,
+				append(
+					append([]string(nil), result[i].PreserveDirectories...),
+					tree.PreserveDirectories...,
+				),
+			)
+			merged = true
+			break
+		}
+		if !merged {
+			result = append(result, tree)
+		}
+	}
+	return result
 }
 
 func filterPathsOutsideHiddenTrees(paths []string, trees []commandJailDirectoryTree) []string {

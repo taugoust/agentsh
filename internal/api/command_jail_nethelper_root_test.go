@@ -160,3 +160,42 @@ func TestCommandJailHidesEphemeralRootForReboundPersistentHelper(t *testing.T) {
 		}
 	}
 }
+
+// When the detached state directory contains the ephemeral nethelper root,
+// the nested tree is folded into the state tree: masking the state tree first
+// would leave the wrapper nothing to pin, failing every strict command, and
+// the nested tree's preserved composition runtime must stay reachable.
+func TestCommandJailFoldsNestedHiddenTrees(t *testing.T) {
+	stateDir := filepath.Join(string(filepath.Separator), "run", "agentsh")
+	lease := "lease-22222222-2222-4222-8222-222222222222"
+	uidRoot := filepath.Join(stateDir, "nethelper", strconv.Itoa(os.Getuid()))
+	socket := filepath.Join(uidRoot, lease, "nethelper.sock")
+	composition := filepath.Join(uidRoot, lease, "composition")
+
+	jail := buildCommandJailConfig(
+		&config.Config{}, nil, stateDir, socket, "", "", "", composition,
+	)
+	if len(jail.HideDirectoryTrees) != 1 || jail.HideDirectoryTrees[0].Path != stateDir {
+		t.Fatalf("hidden trees = %+v, want only %s", jail.HideDirectoryTrees, stateDir)
+	}
+	tree := jail.HideDirectoryTrees[0]
+	if pathHiddenByCommandJailTree(composition, tree) {
+		t.Fatalf("the composition runtime of the folded tree is hidden: %+v", tree)
+	}
+	if !pathHiddenByCommandJailTree(filepath.Join(uidRoot, "lease-next", "instance-credential"),
+		tree) {
+		t.Fatalf("a future lease is reachable: %+v", tree)
+	}
+
+	// A tree below a directory the outer tree preserves stays visible, so it
+	// is kept and masked on its own.
+	workspace := filepath.Join(stateDir, "workspace")
+	nested := filepath.Join(workspace, "controls")
+	merged := mergeNestedHiddenTrees([]commandJailDirectoryTree{
+		{Path: nested},
+		{Path: stateDir, PreserveDirectories: []string{workspace}},
+	})
+	if len(merged) != 2 || merged[0].Path != stateDir || merged[1].Path != nested {
+		t.Fatalf("trees below a preserved directory = %+v", merged)
+	}
+}
