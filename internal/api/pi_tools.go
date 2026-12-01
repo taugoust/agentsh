@@ -1380,6 +1380,9 @@ func (a *App) enforceToolPathPolicy(
 type pathApproval struct {
 	path     string
 	decision policy.Decision
+	// scope and scopeOptions are the approval scope, once known.
+	scope        approvals.Scope
+	scopeOptions []map[string]any
 }
 
 // enforceFilePolicyPaths checks file policy for paths that all name target,
@@ -1426,8 +1429,51 @@ func (a *App) enforceFilePolicyPaths(
 		}
 		pending = append(pending, pathApproval{path: path, decision: dec})
 	}
+	if len(pending) == 0 {
+		return http.StatusOK, nil
+	}
+	if a.approvals == nil {
+		return http.StatusForbidden, errors.New(
+			"operation requires approval but approvals are not enabled",
+		)
+	}
+	// Stored decisions answer first, for every path, so that a stored deny
+	// refuses the read and ends a presented lease.
+	var ask []pathApproval
+	var needed []readLeaseRule
 	for _, approval := range pending {
-		if code, err := a.approveToolFilePath(
+		path, rule := approval.path, approval.decision.Rule
+		scope, ok, scopeOptions := fileApprovalScopeOptions(operation, path, rule)
+		if !ok {
+			return http.StatusForbidden, errors.New(
+				"operation requires approval but no valid approval scope exists",
+			)
+		}
+		if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok {
+			if !cached.Approved {
+				readLeaseStoredDeny(ctx)
+				return http.StatusForbidden, errors.New("operation denied by scoped approval")
+			}
+			noteReadLeaseApproval(ctx, readLeaseApproval{
+				id: "scoped:" + scope.Key, path: path, rule: rule,
+			})
+			continue
+		}
+		approval.scope, approval.scopeOptions = scope, scopeOptions
+		ask = append(ask, approval)
+		needed = append(needed, readLeaseRule{path: path, rule: rule})
+	}
+	// A presented lease replaces the remaining approvals only if it covers
+	// every one of them. Otherwise it ends and each path is approved again,
+	// so that a new lease covers all of them.
+	if covered, err := readLeaseCoversApprovals(ctx, operation, needed); covered || err != nil {
+		if err != nil {
+			return http.StatusForbidden, err
+		}
+		return http.StatusOK, nil
+	}
+	for _, approval := range ask {
+		if code, err := a.requestToolFileApproval(
 			ctx, s, operation, approval, paths[0], target, actor,
 		); err != nil {
 			return code, err
@@ -1436,9 +1482,8 @@ func (a *App) enforceFilePolicyPaths(
 	return http.StatusOK, nil
 }
 
-// approveToolFilePath checks the approval cache for one path and otherwise
-// asks for approval of it.
-func (a *App) approveToolFilePath(
+// requestToolFileApproval asks for approval of one path.
+func (a *App) requestToolFileApproval(
 	ctx context.Context,
 	s *session.Session,
 	operation string,
@@ -1446,36 +1491,8 @@ func (a *App) approveToolFilePath(
 	requested, target string,
 	actor piToolActor,
 ) (int, error) {
-	if a.approvals == nil {
-		return http.StatusForbidden, errors.New(
-			"operation requires approval but approvals are not enabled",
-		)
-	}
 	path, rule := approval.path, approval.decision.Rule
-	scope, ok, scopeOptions := fileApprovalScopeOptions(operation, path, rule)
-	if !ok {
-		return http.StatusForbidden, errors.New(
-			"operation requires approval but no valid approval scope exists",
-		)
-	}
-	if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok {
-		if cached.Approved {
-			noteReadLeaseApproval(ctx, readLeaseApproval{
-				id: "scoped:" + scope.Key, path: path, rule: rule,
-			})
-			return http.StatusOK, nil
-		}
-		readLeaseStoredDeny(ctx)
-		return http.StatusForbidden, errors.New("operation denied by scoped approval")
-	}
-	// A stored decision is checked first so that a later deny ends a lease.
-	// A lease covers this path under this rule only.
-	if covered, err := readLeaseCoversApproval(ctx, operation, path, rule); covered || err != nil {
-		if err != nil {
-			return http.StatusForbidden, err
-		}
-		return http.StatusOK, nil
-	}
+	scope, scopeOptions := approval.scope, approval.scopeOptions
 	fields := map[string]any{"path": path, "operation": operation}
 	if requested != path {
 		fields["requested_path"] = requested
