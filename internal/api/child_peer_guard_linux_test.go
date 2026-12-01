@@ -663,3 +663,99 @@ func TestChildExecutionCapability_PeerGuardOverUnixSocket(t *testing.T) {
 		t.Fatalf("parent over the socket = %d", resp.StatusCode)
 	}
 }
+
+// hideProcesses makes the guard's /proc reads fail for pids, like hidepid or
+// another user's process would.
+func hideProcesses(t *testing.T, pids ...int) {
+	t.Helper()
+	hidden := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		hidden[pid] = true
+	}
+	previous := readProcessStat
+	readProcessStat = func(pid int) (processStat, bool) {
+		if hidden[pid] {
+			return processStat{}, false
+		}
+		return previous(pid)
+	}
+	t.Cleanup(func() { readProcessStat = previous })
+}
+
+func parentOf(t *testing.T, pid int) int {
+	t.Helper()
+	stat, ok := readProcessStatFile(pid)
+	if !ok {
+		t.Fatalf("read process %d", pid)
+	}
+	return stat.ppid
+}
+
+func TestChildExecutionCapability_PeerGuardRefusesHiddenAncestorBelowChild(t *testing.T) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	pidFile := filepath.Join(t.TempDir(), "caller")
+	// The child shares the test's process group, so the caller is found only
+	// through its PPID chain: caller -> intermediate shell -> child.
+	child := startPeerProcess(
+		t, "sh -c 'sleep 30 & echo $! > "+pidFile+"; wait' & wait", false,
+	)
+	activeChildCapabilityForPeer(
+		t, app, sess.ID, "subagent-a", child, getProcessGroupID(child), 1,
+	)
+	caller := readPeerPIDFile(t, pidFile)
+	intermediate := parentOf(t, caller)
+	if intermediate == child {
+		t.Fatal("caller has no intermediate process")
+	}
+	listSessions := func() *httptest.ResponseRecorder {
+		return serveChildPeer(handler, childPeerRequest(
+			http.MethodGet, "/api/v1/sessions", caller, "", "",
+		))
+	}
+	requireToolCode(t, "visible descendant", listSessions(), http.StatusForbidden,
+		toolErrorChildParentOnly)
+
+	// Hidden, the intermediate process could stand between the caller and
+	// any child, so the caller is refused rather than taken for the parent.
+	hideProcesses(t, intermediate)
+	requireToolCode(t, "descendant behind a hidden process", listSessions(),
+		http.StatusForbidden, toolErrorChildCapabilityInvalid)
+}
+
+func TestChildExecutionCapability_PeerGuardAllowsParentWithHiddenAncestors(t *testing.T) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	dir := t.TempDir()
+	startUnrelated := func(name string) int {
+		pidFile := filepath.Join(dir, name)
+		startPeerProcess(t, "sleep 30 & echo $! > "+pidFile+"; wait", true)
+		return readPeerPIDFile(t, pidFile)
+	}
+	older := startUnrelated("older")
+	// Process start times have clock-tick resolution.
+	time.Sleep(50 * time.Millisecond)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	time.Sleep(50 * time.Millisecond)
+	newer := startUnrelated("newer")
+	listSessions := func(peer int) *httptest.ResponseRecorder {
+		return serveChildPeer(handler, childPeerRequest(
+			http.MethodGet, "/api/v1/sessions", peer, "", "",
+		))
+	}
+
+	// The parent's hidden ancestor (sshd, login, sudo) is also the
+	// supervisor's, so it cannot hide a child.
+	hideProcesses(t, os.Getppid(), parentOf(t, older), parentOf(t, newer))
+	if recorder := listSessions(os.Getpid()); recorder.Code != http.StatusOK {
+		t.Fatalf("parent with a hidden ancestor = %d %s", recorder.Code,
+			recorder.Body.String())
+	}
+	// Below a hidden process, a caller older than every child is not a
+	// child's descendant. A newer one might be and is refused.
+	if recorder := listSessions(older); recorder.Code != http.StatusOK {
+		t.Fatalf("older caller below a hidden process = %d %s", recorder.Code,
+			recorder.Body.String())
+	}
+	requireToolCode(t, "newer caller below a hidden process", listSessions(newer),
+		http.StatusForbidden, toolErrorChildCapabilityInvalid)
+}

@@ -30,61 +30,78 @@ func readProcessLineage(pid, maxAncestors int) (processLineage, bool) {
 }
 
 // walkProcessLineage walks the PPID chain once. complete is false when an
-// ancestor exited during the walk, so the chain must be read again.
+// ancestor exited during the walk, so the chain must be read again. An
+// ancestor that exists but cannot be read ends the walk and is recorded in
+// lineage.hidden.
 func walkProcessLineage(pid, maxAncestors int) (processLineage, bool, bool) {
-	ppid, pgid, ok := readProcessParentAndGroup(pid)
+	stat, ok := readProcessStat(pid)
 	if !ok {
 		return processLineage{}, false, false
 	}
-	lineage := processLineage{pgid: pgid}
-	child := pid
+	lineage := processLineage{pgid: stat.pgid}
+	child, childStart, ppid := pid, stat.start, stat.ppid
 	for len(lineage.ancestors) < maxAncestors && ppid > 0 {
 		lineage.ancestors = append(lineage.ancestors, ppid)
 		if ppid == 1 {
 			break
 		}
-		next, _, ok := readProcessParentAndGroup(ppid)
+		next, ok := readProcessStat(ppid)
 		if !ok {
 			// A reaped ancestor has already handed its children to a new
 			// parent. An unchanged link means the ancestor is only hidden
-			// from this supervisor (another user's process under hidepid).
-			again, _, stillReadable := readProcessParentAndGroup(child)
-			if !stillReadable || again != ppid {
+			// from this supervisor (hidepid, or another user's process).
+			again, stillReadable := readProcessStat(child)
+			if !stillReadable || again.ppid != ppid {
 				return lineage, false, true
 			}
+			lineage.hidden = ppid
+			lineage.hiddenChildStart = childStart
 			break
 		}
-		child, ppid = ppid, next
+		child, childStart, ppid = ppid, next.start, next.ppid
 	}
 	return lineage, true, true
 }
 
-func readProcessParentAndGroup(pid int) (ppid, pgid int, ok bool) {
+type processStat struct {
+	ppid  int
+	pgid  int
+	start uint64
+}
+
+// readProcessStat reads /proc/<pid>/stat. Tests replace it to hide processes.
+var readProcessStat = readProcessStatFile
+
+func readProcessStatFile(pid int) (processStat, bool) {
 	if pid <= 0 {
-		return 0, 0, false
+		return processStat{}, false
 	}
 	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return 0, 0, false
+		return processStat{}, false
 	}
 	// The command name may contain spaces and parentheses, so fields are
 	// counted from the last closing parenthesis. The suffix starts at field 3
-	// (state), then ppid and pgrp.
+	// (state), then ppid (4), pgrp (5) and later starttime (22).
 	end := strings.LastIndexByte(string(data), ')')
 	if end < 0 || end+2 >= len(data) {
-		return 0, 0, false
+		return processStat{}, false
 	}
 	fields := strings.Fields(string(data[end+2:]))
-	if len(fields) < 3 {
-		return 0, 0, false
+	if len(fields) <= 19 {
+		return processStat{}, false
 	}
-	ppid, err = strconv.Atoi(fields[1])
+	ppid, err := strconv.Atoi(fields[1])
 	if err != nil {
-		return 0, 0, false
+		return processStat{}, false
 	}
-	pgid, err = strconv.Atoi(fields[2])
+	pgid, err := strconv.Atoi(fields[2])
 	if err != nil {
-		return 0, 0, false
+		return processStat{}, false
 	}
-	return ppid, pgid, true
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return processStat{}, false
+	}
+	return processStat{ppid: ppid, pgid: pgid, start: start}, true
 }

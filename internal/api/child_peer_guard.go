@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,10 +31,25 @@ import (
 //
 // The guard fails closed. While any child record exists, a peer whose /proc
 // entry cannot be read (it exited after connecting, or it is hidden) is
-// refused. A peer below this supervisor that calls while a child is still being
-// bound to its PID waits for the binding, and gets 503 if it does not arrive.
-// The parent Pi is not a descendant of the supervisor (it starts the detached
-// supervisor, not the other way round), so it never waits.
+// refused. So is a peer with an unreadable ancestor (hidepid, or another
+// user's process such as sudo) that could hide a child above it. Such an
+// ancestor X, reached from the readable process Y just below it, cannot hide
+// a child when
+//   - X is an ancestor of this supervisor. Every child is below the
+//     supervisor, so no child is X or above it.
+//   - Y started before every child's process. A descendant is always
+//     created after its ancestor, and reparenting only moves a process to an
+//     older ancestor (a subreaper or init), so Y and everything above it,
+//     X included, predate every child and are not below one.
+// PID 1 ends the walk without being read. While a child is still being bound
+// to its PID its start time is unknown, so such a peer waits for the binding.
+// The parent Pi passes: its ancestors are older than every child it spawned,
+// and root-owned ones such as sshd or login sit above the shell it runs in.
+//
+// A peer below this supervisor that calls while a child is still being bound
+// to its PID waits for the binding, and gets 503 if it does not arrive. The
+// parent Pi is not a descendant of the supervisor (it starts the detached
+// supervisor, not the other way round), so it does not wait for that.
 //
 // Known gaps: a descendant that leaves the child's group (setsid or setpgid)
 // and is then reparented away from it (double fork) keeps no kernel link to the
@@ -84,6 +100,8 @@ type childPeerCandidate struct {
 	startIdentity string
 	bootID        string
 	stable        bool
+	// start is the recorded process start in clock ticks since boot.
+	start uint64
 }
 
 // processLineage is what the kernel reports about a peer's process tree.
@@ -91,6 +109,11 @@ type processLineage struct {
 	pgid int
 	// ancestors lists PPIDs, the direct parent first.
 	ancestors []int
+	// hidden is an ancestor that exists but cannot be read, which ended the
+	// walk. It is the last entry of ancestors.
+	hidden int
+	// hiddenChildStart is the start time of the process just below hidden.
+	hiddenChildStart uint64
 }
 
 type childPeerAccess uint8
@@ -344,8 +367,45 @@ func (a *App) childPeerMatches(ctx context.Context, peerPID int) ([]childPeerIde
 			}
 			continue
 		}
-		return matchChildPeer(candidates, peerPID, lineage), nil
+		matches := matchChildPeer(candidates, peerPID, lineage)
+		if len(matches) > 0 || lineage.hidden == 0 || isSupervisorAncestor(lineage.hidden) {
+			return matches, nil
+		}
+		// The hidden ancestor may hide a child unless the process below it
+		// predates every child. A pending child's start is not known yet.
+		if len(pending) > 0 {
+			if err := waitChildCapabilitiesReady(ctx, pending, deadline); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if startedBeforeEveryChild(lineage.hiddenChildStart, candidates) {
+			return nil, nil
+		}
+		return nil, errChildPeerUnidentified
 	}
+}
+
+// isSupervisorAncestor reports whether pid is in this supervisor's own PPID
+// chain, including an ancestor that is hidden from it.
+func isSupervisorAncestor(pid int) bool {
+	own, ok := readProcessLineage(os.Getpid(), childPeerMaxAncestors)
+	return ok && slices.Contains(own.ancestors, pid)
+}
+
+// startedBeforeEveryChild reports whether a process that started at start
+// (clock ticks since boot) is older than every child's process. Equal ticks
+// do not count as older.
+func startedBeforeEveryChild(start uint64, candidates []childPeerCandidate) bool {
+	if start == 0 {
+		return false
+	}
+	for _, candidate := range candidates {
+		if !candidate.stable || candidate.start == 0 || start >= candidate.start {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) childPeerCandidates() ([]childPeerCandidate, []chan struct{}) {
@@ -360,11 +420,12 @@ func (a *App) childPeerCandidates() ([]childPeerCandidate, []chan struct{}) {
 		case !record.active:
 			pending = append(pending, record.ready)
 		default:
+			start, _ := strconv.ParseUint(record.processStartIdentity, 10, 64)
 			candidates = append(candidates, childPeerCandidate{
 				digest: digest, sessionID: record.sessionID,
 				pid: record.pid, pgid: record.pgid,
 				startIdentity: record.processStartIdentity, bootID: record.bootID,
-				stable: record.stableProcessIdentity,
+				stable: record.stableProcessIdentity, start: start,
 			})
 		}
 	}
