@@ -77,6 +77,31 @@ func TestPathHiddenByDirectoryTreesPreservesOnlyExplicitRuntimeSubtrees(t *testi
 	}
 }
 
+// A tree that an earlier tree already hides is skipped: once the outer tree is
+// masked, pinning the inner path fails and every strict command with it. A
+// tree below a directory the outer tree preserves is still masked.
+func TestCommandJailTreesToMaskSkipsNestedHiddenTrees(t *testing.T) {
+	state := filepath.Join(string(filepath.Separator), "run", "agentsh")
+	workspace := filepath.Join(state, "workspace")
+	nethelperRoot := filepath.Join(state, "nethelper", "1000")
+	belowPreserved := filepath.Join(workspace, "controls")
+	other := filepath.Join(string(filepath.Separator), "var", "lib", "agentsh")
+	got := commandJailTreesToMask([]HiddenDirectoryTree{
+		{Path: nethelperRoot},
+		{Path: belowPreserved},
+		{Path: other},
+		{Path: state, PreserveDirectories: []string{workspace}},
+	})
+	var paths []string
+	for _, tree := range got {
+		paths = append(paths, tree.Path)
+	}
+	want := []string{state, other, belowPreserved}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("trees to mask = %v, want %v", paths, want)
+	}
+}
+
 func TestScrubCommandJailEnvRemovesHelperRuntimeControls(t *testing.T) {
 	got := scrubCommandJailEnv([]string{
 		"PATH=/bin",
