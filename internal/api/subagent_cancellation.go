@@ -13,6 +13,9 @@ import (
 
 type subagentCancellationEntry struct {
 	cancel context.CancelCauseFunc
+	// ownerLane is the child lane that made the spawn request, or empty for
+	// the parent.
+	ownerLane string
 }
 
 type cancelSubagentRequest struct {
@@ -58,6 +61,7 @@ func (a *App) subagentLifecycleContext() context.Context {
 func (a *App) registerSubagentCancellation(
 	sessionID, requestID string,
 	cancel context.CancelCauseFunc,
+	ownerLane string,
 ) error {
 	if a == nil || cancel == nil {
 		return errors.New("subagent cancellation registry is unavailable")
@@ -71,7 +75,7 @@ func (a *App) registerSubagentCancellation(
 	if _, exists := a.subagentCancellations[key]; exists {
 		return fmt.Errorf("subagent request %s is already active", requestID)
 	}
-	a.subagentCancellations[key] = subagentCancellationEntry{cancel: cancel}
+	a.subagentCancellations[key] = subagentCancellationEntry{cancel: cancel, ownerLane: ownerLane}
 	return nil
 }
 
@@ -84,7 +88,13 @@ func (a *App) unregisterSubagentCancellation(sessionID, requestID string) {
 	a.subagentCancellationMu.Unlock()
 }
 
-func (a *App) cancelRegisteredSubagent(sessionID, requestID string, cause error) bool {
+// cancelRegisteredSubagent cancels an active spawn request. The parent
+// (caller nil) cancels any request. A child cancels only its own lane's.
+func (a *App) cancelRegisteredSubagent(
+	sessionID, requestID string,
+	cause error,
+	caller *childCapabilityClaim,
+) bool {
 	if a == nil {
 		return false
 	}
@@ -92,6 +102,9 @@ func (a *App) cancelRegisteredSubagent(sessionID, requestID string, cause error)
 	entry, ok := a.subagentCancellations[subagentCancellationKey(sessionID, requestID)]
 	a.subagentCancellationMu.Unlock()
 	if !ok || entry.cancel == nil {
+		return false
+	}
+	if caller != nil && entry.ownerLane != caller.laneID {
 		return false
 	}
 	entry.cancel(cause)
@@ -167,7 +180,19 @@ func (a *App) cancelSubagentTool(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
-	if !a.cancelRegisteredSubagent(sessionID, requestID, cause) {
+	caller, err := a.authenticateChildCapability(r.Context(), r, sessionID)
+	if err != nil {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorChildCapabilityInvalid,
+			"child capability is invalid",
+			"",
+			err,
+		)
+		return
+	}
+	if !a.cancelRegisteredSubagent(sessionID, requestID, cause, caller) {
 		writeToolError(w, http.StatusConflict, "subagent request is not active")
 		return
 	}

@@ -394,10 +394,9 @@ type execCancellationEntry struct {
 }
 
 // controllableBy reports whether a caller may cancel or signal the request. A
-// child (claim non-nil) controls only requests of its own lane. A caller
-// without a child capability acts for the parent and controls every request:
-// child Pi processes send their capability only on exec_bash itself, so their
-// own cancel requests arrive without it.
+// child (claim non-nil) controls only requests of its own lane. The parent
+// (claim nil) controls every request. A child Pi that leaves out its header is
+// still named by the child peer guard, so it never gets the parent's reach.
 func (e *execCancellationEntry) controllableBy(claim *childCapabilityClaim) bool {
 	if claim == nil {
 		return true

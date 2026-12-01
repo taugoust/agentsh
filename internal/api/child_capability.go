@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
 	"github.com/agentsh/agentsh/internal/session"
@@ -21,6 +22,11 @@ const (
 	childCapabilityHeader = "X-AgentSH-Child-Capability"
 	childCapabilityEnv    = "AGENTSH_CHILD_CAPABILITY"
 	childCapabilityBytes  = 32
+
+	// childCapabilityRevokedRetention keeps a revoked record long enough to
+	// report late requests as revoked. After that it is pruned, so the child
+	// peer guard does not scan it on every request.
+	childCapabilityRevokedRetention = 5 * time.Minute
 )
 
 var (
@@ -36,11 +42,14 @@ type childCapabilityRecord struct {
 	sessionID  string
 	sessionRef *session.Session
 	subagentID string
+	// depth is the child's subagent depth. Its own spawns start there.
+	depth int
 
-	active  bool
-	revoked bool
-	pid     int
-	pgid    int
+	active    bool
+	revoked   bool
+	revokedAt time.Time
+	pid       int
+	pgid      int
 
 	processStartIdentity  string
 	bootID                string
@@ -70,6 +79,7 @@ type childCapabilityClaim struct {
 	sessionID   string
 	sessionRef  *session.Session
 	laneID      string
+	depth       int
 	peerPID     int
 	peerPGID    int
 	peerBinding childCapabilityPeerBinding
@@ -110,11 +120,15 @@ func parseChildCapabilityToken(token string) ([32]byte, error) {
 	return sha256.Sum256([]byte(token)), nil
 }
 
-func (a *App) mintChildCapability(sessionID, subagentID string) (*childCapabilityHandle, error) {
+func (a *App) mintChildCapability(
+	sessionID, subagentID string,
+	depth int,
+) (*childCapabilityHandle, error) {
 	if a == nil || a.sessions == nil || strings.TrimSpace(sessionID) == "" ||
 		strings.TrimSpace(subagentID) == "" {
 		return nil, errChildCapabilityInvalid
 	}
+	depth = max(depth, 0)
 	sessionRef, ok := a.sessions.Get(sessionID)
 	if !ok || sessionRef == nil {
 		return nil, errChildCapabilityInvalid
@@ -126,12 +140,13 @@ func (a *App) mintChildCapability(sessionID, subagentID string) (*childCapabilit
 	lifecycle, cancel := context.WithCancelCause(context.Background())
 	record := &childCapabilityRecord{
 		digest: digest, sessionID: sessionID, sessionRef: sessionRef, subagentID: subagentID,
-		ready: make(chan struct{}), lifecycle: lifecycle, cancel: cancel,
+		depth: depth, ready: make(chan struct{}), lifecycle: lifecycle, cancel: cancel,
 	}
 	a.childCapabilityMu.Lock()
 	if a.childCapabilities == nil {
 		a.childCapabilities = make(map[[32]byte]*childCapabilityRecord)
 	}
+	a.pruneRevokedChildCapabilitiesLocked(time.Now())
 	if _, exists := a.childCapabilities[digest]; exists {
 		a.childCapabilityMu.Unlock()
 		cancel(errChildCapabilityInvalid)
@@ -209,11 +224,23 @@ func (a *App) revokeChildCapabilityDigest(digest [32]byte, cause error) {
 		return
 	}
 	record.revoked = true
+	record.revokedAt = time.Now()
 	record.active = false
 	closeChildCapabilityReady(record)
 	cancel := record.cancel
 	a.childCapabilityMu.Unlock()
 	cancel(cause)
+}
+
+// pruneRevokedChildCapabilitiesLocked drops records revoked longer than the
+// retention. The caller holds childCapabilityMu.
+func (a *App) pruneRevokedChildCapabilitiesLocked(now time.Time) {
+	for digest, record := range a.childCapabilities {
+		if record != nil && record.revoked &&
+			now.Sub(record.revokedAt) > childCapabilityRevokedRetention {
+			delete(a.childCapabilities, digest)
+		}
+	}
 }
 
 func (a *App) revokeChildCapabilitiesForSession(sessionID string, cause error) {
@@ -285,6 +312,9 @@ func unixHTTPPeerFromRequest(r *http.Request) unixHTTPPeer {
 	return peer
 }
 
+// authenticateChildCapability returns the child a request acts for, or nil for
+// the parent. The child is named by the capability header or, without one, by
+// the child peer guard from the calling process.
 func (a *App) authenticateChildCapability(
 	ctx context.Context,
 	r *http.Request,
@@ -293,16 +323,24 @@ func (a *App) authenticateChildCapability(
 	if r == nil {
 		return nil, nil
 	}
+	var digest [32]byte
 	token := strings.TrimSpace(r.Header.Get(childCapabilityHeader))
-	if token == "" {
+	identity, peerDerived := childPeerIdentityFromRequest(r)
+	switch {
+	case token != "":
+		if !isUnixSocketRequest(r) {
+			return nil, errChildCapabilityInvalid
+		}
+		parsed, err := parseChildCapabilityToken(token)
+		if err != nil {
+			return nil, err
+		}
+		digest = parsed
+		peerDerived = false
+	case peerDerived:
+		digest = identity.digest
+	default:
 		return nil, nil
-	}
-	if !isUnixSocketRequest(r) {
-		return nil, errChildCapabilityInvalid
-	}
-	digest, err := parseChildCapabilityToken(token)
-	if err != nil {
-		return nil, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -343,6 +381,7 @@ func (a *App) authenticateChildCapability(
 		bootID := record.bootID
 		stableIdentity := record.stableProcessIdentity
 		laneID := record.subagentID
+		depth := record.depth
 		lifecycle := record.lifecycle
 		a.childCapabilityMu.Unlock()
 
@@ -351,7 +390,10 @@ func (a *App) authenticateChildCapability(
 			return nil, errChildCapabilityRevoked
 		}
 		peer := unixHTTPPeerFromRequest(r)
-		if peer.Supported && peer.PID != pid {
+		// A header binds to the exact child PID. A descendant named by the
+		// guard is attributed to the child's lane but stays unbound, so it
+		// never gets shared execution.
+		if !peerDerived && peer.Supported && peer.PID != pid {
 			return nil, errChildCapabilityInvalid
 		}
 		return &childCapabilityClaim{
@@ -360,6 +402,7 @@ func (a *App) authenticateChildCapability(
 			sessionID:  sessionID,
 			sessionRef: currentSession,
 			laneID:     laneID,
+			depth:      depth,
 			peerPID:    peer.PID,
 			peerBound:  peer.Supported && peer.PID == pid,
 			stablePID:  stableIdentity,
@@ -405,6 +448,7 @@ func (a *App) authenticateChildCapabilityProcessGroup(
 	bootID := record.bootID
 	stableIdentity := record.stableProcessIdentity
 	laneID := record.subagentID
+	depth := record.depth
 	lifecycle := record.lifecycle
 	a.childCapabilityMu.Unlock()
 	if !stableIdentity || !detached.ProcessIdentityMatches(pid, startIdentity, bootID) ||
@@ -413,7 +457,7 @@ func (a *App) authenticateChildCapabilityProcessGroup(
 	}
 	return &childCapabilityClaim{
 		app: a, digest: digest, sessionID: sessionID, sessionRef: currentSession, laneID: laneID,
-		peerPID: peer.PID, peerPGID: pgid, peerBinding: childCapabilityProcessGroup,
+		depth: depth, peerPID: peer.PID, peerPGID: pgid, peerBinding: childCapabilityProcessGroup,
 		peerBound: true, stablePID: true, lifecycle: lifecycle,
 	}, nil
 }

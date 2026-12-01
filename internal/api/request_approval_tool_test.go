@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -63,7 +65,14 @@ func (tt *requestApprovalTest) doCtx(
 		encoded, _ := json.Marshal(value)
 		reader = bytes.NewReader(encoded)
 	}
-	ctx = context.WithValue(ctx, ctxKeyUnixPeer, unixHTTPPeer{PID: os.Getpid(), Supported: true})
+	// A caller that set no peer is the parent Pi, played by the test process.
+	if _, ok := ctx.Value(ctxKeyUnixPeer).(unixHTTPPeer); !ok {
+		ctx = context.WithValue(
+			ctx,
+			ctxKeyUnixPeer,
+			unixHTTPPeer{PID: os.Getpid(), Supported: true},
+		)
+	}
 	req := httptest.NewRequest(method, path, reader).WithContext(ctx)
 	for key, value := range header {
 		req.Header.Set(key, value)
@@ -294,19 +303,43 @@ func TestRequestApprovalTool_StoredDecisionsDoNotApply(t *testing.T) {
 func TestRequestApprovalTool_ChildCapabilityUsesChildLane(t *testing.T) {
 	app, sess, handler := newChildLaneTest(t, 2)
 	tt := useRequestApprovalManager(app, sess, handler, 5*time.Second)
-	capability := activeChildCapabilityForTest(t, app, sess, "lane-child-1")
+	// The child is its own process, so the parent's listing and resolution
+	// from the test process are not taken for the child's.
+	child := exec.Command("sleep", "30")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	childPID := child.Process.Pid
+	capability, err := app.mintChildCapability(sess.ID, "lane-child-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.activateChildCapability(capability, childPID, childPID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.revokeChildCapability(capability, errChildCapabilityRevoked) })
+	childCtx := context.WithValue(
+		context.Background(),
+		ctxKeyUnixPeer,
+		unixHTTPPeer{PID: childPID, Supported: true},
+	)
 	childHeader := map[string]string{childCapabilityHeader: capability.token}
 
 	body := paneApprovalBody()
 	body["actor"] = map[string]any{"kind": "subagent", "subagent_id": "spoofed"}
-	result := tt.startCtx(context.Background(), body, childHeader)
+	result := tt.startCtx(childCtx, body, childHeader)
 	listed := tt.waitListed(t)
 	origin, _ := listed["origin"].(map[string]any)
-	if origin["subagent_id"] != "lane-child-1" || origin["pid"] != float64(os.Getpid()) {
+	if origin["subagent_id"] != "lane-child-1" || origin["pid"] != float64(childPID) {
 		t.Fatalf("child approval origin = %#v", origin)
 	}
 	fields, _ := listed["fields"].(map[string]any)
-	if fields["subagent_id"] != "lane-child-1" || fields["pid"] != float64(os.Getpid()) {
+	if fields["subagent_id"] != "lane-child-1" || fields["pid"] != float64(childPID) {
 		t.Fatalf("child approval fields = %#v", fields)
 	}
 	for name, actor := range map[string]any{
@@ -326,8 +359,23 @@ func TestRequestApprovalTool_ChildCapabilityUsesChildLane(t *testing.T) {
 		t.Fatalf("response = %d %#v", code, resp)
 	}
 
+	// A child that leaves out the header still gets its own lane.
+	result = tt.startCtx(childCtx, body, nil)
+	listed = tt.waitListed(t)
+	if origin, _ := listed["origin"].(map[string]any); origin["subagent_id"] != "lane-child-1" {
+		t.Fatalf("header-less child approval origin = %#v", origin)
+	}
+	id, _ = listed["id"].(string)
+	if rec := tt.resolve(id, map[string]any{"decision": "approve"}); rec.Code != http.StatusOK {
+		t.Fatalf("resolve header-less child = %d %s", rec.Code, rec.Body.String())
+	}
+	if code, resp := awaitRequestApproval(t, result); code != http.StatusOK ||
+		resp["approved"] != true {
+		t.Fatalf("header-less child response = %d %#v", code, resp)
+	}
+
 	// A forged capability is refused before any approval is created.
-	forged := tt.startCtx(context.Background(), body, map[string]string{
+	forged := tt.startCtx(childCtx, body, map[string]string{
 		childCapabilityHeader: strings.Repeat("A", 43),
 	})
 	if code, resp := awaitRequestApproval(t, forged); code != http.StatusForbidden ||
@@ -336,7 +384,7 @@ func TestRequestApprovalTool_ChildCapabilityUsesChildLane(t *testing.T) {
 	}
 
 	// Revoking the child ends its pending approval.
-	result = tt.startCtx(context.Background(), body, childHeader)
+	result = tt.startCtx(childCtx, body, childHeader)
 	tt.waitListed(t)
 	app.revokeChildCapability(capability, errChildCapabilityRevoked)
 	if code, resp := awaitRequestApproval(t, result); code != http.StatusForbidden ||
