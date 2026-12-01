@@ -1,8 +1,15 @@
 # PTY commands under the strict command jail. An unprivileged supervisor with a
 # leased helper (the setup of the dos hosts) runs `agentsh exec --pty`, whose
 # wrapper starts ptrace-stopped and is released by the supervisor. The check
-# asserts that PTY commands run, that a failed command leaves the session ready
-# for later commands, and that plain exec keeps working around them.
+# asserts that the session starts ready, that PTY commands run in their own PID
+# namespace without network access, that a failed command leaves the session
+# ready for later commands, and that plain exec keeps working around them.
+#
+# The command-local release failure (resuming the stopped PTY child fails after
+# enforcement succeeded) is not exercised here: it needs the child to die in the
+# short gap between the enforcement hook and the resume, which the VM cannot
+# hit deterministically. internal/api/command_local_setup_failure_test.go covers
+# its classification.
 {
   pkgs,
   self,
@@ -96,6 +103,7 @@ pkgs.testers.runNixOSTest {
       agentsh
       pkgs.curl
       pkgs.jq
+      pkgs.python3
     ];
   };
 
@@ -168,10 +176,22 @@ pkgs.testers.runNixOSTest {
         report = json.loads(raw).get("network_enforcement") or {}
         return report.get("status"), report.get("readiness"), report.get("detail")
 
+    def wait_ready():
+        # A finished command's attachment may still be listed for a moment.
+        status = network_status()
+        for _ in range(30):
+            if status[:2] == ("ready", "ready"):
+                break
+            agent.sleep(1)
+            status = network_status()
+        return status
+
     with subtest("the strict session starts ready"):
         rc, out = plain("echo plain-ok")
         assert rc == 0 and "plain-ok" in out, out
-        print("network enforcement:", network_status())
+        status = wait_ready()
+        print("network enforcement:", status)
+        assert status[:2] == ("ready", "ready"), status
 
     with subtest("a PTY command runs under the strict command jail"):
         for attempt in range(5):
@@ -181,6 +201,41 @@ pkgs.testers.runNixOSTest {
         assert rc == 7, out
         rc, out = pty("test -t 0 && test -t 1 && echo pty-is-tty")
         assert rc == 0 and "pty-is-tty" in out, out
+
+    with subtest("a PTY command runs in its own PID namespace"):
+        host_ns = agent.succeed(alice("readlink /proc/self/ns/pid")).strip()
+        rc, out = pty('echo "pidns=$(readlink /proc/self/ns/pid)"')
+        assert rc == 0 and "pidns=pid:[" in out, out
+        assert f"pidns={host_ns}" not in out, (host_ns, out)
+
+    with subtest("a PTY command cannot reach the network"):
+        agent.succeed(
+            "install -d /srv/pty-net && echo pty-net-reachable > /srv/pty-net/marker")
+        agent.succeed(
+            "systemd-run --unit=pty-net-target ${pkgs.python3}/bin/python3 "
+            "-m http.server 18081 --bind 0.0.0.0 --directory /srv/pty-net")
+        agent.wait_for_open_port(18081)
+        addr = agent.succeed(
+            "ip -4 -o addr show scope global | awk 'NR==1 {print $4}' | cut -d/ -f1"
+        ).strip()
+        assert addr, "no global IPv4 address"
+        url = f"http://{addr}:18081/marker"
+        # The target is reachable outside the session ...
+        out = agent.succeed(alice(f"curl -sS --max-time 5 {url}"))
+        assert "pty-net-reachable" in out, out
+        # ... but not from a PTY command under the default-deny policy: the
+        # agentsh proxy refuses it ...
+        rc, out = pty(f"curl -sS --max-time 5 {url}; echo curl-rc=$?")
+        assert rc == 0 and "curl-rc=" in out, out
+        assert "pty-net-reachable" not in out, out
+        assert "blocked by policy" in out or "curl-rc=0" not in out, out
+        # ... and a direct connection that bypasses the proxy fails.
+        rc, out = pty(f"curl -sS --noproxy '*' --max-time 5 {url}; echo curl-rc=$?")
+        assert rc == 0 and "curl-rc=" in out, out
+        assert "curl-rc=0" not in out and "pty-net-reachable" not in out, out
+        status = wait_ready()
+        print("network enforcement after denied connect:", status)
+        assert status[:2] == ("ready", "ready"), status
 
     with subtest("plain exec still works after PTY commands"):
         rc, out = plain("echo plain-after-pty")
