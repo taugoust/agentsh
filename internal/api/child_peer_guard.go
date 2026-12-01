@@ -345,7 +345,7 @@ func (a *App) guardChildCapabilityHeader(
 	}
 	a.childCapabilityMu.Lock()
 	record := a.childCapabilities[digest]
-	known := record != nil && !record.revoked
+	known := record != nil
 	remote := known && record.remote
 	a.childCapabilityMu.Unlock()
 	if !known {

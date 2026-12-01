@@ -48,7 +48,26 @@ func (h *remoteSubagentTestHandler) RevokeRemoteSubagent(
 }
 
 func TestRemoteSubagentControlClientLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol int
+	}{
+		{name: "v3", protocol: ProtocolVersionV3},
+		{name: "v4", protocol: ProtocolVersionV4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRemoteSubagentControlClientLifecycle(t, tc.protocol)
+		})
+	}
+}
+
+func testRemoteSubagentControlClientLifecycle(t *testing.T, protocol int) {
 	manifest := testManifest(t.TempDir())
+	manifest.ProtocolVersion = protocol
+	if protocol == ProtocolVersionV4 {
+		manifest.EgressPort = 18083
+		manifest.EgressToken = strings.Repeat("5", 64)
+	}
 	handler := &remoteSubagentTestHandler{
 		fakeHandler: &fakeHandler{handshake: testHandshake(manifest)},
 	}
@@ -99,6 +118,67 @@ func TestRemoteSubagentControlClientLifecycle(t *testing.T) {
 		!reflect.DeepEqual(handler.revoked, []string{wantCapability}) {
 		t.Fatalf("remote lifecycle calls: prepare=%+v activate=%v revoke=%v",
 			handler.prepared, handler.activated, handler.revoked)
+	}
+}
+
+func TestRemoteSubagentClientVersionGuardsDoNotDial(t *testing.T) {
+	manifest := testManifest(t.TempDir())
+	dialCount := 0
+	validDial := func(context.Context, uint32, uint32) (controlConn, error) {
+		dialCount++
+		return nil, errors.New("unexpected dial")
+	}
+	prepare := RemoteSubagentPrepareRequest{
+		SubagentID: "subagent-child", RequestID: "request-parent",
+		Cwd: "/workspace/repo", Depth: 1,
+	}
+	capability := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	for _, tc := range []struct {
+		name   string
+		client *Client
+	}{
+		{name: "nil client"},
+		{name: "missing dial", client: &Client{manifest: manifest}},
+		{
+			name: "v2",
+			client: &Client{
+				manifest: func() Manifest {
+					legacy := manifest
+					legacy.ProtocolVersion = ProtocolVersionV2
+					legacy.VolumeID = ""
+					return legacy
+				}(),
+				dial: validDial,
+			},
+		},
+		{
+			name: "invalid protocol",
+			client: &Client{
+				manifest: Manifest{ProtocolVersion: 99},
+				dial:     validDial,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dialCount = 0
+			for _, operation := range []string{"prepare", "activate", "revoke"} {
+				var err error
+				switch operation {
+				case "prepare":
+					_, err = tc.client.PrepareRemoteSubagent(context.Background(), prepare)
+				case "activate":
+					err = tc.client.ActivateRemoteSubagent(context.Background(), capability)
+				case "revoke":
+					err = tc.client.RevokeRemoteSubagent(context.Background(), capability)
+				}
+				if err == nil {
+					t.Fatalf("%s accepted an unavailable client", operation)
+				}
+			}
+			if dialCount != 0 {
+				t.Fatalf("unsupported client dialed %d times", dialCount)
+			}
+		})
 	}
 }
 

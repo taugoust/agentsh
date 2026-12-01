@@ -511,6 +511,28 @@ func TestChildExecutionCapability_SessionLifecycleRevokesClaim(t *testing.T) {
 	}
 }
 
+func TestNativeChildCapabilityAllowsMissingPeerPin(t *testing.T) {
+	app, sess, _ := newChildLaneTest(t, 2)
+	handle := activeChildCapabilityForTest(t, app, sess, "native-no-pin")
+	app.childCapabilityMu.Lock()
+	record := app.childCapabilities[handle.digest]
+	app.childCapabilityMu.Unlock()
+	if record == nil {
+		t.Fatal("native child capability record is missing")
+	}
+	claim := &childCapabilityClaim{
+		app: app, digest: handle.digest, sessionID: sess.ID, sessionRef: sess,
+		laneID: record.subagentID, depth: record.depth, peerPID: os.Getpid(),
+		peerBinding: childCapabilityExactPID, peerBound: true,
+		stablePID: record.stableProcessIdentity, lifecycle: record.lifecycle,
+		// Legacy native listeners may supply peer credentials without pidfd.
+		peerPin: nil,
+	}
+	if err := claim.validate(); err != nil {
+		t.Fatalf("native claim without a pidfd was rejected: %v", err)
+	}
+}
+
 func TestChildExecutionCapability_ProcessIdentityChangeRevokesClaim(t *testing.T) {
 	app, sess, _ := newChildLaneTest(t, 2)
 	capability := activeChildCapabilityForTest(t, app, sess, "subagent-a")

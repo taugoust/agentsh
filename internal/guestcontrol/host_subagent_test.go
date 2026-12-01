@@ -77,6 +77,11 @@ func TestHostSubagentHelperProcess(t *testing.T) {
 		os.Getenv("PI_AGENTSH_WORKSPACE_MODE") != "shadow" {
 		os.Exit(92)
 	}
+	step := os.Getenv("AGENTSH_SUBAGENT_STEP")
+	if (os.Getenv("AGENTSH_SUBAGENT_MODE") == "chain" && step == "0") ||
+		(os.Getenv("AGENTSH_SUBAGENT_MODE") != "chain" && step != "0") {
+		os.Exit(92)
+	}
 	cwd, cwdErr := os.Getwd()
 	if cwdErr != nil || strings.HasPrefix(cwd, "/workspace") {
 		os.Exit(95)
@@ -192,6 +197,9 @@ func TestHostSubagentHelperProcess(t *testing.T) {
 	}
 	if task == "large" {
 		task = strings.Repeat("x", 96*1024)
+	}
+	if task == "step" {
+		task = step
 	}
 	emitHostFixtureFinal(task)
 	os.Exit(0)
@@ -559,6 +567,34 @@ func TestHostSubagentSingleParallelChainAndRevocation(t *testing.T) {
 			"/api/v1/sessions/fixture-session/tools/exec_bash", "", "", cap)
 		if response.StatusCode != http.StatusForbidden {
 			t.Fatal("replayed cap accepted")
+		}
+	}
+}
+
+func TestHostSubagentStepMetadataMatchesNativeOrchestration(t *testing.T) {
+	f := newHostSubagentFixture(t)
+	for _, tc := range []struct {
+		body  string
+		steps []string
+	}{
+		{`{"task":"step"}`, []string{"0"}},
+		{`{"tasks":[{"task":"step"},{"task":"step"}]}`, []string{"0", "0"}},
+		{`{"chain":[{"task":"step"},{"task":"step"}]}`, []string{"1", "2"}},
+	} {
+		_, data := f.request(t, hostFixtureSpawn, tc.body, hostFixtureToken, "")
+		var decoded struct {
+			Result hostSubagentResponse `json:"result"`
+		}
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if len(decoded.Result.Results) != len(tc.steps) {
+			t.Fatalf("missing steps: %s", data)
+		}
+		for i, result := range decoded.Result.Results {
+			if result.Terminal.State != "completed" || result.Final != tc.steps[i] {
+				t.Fatalf("incorrect step metadata: %s", data)
+			}
 		}
 	}
 }

@@ -100,7 +100,11 @@ func NewForCLI(opts CLIOptions) (CLIClient, error) {
 	case "http":
 		httpc := NewWithTimeout(opts.HTTPBaseURL, opts.APIKey, opts.ClientTimeout)
 		if credentialed {
-			return httpc.WithUnixRelayCredentials(frontend, child)
+			bound, err := httpc.WithUnixRelayCredentials(frontend, child)
+			if err != nil {
+				return nil, err
+			}
+			return bound, nil
 		}
 		return httpc, nil
 	case "grpc":

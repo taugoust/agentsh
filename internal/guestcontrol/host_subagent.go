@@ -375,17 +375,18 @@ func (s *hostSubagents) spawn(w http.ResponseWriter, r *http.Request) {
 	out := hostSubagentResponse{RequestID: req.RequestID, Mode: mode}
 	out.Results = make([]hostSubagentResult, len(specs))
 	run := func(i int, spec hostSubagentItem) {
-		label := "subagent"
+		label, step := "subagent", 0
 		if mode == "parallel" {
 			label = fmt.Sprintf("task %d", i+1)
 		}
 		if mode == "chain" {
-			label = fmt.Sprintf("step %d", i+1)
+			step = i + 1
+			label = fmt.Sprintf("step %d", step)
 		}
-		out.Results[i] = s.run(ctx, req.RequestID, mode, label, i, len(specs),
+		out.Results[i] = s.run(ctx, req.RequestID, mode, label, step, len(specs),
 			spec, req.ResultArtifactThresholdBytes, stream)
 		stream.emit("subagent_result", map[string]any{
-			"label": label, "index": i, "step": i + 1, "result": out.Results[i],
+			"label": label, "index": i, "step": step, "result": out.Results[i],
 		})
 	}
 	if mode == "parallel" {

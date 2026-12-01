@@ -63,6 +63,7 @@ func readHostProcess(pid int) (hostProcessIdentity, error) {
 // except that an older peer cannot descend from a younger child (hidepid rule).
 // Caller holds hostSubagents.mu, protecting every member pin's lifetime.
 func hostChildPeerRelated(child *hostChild, peer *peerns.Peer) (bool, error) {
+	pruneHostChildMembers(child)
 	leader := hostPinnedMember{
 		pid: child.pid, pgid: child.pid, pidfd: child.pidfd,
 		startIdentity: child.startIdentity, bootID: child.bootID,
@@ -127,7 +128,28 @@ func hostMemberPeerRelated(member *hostPinnedMember, peer *peerns.Peer) (bool, e
 	return related, nil
 }
 
+// Caller holds hostSubagents.mu. Polling the retained pidfd proves exit even
+// before reaping; never use a numeric PID/procfs lookup to decide which pin to
+// release. Live/indeterminate pins stay available for tombstone authority checks.
+func pruneHostChildMembers(child *hostChild) {
+	for pid, member := range child.members {
+		if member == nil || member.pidfd < 0 {
+			delete(child.members, pid)
+			continue
+		}
+		poll := []unix.PollFd{{Fd: int32(member.pidfd), Events: unix.POLLIN}}
+		if _, err := unix.Poll(poll, 0); err != nil ||
+			poll[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+			continue
+		}
+		_ = unix.Close(member.pidfd)
+		member.pidfd = -1
+		delete(child.members, pid)
+	}
+}
+
 func rememberHostChildPeer(child *hostChild, peer *peerns.Peer) error {
+	pruneHostChildMembers(child)
 	if peer.PID == child.pid {
 		return nil
 	}
@@ -171,6 +193,7 @@ func pinHostChildMember(pid int) (*hostPinnedMember, error) {
 func (s *hostSubagents) signalHostChildMembers(child *hostChild, signal unix.Signal) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	pruneHostChildMembers(child)
 	for _, member := range child.members {
 		if member.pidfd >= 0 {
 			_ = unix.PidfdSendSignal(member.pidfd, signal, nil, 0)
@@ -184,6 +207,7 @@ func (s *hostSubagents) signalHostChildMembers(child *hostChild, signal unix.Sig
 func (s *hostSubagents) snapshotHostChildGroup(child *hostChild) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	pruneHostChildMembers(child)
 	if child.pidfd < 0 || unix.PidfdSendSignal(child.pidfd, 0, nil, 0) != nil ||
 		!detached.ProcessIdentityMatches(child.pid, child.startIdentity, child.bootID) {
 		return

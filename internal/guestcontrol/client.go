@@ -91,6 +91,9 @@ func (c *Client) PrepareRemoteSubagent(
 	ctx context.Context,
 	prepare RemoteSubagentPrepareRequest,
 ) (RemoteSubagentPrepared, error) {
+	if err := c.validateRemoteSubagentClient(); err != nil {
+		return RemoteSubagentPrepared{}, err
+	}
 	if err := prepare.Validate(); err != nil {
 		return RemoteSubagentPrepared{}, err
 	}
@@ -121,6 +124,9 @@ func (c *Client) exchangeRemoteSubagentLifecycle(
 	operation string,
 	capability string,
 ) error {
+	if err := c.validateRemoteSubagentClient(); err != nil {
+		return err
+	}
 	request := c.newRequest(operation)
 	request.RemoteSubagentCapability = capability
 	if err := request.ValidateRemoteSubagent(); err != nil {
@@ -128,6 +134,17 @@ func (c *Client) exchangeRemoteSubagentLifecycle(
 	}
 	_, err := c.exchangeRequest(ctx, request)
 	return err
+}
+
+func (c *Client) validateRemoteSubagentClient() error {
+	if c == nil || c.dial == nil {
+		return errors.New("guest control client is unavailable")
+	}
+	if c.manifest.ProtocolVersion != ProtocolVersionV3 &&
+		c.manifest.ProtocolVersion != ProtocolVersionV4 {
+		return errors.New("remote subagents require guest control protocol version 3")
+	}
+	return nil
 }
 
 func (c *Client) exchange(ctx context.Context, operation string) (Response, error) {

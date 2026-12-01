@@ -657,12 +657,14 @@ func (a *App) validateChildCapabilityClaim(claim *childCapabilityClaim) error {
 		a.revokeChildCapabilityDigest(claim.digest, errChildCapabilityRevoked)
 		return errChildCapabilityRevoked
 	}
-	// The claim is checked while its request is served, so the pin is still
-	// open. A bound peer that has exited no longer owns its PID.
-	if claim.peerBound || claim.remote {
+	// Remote guest claims must carry the guest relay's live pidfd. Native
+	// claims retain the original optional-pin behavior for older listeners.
+	if claim.remote {
 		if claim.peerPin == nil || claim.peerPin.Alive() != nil {
 			return errChildCapabilityInvalid
 		}
+	} else if claim.peerBound && unixPeerPinGone(claim.peerPin) {
+		return errChildCapabilityInvalid
 	}
 	select {
 	case <-claim.lifecycle.Done():

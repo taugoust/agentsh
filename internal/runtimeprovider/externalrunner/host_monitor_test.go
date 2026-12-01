@@ -671,6 +671,7 @@ func TestHostMonitorV2CreatesOrReopensExactVolumeAfterDurableRequestAndClosesOnl
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
+	defer cancel()
 	go func() { result <- runHostMonitor(ctx, stateDir, deps) }()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -682,7 +683,8 @@ func TestHostMonitorV2CreatesOrReopensExactVolumeAfterDurableRequestAndClosesOnl
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("v2 monitor did not become control ready: %v", readErr)
+			t.Fatalf("v2 monitor did not become control ready: state=%s error=%q read=%v",
+				status.State, status.LastError, readErr)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1453,9 +1455,16 @@ func testHostHandshake(manifest guestcontrol.Manifest) guestcontrol.Handshake {
 		"exec_probe",
 		"shutdown",
 		"supervisor_proxy",
-		"artifact_import",
-		"artifact_export",
 		manifest.ControlToken,
+	}
+	if manifest.ProtocolVersion == guestcontrol.ProtocolVersionV3 ||
+		manifest.ProtocolVersion == guestcontrol.ProtocolVersionV4 {
+		capabilities = append(
+			capabilities,
+			"artifact_import",
+			"artifact_export",
+			"remote_subagents",
+		)
 	}
 	if manifest.ProtocolVersion == guestcontrol.ProtocolVersionV4 {
 		capabilities = append(capabilities, "host_egress_proxy")
