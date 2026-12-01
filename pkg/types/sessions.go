@@ -154,10 +154,13 @@ type SessionApprovals struct {
 // SessionReadFile describes optional read_file tool features. ByteRange
 // advertises the byte_offset raw byte-range mode. ExpectIdentity advertises
 // that byte mode enforces expect_device and expect_inode; older supervisors
-// ignore those fields.
+// ignore those fields. Lease advertises byte-mode read leases, which skip
+// the approval step for one file, and LeaseMaxTTLMS their longest lifetime.
 type SessionReadFile struct {
-	ByteRange      bool `json:"byte_range"`
-	ExpectIdentity bool `json:"expect_identity"`
+	ByteRange      bool  `json:"byte_range"`
+	ExpectIdentity bool  `json:"expect_identity"`
+	Lease          bool  `json:"lease,omitempty"`
+	LeaseMaxTTLMS  int64 `json:"lease_max_ttl_ms,omitempty"`
 }
 
 // SessionBackgroundExec describes parent exec_bash background lanes for one
