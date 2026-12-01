@@ -150,9 +150,14 @@ type FileRequest struct {
 	ResolvedExact bool
 	// ResolvedInfo identifies the file at ResolvedPath, if it existed.
 	ResolvedInfo *sysunix.Stat_t
+	// ResolvedViaForeignLink is set when resolution went through a procfs
+	// magic link of another thread group, such as /proc/<pid>/fd/N.
+	ResolvedViaForeignLink bool
 	// TargetError says why the symlink targets could not be resolved. The
 	// syscall is then denied when enforcing.
 	TargetError string
+	// targetDenials are denials the targets call for regardless of policy.
+	targetDenials []FilePolicyObligation
 	// exact raw lookup context; nil for synthetic/test requests
 	Lookup    *FileLookupRequest
 	SessionID string
@@ -364,10 +369,11 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 			req.Path2 = resolved
 		}
 	}
+	req.targetDenials = targetDenials(req)
 	req.ResolvedPath = normalizeResolvedTarget(req.PID, req.ResolvedPath, req.Path)
 	req.ResolvedPath2 = normalizeResolvedTarget(req.PID, req.ResolvedPath2, req.Path2)
-	if req.TargetError != "" && h.enforce {
-		return targetResolutionFailure(req)
+	if len(req.targetDenials) > 0 && h.enforce {
+		return targetDenialFailure(req)
 	}
 
 	if h.internalControlAccessAllowed(req) {
@@ -381,12 +387,14 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 		obligations := []FilePolicyObligation{
 			newFilePolicyObligation(req.Path, req.Operation, FilePolicyVisiblePath, dec),
 		}
+		// Audit mode only: enforcing has returned on any target denial.
+		obligations = append(obligations, req.targetDenials...)
 		return terminalPreparedFileDecision(
 			req,
 			obligations,
 			FileResult{Action: ActionContinue},
 			false,
-			false,
+			len(req.targetDenials) > 0,
 			true,
 		)
 	}
@@ -453,6 +461,7 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 				h.preparePolicyDecision(ctx, req.SourcePath2, req.Operation),
 			))
 		}
+		obligations = append(obligations, req.targetDenials...)
 		shadowDeny := false
 		for _, obligation := range obligations {
 			if strings.EqualFold(obligation.EffectiveDecision, "deny") {
@@ -527,11 +536,9 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 		return *failure
 	}
 	obligations = append(obligations, targetObligations...)
-	if req.TargetError != "" {
-		// Audit mode: the visible-path decision stands, and the unknown
-		// target is recorded as a shadow denial.
-		obligations = append(obligations, targetResolutionObligation(req))
-	}
+	// Audit mode only: the policy decisions stand, and the target denials are
+	// recorded as shadow denials.
+	obligations = append(obligations, req.targetDenials...)
 
 	if h.enforce && isReadOnlyFileOp(req.Syscall, req.Flags) {
 		for i := range obligations {
@@ -701,26 +708,51 @@ func (h *FileHandler) Resolve(
 	return prepared.result, h.preparedFileEvent(prepared), resolutionErr
 }
 
-// targetResolutionObligation records that the symlink targets of a request
-// are unknown, so policy cannot be checked on the file it would reach.
-func targetResolutionObligation(req FileRequest) FilePolicyObligation {
+// writeOpenFlags are the open flags that give write access or create a file.
+const writeOpenFlags = sysunix.O_WRONLY | sysunix.O_RDWR | sysunix.O_CREAT | sysunix.O_TRUNC
+
+// targetDenials lists the denials that the symlink targets of a request call
+// for regardless of policy. One is an unknown target. The other is a write
+// through another process's magic link, such as /proc/<pid>/fd/N, to
+// something that cannot be checked by name: the other process can point the
+// link elsewhere, with dup2, between the check and the kernel's open.
+func targetDenials(req FileRequest) []FilePolicyObligation {
+	var denials []FilePolicyObligation
+	if req.TargetError != "" {
+		denials = append(denials, targetDenial(
+			req,
+			"symlink-target-resolution",
+			"symlink target resolution failed: "+req.TargetError,
+		))
+	}
+	if req.ResolvedViaForeignLink && (req.ResolvedPath == "" || !req.ResolvedExact) &&
+		isOpenSyscall(req.Syscall) && req.Flags&writeOpenFlags != 0 {
+		denials = append(denials, targetDenial(
+			req,
+			"foreign-magic-link-write",
+			"write through another process's procfs link to a file not reachable by name",
+		))
+	}
+	return denials
+}
+
+func targetDenial(req FileRequest, rule, message string) FilePolicyObligation {
 	dec := FilePolicyDecision{
 		Decision:          "deny",
 		EffectiveDecision: "deny",
-		Rule:              "symlink-target-resolution",
-		Message:           "symlink target resolution failed: " + req.TargetError,
+		Rule:              rule,
+		Message:           message,
 		CacheOutcome:      FileApprovalCacheNotApplicable,
 	}
 	return newFilePolicyObligation(req.Path, req.Operation, FilePolicyResolvedTarget, dec)
 }
 
-// targetResolutionFailure refuses, when enforcing, a syscall whose symlink
-// targets are unknown.
-func targetResolutionFailure(req FileRequest) PreparedFileDecision {
-	obligations := []FilePolicyObligation{targetResolutionObligation(req)}
+// targetDenialFailure refuses, when enforcing, a syscall whose targets call
+// for a denial.
+func targetDenialFailure(req FileRequest) PreparedFileDecision {
 	return terminalPreparedFileDecision(
 		req,
-		obligations,
+		req.targetDenials,
 		FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)},
 		true,
 		false,
@@ -839,6 +871,7 @@ func (h *FileHandler) compositionAttributionFailure(
 	obligations := []FilePolicyObligation{
 		newFilePolicyObligation(req.Path, req.Operation, FilePolicyVisiblePath, dec),
 	}
+	obligations = append(obligations, req.targetDenials...)
 	return terminalPreparedFileDecision(
 		req,
 		obligations,

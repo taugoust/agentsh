@@ -448,6 +448,167 @@ func TestFileSymlinkTarget_LookupsStartingInsideProcfs(t *testing.T) {
 	runtime.KeepAlive(pinnedPathnames)
 }
 
+// startProcessWithFiles runs a process with stdin from a pipe and files open
+// from fd 3. It returns the pid and the pipe's write end.
+func startProcessWithFiles(t *testing.T, files ...*os.File) (int, *os.File) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close() })
+	cmd := exec.Command("sleep", "60")
+	cmd.Stdin = reader
+	cmd.ExtraFiles = files
+	require.NoError(t, cmd.Start())
+	_ = reader.Close()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	return cmd.Process.Pid, writer
+}
+
+func TestFileSymlinkTarget_ForeignLinkWritesNeedANamedTarget(t *testing.T) {
+	f := newSymlinkFixture(t)
+	gone := filepath.Join(f.dir, "gone")
+	require.NoError(t, os.WriteFile(gone, []byte("x"), 0o600))
+	goneFile, err := os.Open(gone)
+	require.NoError(t, err)
+	defer goneFile.Close()
+	plainFile, err := os.Open(f.plain)
+	require.NoError(t, err)
+	defer plainFile.Close()
+	other, _ := startProcessWithFiles(t, goneFile, plainFile)
+	require.NoError(t, os.Remove(gone))
+	fd := func(n int) string { return "/proc/" + strconv.Itoa(other) + "/fd/" + strconv.Itoa(n) }
+
+	// The other process can repoint these with dup2 after the check, and
+	// they name nothing policy can check again: a pipe and a deleted file.
+	for _, raw := range []string{fd(0), fd(3)} {
+		resolved, err := resolveOwn(t, raw)
+		require.NoError(t, err, raw)
+		require.True(t, resolved.ViaForeignLink, raw)
+		require.False(t, resolved.Path != "" && resolved.Exact, raw)
+		for _, flags := range []uint64{
+			unix.O_WRONLY, unix.O_RDWR, unix.O_WRONLY | unix.O_TRUNC, unix.O_RDONLY | unix.O_CREAT,
+		} {
+			requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), flags))
+		}
+		requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_RDONLY))
+	}
+	// A file still reachable by name is checked by name, as before.
+	resolved, err := resolveOwn(t, fd(4))
+	require.NoError(t, err)
+	require.True(t, resolved.ViaForeignLink)
+	require.True(t, resolved.Exact)
+	require.Equal(t, f.plain, resolved.Path)
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(fd(4)), unix.O_WRONLY))
+
+	// The tracee's own pipe and deleted file stay writable.
+	var pipe [2]int
+	require.NoError(t, unix.Pipe2(pipe[:], unix.O_CLOEXEC))
+	defer unix.Close(pipe[0])
+	defer unix.Close(pipe[1])
+	ownGone := filepath.Join(f.dir, "own-gone")
+	require.NoError(t, os.WriteFile(ownGone, []byte("x"), 0o600))
+	ownFile, err := os.OpenFile(ownGone, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer ownFile.Close()
+	require.NoError(t, os.Remove(ownGone))
+	for _, n := range []int{pipe[1], int(ownFile.Fd())} {
+		raw := "/proc/self/fd/" + strconv.Itoa(n)
+		resolved, err := resolveOwn(t, raw)
+		require.NoError(t, err, raw)
+		require.False(t, resolved.ViaForeignLink, raw)
+		requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_WRONLY))
+	}
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestResolveTraceePath_ExactComparesTheObjectWithItsName(t *testing.T) {
+	f := newSymlinkFixture(t)
+	self := func(fd uintptr, rest string) traceePath {
+		t.Helper()
+		resolved, err := resolveOwn(t, "/proc/self/fd/"+strconv.Itoa(int(fd))+rest)
+		require.NoError(t, err)
+		return resolved
+	}
+
+	plain, err := os.Open(f.plain)
+	require.NoError(t, err)
+	defer plain.Close()
+	require.True(t, self(plain.Fd(), "").Exact)
+
+	// A memfd's text looks like a path but names no file.
+	memfd, err := unix.MemfdCreate("agentsh-test", unix.MFD_CLOEXEC)
+	require.NoError(t, err)
+	defer unix.Close(memfd)
+	require.False(t, self(uintptr(memfd), "").Exact)
+
+	// A file removed and recreated under its name is not the object any more.
+	replaced := filepath.Join(f.dir, "replaced")
+	require.NoError(t, os.WriteFile(replaced, []byte("old"), 0o600))
+	old, err := os.Open(replaced)
+	require.NoError(t, err)
+	defer old.Close()
+	require.NoError(t, os.Remove(replaced))
+	require.NoError(t, os.WriteFile(replaced, []byte("new"), 0o600))
+	resolved := self(old.Fd(), "")
+	require.False(t, resolved.Exact)
+
+	// Not being reachable by name carries on past the magic link.
+	removed := filepath.Join(f.dir, "removed")
+	require.NoError(t, os.Mkdir(removed, 0o700))
+	dir, err := os.Open(removed)
+	require.NoError(t, err)
+	defer dir.Close()
+	require.NoError(t, os.Remove(removed))
+	resolved = self(dir.Fd(), "/x")
+	require.Equal(t, filepath.Join(removed, "x"), resolved.Path)
+	require.False(t, resolved.Exact)
+}
+
+func TestFileHandler_AuditRecordsTargetDenialsOnEveryReturn(t *testing.T) {
+	f := newSymlinkFixture(t)
+	request := func(pid int, path string) FileRequest {
+		return FileRequest{
+			PID: pid, Syscall: unix.SYS_OPENAT, Path: path, Operation: "open",
+			SessionID: "s", TargetError: "lstat: permission denied",
+		}
+	}
+	requireShadowDenial := func(t *testing.T, prepared PreparedFileDecision) {
+		t.Helper()
+		for _, obligation := range prepared.Obligations {
+			if obligation.Rule == "symlink-target-resolution" {
+				return
+			}
+		}
+		t.Fatalf("no target denial in %#v", prepared.Obligations)
+	}
+
+	t.Run("internal control", func(t *testing.T) {
+		h := NewFileHandler(f.policy, nil, nil, false)
+		h.SetInternalControlAccess(f.dir, os.Getpid())
+		prepared := h.Prepare(context.Background(), request(os.Getpid(), f.plain))
+		requireShadowDenial(t, prepared)
+		require.True(t, prepared.shadowDeny)
+	})
+	t.Run("fuse", func(t *testing.T) {
+		registry := NewMountRegistry()
+		registry.Register("s", f.dir)
+		h := NewFileHandler(f.policy, registry, nil, false)
+		prepared := h.Prepare(context.Background(), request(os.Getpid(), f.plain))
+		requireShadowDenial(t, prepared)
+		require.True(t, prepared.shadowDeny)
+	})
+	t.Run("composition failure", func(t *testing.T) {
+		h := NewFileHandler(f.policy, nil, nil, false)
+		h.SetCompositionPathRegistry(NewCompositionPathRegistry())
+		// No process has pid 0, so attribution fails.
+		prepared := h.Prepare(context.Background(), request(0, f.plain))
+		requireShadowDenial(t, prepared)
+	})
+}
+
 func TestFileSymlinkTarget_ResolutionErrorInAuditAndEnforceModes(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can search a directory without permission")

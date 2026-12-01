@@ -40,6 +40,9 @@ type traceePath struct {
 	Exact bool
 	// Info identifies the final component when it exists.
 	Info *unix.Stat_t
+	// ViaForeignLink is set when the walk followed a procfs magic link of
+	// another thread group, which that process can repoint at any time.
+	ViaForeignLink bool
 }
 
 // traceeLookup is a pathname lookup as a syscall of the tracee starts it.
@@ -57,6 +60,9 @@ type traceeLookup struct {
 type walkDir struct {
 	fd            int
 	dev, ino, mnt uint64
+	// mountRoot is set when the directory is the root of its mount, or when
+	// the kernel does not say.
+	mountRoot bool
 	// parts are the directory's path components as the tracee sees it.
 	parts []string
 }
@@ -80,6 +86,27 @@ type traceeWalk struct {
 	cur    walkDir
 	links  int
 	ids    map[uint64]procIDs
+	// inexact is set while the current directory, reached through a magic
+	// link, is not reachable by its path; foreign once the walk followed a
+	// magic link of another thread group.
+	inexact, foreign bool
+	self             *traceeSelf
+}
+
+// traceeSelf identifies the tracee's thread group in any procfs.
+type traceeSelf struct {
+	tgid  string // in the tracee's own pid namespace
+	pidNS string // the ns/pid link text
+}
+
+// result is a final target at path.
+func (w *traceeWalk) result(path string, info *unix.Stat_t) traceePath {
+	return traceePath{Path: path, Exact: !w.inexact, Info: info, ViaForeignLink: w.foreign}
+}
+
+// noTarget is a final result without a file for policy to apply to.
+func (w *traceeWalk) noTarget() traceePath {
+	return traceePath{ViaForeignLink: w.foreign}
 }
 
 // resolveTraceePath resolves a pathname for the tracee through its root,
@@ -193,12 +220,9 @@ func (w *traceeWalk) walk(pending []string, followFinal bool) (traceePath, error
 			// rest holds no symlinks and the syscall creates or fails on this
 			// path. With one, the syscall fails at the missing directory.
 			if slices.Contains(pending, "..") {
-				return traceePath{}, nil
+				return w.noTarget(), nil
 			}
-			return traceePath{
-				Path:  w.render(append([]string{name}, pending...)...),
-				Exact: true,
-			}, nil
+			return w.result(w.render(append([]string{name}, pending...)...), nil), nil
 		}
 		if err != nil {
 			return traceePath{}, &os.PathError{Op: "statx", Path: name, Err: err}
@@ -206,11 +230,11 @@ func (w *traceeWalk) walk(pending []string, followFinal bool) (traceePath, error
 		mode := uint32(st.Mode) & unix.S_IFMT
 		if mode != unix.S_IFLNK || (last && !followFinal) {
 			if last {
-				return traceePath{Path: w.render(name), Exact: true, Info: statInfo(&st)}, nil
+				return w.result(w.render(name), statInfo(&st)), nil
 			}
 			if mode != unix.S_IFDIR {
 				// The syscall fails with ENOTDIR.
-				return traceePath{}, nil
+				return w.noTarget(), nil
 			}
 			if err := w.enter(name, &st); err != nil {
 				return traceePath{}, err
@@ -227,7 +251,7 @@ func (w *traceeWalk) walk(pending []string, followFinal bool) (traceePath, error
 	if err != nil {
 		return traceePath{}, err
 	}
-	return traceePath{Path: w.render(), Exact: true, Info: statInfo(&st)}, nil
+	return w.result(w.render(), statInfo(&st)), nil
 }
 
 // symlink handles a symlink at name in the current directory. It returns the
@@ -240,10 +264,11 @@ func (w *traceeWalk) symlink(
 	w.links++
 	if w.links > maxTraceeSymlinks {
 		// The syscall fails with ELOOP.
-		return nil, traceePath{}, true, nil
+		return nil, w.noTarget(), true, nil
 	}
 	if isProcFSFD(w.cur.fd) {
-		if w.cur.ino != procRootIno {
+		// Inode 1 can recur inside procfs; only the mount root is its root.
+		if w.cur.ino != procRootIno || !w.cur.mountRoot {
 			return w.followProcLink(name, pending, last)
 		}
 		// At a procfs root, self and thread-self name the reader. Map them
@@ -269,6 +294,8 @@ func (w *traceeWalk) symlink(
 			return nil, traceePath{}, true, err
 		}
 		w.setCur(root, w.root.parts)
+		// From the root, the path is a name the tracee can reach again.
+		w.inexact = false
 	}
 	return append(splitTraceePath(link), pending...), traceePath{}, false, nil
 }
@@ -277,7 +304,8 @@ func (w *traceeWalk) symlink(
 // process's root, cwd, exe or fd/N, through the walk's own procfs fd. The
 // kernel jumps to the object the link names, so the walk does too. A link
 // whose text is not a path, such as a pipe, socket or namespace, has no file
-// for policy to apply to.
+// for policy to apply to. The walk notes whether the link belongs to another
+// thread group and whether the object is still reachable by its path.
 func (w *traceeWalk) followProcLink(
 	name string,
 	pending []string,
@@ -285,15 +313,17 @@ func (w *traceeWalk) followProcLink(
 ) ([]string, traceePath, bool, error) {
 	if w.inRoot {
 		// RESOLVE_IN_ROOT refuses magic-link jumps.
-		return nil, traceePath{}, true, nil
+		return nil, w.noTarget(), true, nil
+	}
+	if !w.linkOwnedByTracee() {
+		w.foreign = true
 	}
 	text, err := readlinkat(w.cur.fd, name)
 	if err != nil {
 		return nil, traceePath{}, true, &os.PathError{Op: "readlinkat", Path: name, Err: err}
 	}
-	path, deleted := strings.CutSuffix(text, " (deleted)")
-	if !filepath.IsAbs(path) {
-		return nil, traceePath{}, true, nil
+	if !filepath.IsAbs(text) {
+		return nil, w.noTarget(), true, nil
 	}
 	fd, err := unix.Openat(w.cur.fd, name, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -309,17 +339,95 @@ func (w *traceeWalk) followProcLink(
 	if err != nil {
 		return nil, traceePath{}, true, err
 	}
-	view, belowRoot := traceeViewPathBelowRoot(w.pid, path)
-	w.setCur(dir, splitTraceePath(view))
+	view := traceeViewPath(w.pid, text)
+	// The object is reachable by name if the text, looked up below the
+	// tracee's root without symlinks, leads to it. A deleted file or memfd,
+	// whose text ends in " (deleted)", or a file outside the root does not.
+	w.inexact = !w.reachableByName(view, dir)
+	// Policy checks a deleted file under the path it had.
+	policyPath, _ := strings.CutSuffix(view, " (deleted)")
+	w.setCur(dir, splitTraceePath(policyPath))
 	if last {
 		st, err := statxAt(w.cur.fd, "", unix.AT_EMPTY_PATH)
 		if err != nil {
 			return nil, traceePath{}, true, err
 		}
-		result := traceePath{Path: w.render(), Exact: belowRoot && !deleted, Info: statInfo(&st)}
-		return nil, result, true, nil
+		return nil, w.result(w.render(), statInfo(&st)), true, nil
 	}
 	return pending, traceePath{}, false, nil
+}
+
+// reachableByName reports whether path, below the tracee's root and without
+// symlinks, names the object dir.
+func (w *traceeWalk) reachableByName(path string, dir walkDir) bool {
+	fd, err := unix.Openat2(w.root.fd, path, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS |
+			unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	st, err := statxAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		return false
+	}
+	dev, ino, _, _ := walkIdentity(&st)
+	return dev == dir.dev && ino == dir.ino
+}
+
+// linkOwnedByTracee reports whether the magic links in the current procfs
+// directory belong to the tracee's thread group. The directory is a pid or
+// task directory, or one of their subdirectories such as fd.
+func (w *traceeWalk) linkOwnedByTracee() bool {
+	self, err := w.traceeSelf()
+	if err != nil {
+		return false
+	}
+	for _, dir := range []string{"", "../"} {
+		status, err := readFileAt(w.cur.fd, dir+"status")
+		if err != nil {
+			continue
+		}
+		// The innermost thread group ID together with the pid namespace
+		// names one thread group.
+		tgids := statusIDs(status, "NStgid:", "Tgid:")
+		ns, err := readlinkat(w.cur.fd, dir+"ns/pid")
+		return err == nil && len(tgids) > 0 && tgids[len(tgids)-1] == self.tgid &&
+			ns == self.pidNS
+	}
+	return false
+}
+
+func (w *traceeWalk) traceeSelf() (*traceeSelf, error) {
+	if w.self != nil {
+		return w.self, nil
+	}
+	status, err := os.ReadFile(w.procPath("status"))
+	if err != nil {
+		return nil, err
+	}
+	pidNS, err := os.Readlink(w.procPath("ns/pid"))
+	if err != nil {
+		return nil, err
+	}
+	tgids := statusIDs(status, "NStgid:", "Tgid:")
+	if len(tgids) == 0 {
+		return nil, errTraceeProcSelf
+	}
+	w.self = &traceeSelf{tgid: tgids[len(tgids)-1], pidNS: pidNS}
+	return w.self, nil
+}
+
+func readFileAt(dirfd int, name string) ([]byte, error) {
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), name)
+	defer file.Close()
+	return readAllBounded(file, 64<<10)
 }
 
 func (w *traceeWalk) enter(name string, st *unix.Statx_t) error {
@@ -334,7 +442,7 @@ func (w *traceeWalk) enter(name string, st *unix.Statx_t) error {
 	}
 	_ = unix.Close(w.cur.fd)
 	w.cur.fd = fd
-	w.cur.dev, w.cur.ino, w.cur.mnt = statxIdentity(st)
+	w.cur.dev, w.cur.ino, w.cur.mnt, w.cur.mountRoot = walkIdentity(st)
 	w.cur.parts = append(w.cur.parts, name)
 	return nil
 }
@@ -381,13 +489,7 @@ func (w *traceeWalk) procIDs() (procIDs, error) {
 		return procIDs{}, errTraceeProcSelf
 	}
 	for level, tgid := range tgids {
-		fd, err := unix.Openat(w.cur.fd, tgid+"/status", unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			continue
-		}
-		file := os.NewFile(uintptr(fd), "status")
-		seen, err := readAllBounded(file, 64<<10)
-		_ = file.Close()
+		seen, err := readFileAt(w.cur.fd, tgid+"/status")
 		if err != nil {
 			continue
 		}
@@ -492,7 +594,7 @@ func newWalkDir(fd int) (walkDir, error) {
 		return noWalkDir, err
 	}
 	dir := walkDir{fd: fd}
-	dir.dev, dir.ino, dir.mnt = statxIdentity(&st)
+	dir.dev, dir.ino, dir.mnt, dir.mountRoot = walkIdentity(&st)
 	return dir, nil
 }
 
@@ -516,13 +618,17 @@ func statxAt(dirfd int, name string, flags int) (unix.Statx_t, error) {
 	return st, err
 }
 
-func statxIdentity(st *unix.Statx_t) (dev, ino, mnt uint64) {
-	return unix.Mkdev(st.Dev_major, st.Dev_minor), st.Ino, st.Mnt_id
+// walkIdentity returns what identifies a file and whether it is the root of
+// its mount. A kernel that does not report mount roots counts as yes.
+func walkIdentity(st *unix.Statx_t) (dev, ino, mnt uint64, mountRoot bool) {
+	mountRoot = st.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 ||
+		st.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0
+	return unix.Mkdev(st.Dev_major, st.Dev_minor), st.Ino, st.Mnt_id, mountRoot
 }
 
 // statInfo is the part of a stat result that identifies a file.
 func statInfo(st *unix.Statx_t) *unix.Stat_t {
-	dev, ino, _ := statxIdentity(st)
+	dev, ino, _, _ := walkIdentity(st)
 	return &unix.Stat_t{Dev: dev, Ino: ino, Mode: uint32(st.Mode)}
 }
 

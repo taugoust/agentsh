@@ -1028,6 +1028,7 @@ func resolveFileRequestTargets(
 	request.ResolvedExact = target.Exact
 	request.ResolvedInfo = target.Info
 	request.ResolvedPath2 = target2.Path
+	request.ResolvedViaForeignLink = target.ViaForeignLink || target2.ViaForeignLink
 }
 
 // respondFileRequestError answers a notification whose request could not be
