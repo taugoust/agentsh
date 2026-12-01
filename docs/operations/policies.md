@@ -377,6 +377,44 @@ signal_rules:
     decision: deny
 ```
 
+## Local Destinations Through the Session Proxy
+
+A network rule that allows loopback, such as `cidrs: ["127.0.0.0/8"]`, lets commands reach their own dev servers through the session proxy. Where the proxy is the commands' only path to the network, it does not open every service on the host. There the explicit and transparent proxies connect to a local address (anything in `127.0.0.0/8`, `::1`, `0.0.0.0`, `::` or an address of a local interface) only when the listener that would accept the connection belongs to the session's own commands. Everything else is refused with a `net_connect` deny event whose rule is `session-listener-guard`. That covers other sessions' proxies, agentsh helpers, approval UIs, other sessions' dev servers and services the user runs on the host. Listeners of the agentsh supervisor process itself are always refused, in every mode, with the rule `supervisor-listener-guard`.
+
+The ownership check runs only where the proxy is the enforcement boundary, because elsewhere commands reach loopback directly and refusing it in the proxy would protect nothing:
+
+| Session setup | Proxy is the only path | Local listeners through the proxy |
+|---------------|------------------------|-----------------------------------|
+| Proxy environment variables only (`sandbox.network.enabled`) | No | Reachable, except the supervisor's own |
+| `sandbox.cgroups.enabled`, or eBPF (`ebpf.enabled`) without `enforce` or `required`, with or without the nethelper (which then runs in policy-map mode) | No | Reachable, except the supervisor's own |
+| eBPF enforcement (`ebpf.enforce`) or a strict command jail (`ebpf.required`), including the nethelper proxy-required gate and command-bound proxies | Yes | Only the session's own, or opted-in host services |
+| Transparent mode with a session network namespace | Yes | Only opted-in host services. The session's own listeners stay inside its namespace and never go through the proxy |
+| A strict public egress proxy, such as the microVM host egress broker, or any proxy without a session | Yes | Only opted-in host services. There are no session commands whose listeners could be reached |
+
+A listener belongs to the session when its socket was created in one of the cgroups agentsh placed the session's commands in. agentsh creates such a cgroup for every command when `sandbox.cgroups.enabled` or any `sandbox.network.ebpf` option is set, which includes every jailed command. The kernel reports each socket's cgroup through `NETLINK_SOCK_DIAG`, and accepted connections inherit the cgroup of their listener. A dev server one command starts, for example on a background lane, stays reachable from later commands of the same session for as long as it runs.
+
+The proxy checks ownership twice. Before connecting it requires every listener that could accept the connection, including `0.0.0.0` and dual-stack `::` listeners on the same port, to belong to the session. After the handshake it looks up the socket that accepted the connection and checks its cgroup again, so a listener that closes and is replaced by another process's listener between the two steps is caught. Such a connection is reset before any byte reaches it.
+
+Where it runs, the check fails closed. A local destination is refused when the listeners cannot be listed, when the accepting socket cannot be attributed within 2 seconds (for example a server that uses `TCP_DEFER_ACCEPT` and waits for data), or when the session has no command cgroup at all.
+
+### Opting a Host Service In
+
+To let commands reach a specific service on the host through the proxy, add an allow rule that names its addresses and ports and sets `host_service: true`:
+
+```yaml
+network_rules:
+  - name: host-postgres
+    description: Shared development database on the host
+    cidrs: ["127.0.0.1/32", "::1/128"]
+    ports: [5432]
+    decision: allow
+    host_service: true
+```
+
+A `host_service` rule must have an `allow` decision, at least one CIDR and one port, and no domains, because a domain could resolve to another local service. It is accepted only in top-level `network_rules` of the operator's policy. Project overlays and `process_contexts` cannot set it.
+
+The flag only lifts the ownership check, for exactly the addresses and ports the rule lists. Whether the connection is allowed is still decided by the ordinary network decision, where the first matching rule wins. An earlier rule that denies or asks for approval for the same destination keeps doing so, so put the `host_service` rule before broader deny rules. The supervisor's own listeners stay refused even when a `host_service` rule covers them.
+
 ## Network Redirect Rules
 
 Network redirect rules transparently reroute DNS queries and TCP connections, enabling use cases like routing LLM API calls through corporate proxies or switching AI providers without code changes.
@@ -429,6 +467,17 @@ connect_redirect:
 | `tls_mode` | `passthrough` (default) or `rewrite_sni` |
 | `rewrite_sni` | SNI value for TLS ClientHello (when `tls_mode: rewrite_sni`) |
 | `visibility` | `silent`, `audit_only`, or `warn` |
+
+A connect redirect is dialed like any other destination. When its `redirect_to` target is a loopback or other local address and the session proxy is the commands' only path to the network (see [Local Destinations Through the Session Proxy](#local-destinations-through-the-session-proxy)), the target's listener must belong to the session's commands, or a `host_service` rule must cover the target's address and port. Otherwise the redirected connection is refused with `session-listener-guard`. For example, redirecting to a local relay on `127.0.0.1:8443` needs:
+
+```yaml
+network_rules:
+  - name: local-relay
+    cidrs: ["127.0.0.1/32"]
+    ports: [8443]
+    decision: allow
+    host_service: true
+```
 
 ### How It Works
 

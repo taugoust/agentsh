@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/netmonitor"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/internal/store/composite"
@@ -62,6 +63,19 @@ func TestDetachedControlJailedCommandCannotReachSupervisorThroughProxy(t *testin
 	}
 	app.SwapPolicy(engine)
 	sess.SetPolicyEngine(engine)
+	// The proxy reaches only loopback listeners created in one of the
+	// session's command cgroups. The unit environment cannot create one, so
+	// the test's own cgroup, which the probe command inherits, stands in.
+	cgroupProbe, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commandCgroup, err := netmonitor.TCPListenerCgroupID(cgroupProbe.Addr())
+	_ = cgroupProbe.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sess.RegisterCommandCgroup(commandCgroup))
 
 	// Stand-in for the supervisor API on TCP: the real router, unmarked, in
 	// the supervisor process. The proxy must refuse it before the router's
@@ -73,6 +87,9 @@ func TestDetachedControlJailedCommandCannotReachSupervisorThroughProxy(t *testin
 	if err := app.startExplicitProxy(context.Background(), sess); err != nil {
 		t.Fatal(err)
 	}
+	// A strict jail makes the proxy the command's only path to the network,
+	// which turns on the session listener guard.
+	sess.SetProxyNetworkBoundary(true)
 	t.Cleanup(func() { _ = sess.CloseProxy() })
 	sessionProxy, err := url.Parse(sess.ProxyURL())
 	if err != nil || sessionProxy.Host == "" {

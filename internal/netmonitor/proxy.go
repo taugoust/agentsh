@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
@@ -466,34 +466,42 @@ func connectDialTarget(in connectDialTargetInput) resolvedConnectDialTarget {
 }
 
 func (p *Proxy) dial(ctx context.Context, network string, address string) (net.Conn, error) {
+	guard := p.listenerGuard()
 	if p != nil && p.dialContext != nil {
 		if _, err := netip.ParseAddrPort(address); err == nil {
-			if err := p.refuseSupervisorListenerDial(network, address, nil); err != nil {
+			if err := guard.control(network, address, nil); err != nil {
 				return nil, err
 			}
 		}
 		return p.dialContext(ctx, network, address)
 	}
-	dialer := &net.Dialer{Timeout: 20 * time.Second, Control: p.refuseSupervisorListenerDial}
-	return dialer.DialContext(ctx, network, address)
+	return guard.dial(ctx, &net.Dialer{Timeout: 20 * time.Second}, network, address)
 }
 
-// refuseSupervisorListenerDial is the net.Dialer Control hook for upstream
-// dials; see refuseSupervisorListenerDialFor.
-func (p *Proxy) refuseSupervisorListenerDial(
-	network string,
-	address string,
-	c syscall.RawConn,
-) error {
-	var sess *session.Session
-	if p != nil {
-		sess = p.sess
+// listenerGuard returns the guard for upstream dials; see listenerGuard.
+// The guard enforces listener ownership whenever the proxy is its clients'
+// only path to the network:
+//   - a command-bound proxy serves a cgroup whose eBPF gate permits only it
+//   - a strict public egress proxy, such as the microVM host egress broker,
+//     is the guest's only way out
+//   - a proxy without a session has no command whose listeners it could
+//     reach, so every local target is refused
+//   - a session proxy that the session marks as its commands' only path
+func (p *Proxy) listenerGuard() listenerGuard {
+	if p == nil {
+		return listenerGuard{enforce: true}
 	}
-	return refuseSupervisorListenerDialFor(sess, network, address, c)
+	return listenerGuard{
+		sess:   p.sess,
+		engine: p.policyEngine(),
+		enforce: p.sess == nil || p.strictPublicEgress || p.fixedCommandID != "" ||
+			p.sess.ProxyNetworkBoundary(),
+	}
 }
 
-// refuseSupervisorListener reports a dial refused by the supervisor listener
-// guard as a denied connection and answers the client with 403.
+// refuseSupervisorListener reports a dial refused by the supervisor or
+// session listener guard as a denied connection and answers the client with
+// 403.
 func (p *Proxy) refuseSupervisorListener(
 	client net.Conn,
 	commandID string,
@@ -505,10 +513,11 @@ func (p *Proxy) refuseSupervisorListener(
 	dialErr error,
 	writeResponse bool,
 ) {
+	rule, message, _ := listenerGuardRefusal(dialErr)
 	denied := dec
 	denied.EffectiveDecision = types.DecisionDeny
-	denied.Rule = supervisorListenerRule
-	denied.Message = ErrSupervisorListenerTarget.Error()
+	denied.Rule = rule
+	denied.Message = message
 	fields["proxy_error"] = dialErr.Error()
 	ev := p.emitNetEvent(
 		context.Background(),
@@ -521,7 +530,7 @@ func (p *Proxy) refuseSupervisorListener(
 		fields,
 	)
 	if writeResponse {
-		msg := ErrSupervisorListenerTarget.Error() + "\n"
+		msg := message + "\n"
 		_, _ = io.WriteString(
 			client,
 			"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: "+
@@ -529,9 +538,18 @@ func (p *Proxy) refuseSupervisorListener(
 		)
 	}
 	if p.emit != nil {
-		_ = p.emit.AppendEvent(context.Background(), ev)
+		if err := p.emit.AppendEvent(context.Background(), ev); err != nil {
+			logListenerRefusalAuditError(p.sessionID, hostPort, rule, err)
+		}
 		p.emit.Publish(ev)
 	}
+}
+
+// logListenerRefusalAuditError records that the audit event for a listener
+// guard refusal could not be stored. The connection stays refused.
+func logListenerRefusalAuditError(sessionID, remote, rule string, err error) {
+	slog.Warn("listener guard refusal was not written to the audit log",
+		"session_id", sessionID, "remote", remote, "rule", rule, "error", err)
 }
 
 func (p *Proxy) lookup(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -1067,7 +1085,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	)
 
 	up, err := p.dial(ctx, dialTarget.Network, dialTarget.Address)
-	if errors.Is(err, ErrSupervisorListenerTarget) {
+	if _, _, refused := listenerGuardRefusal(err); refused {
 		p.refuseSupervisorListener(
 			client,
 			commandID,
@@ -1437,7 +1455,7 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	}
 
 	resp, err := transport.RoundTrip(req)
-	if errors.Is(err, ErrSupervisorListenerTarget) {
+	if _, _, refused := listenerGuardRefusal(err); refused {
 		p.refuseSupervisorListener(
 			client,
 			commandID,

@@ -48,6 +48,7 @@ var (
 	}
 	ebpfStartCollector       = ebpftrace.StartCollector
 	ebpfCgroupID             = ebpftrace.CgroupID
+	sessionCommandCgroupID   = ebpftrace.CgroupID
 	ebpfPopulateAllowlist    = ebpftrace.PopulateAllowlist
 	ebpfCleanupAllowlist     = ebpftrace.CleanupAllowlist
 	nethelperClientForSocket = func(socketPath string) *nethelper.Client {
@@ -336,6 +337,7 @@ func applyCgroupV2WithProxyEndpoints(
 	}
 	_ = emit.AppendEvent(ctx, ev)
 	emit.Publish(ev)
+	unregisterCommandCgroup := registerSessionCommandCgroup(app, sessionID, cg.Path)
 
 	var ebpfDetach func() error
 	var ebpfCollector *ebpftrace.Collector
@@ -412,6 +414,8 @@ func applyCgroupV2WithProxyEndpoints(
 			app.recordNetworkCleanupFailure(sessionID, cmdID, fmt.Errorf("cgroup cleanup: %w", err))
 			return err
 		}
+		// The cgroup is gone, so no listener can still be created in it.
+		unregisterCommandCgroup()
 		return nil
 	}
 	cleanupResources := func() error {
@@ -1617,6 +1621,28 @@ func warningsContain(warnings []string, fragment string) bool {
 		}
 	}
 	return false
+}
+
+// registerSessionCommandCgroup records the command cgroup on its session so
+// the session proxy accepts loopback listeners created inside it. The child
+// is still stopped here, so it cannot have opened a listener yet. If the ID
+// cannot be read the session's listeners stay unattributed and the proxy
+// refuses them, which fails closed.
+func registerSessionCommandCgroup(app *App, sessionID, path string) func() {
+	if app == nil || app.sessions == nil {
+		return func() {}
+	}
+	sess, ok := app.sessions.Get(sessionID)
+	if !ok || sess == nil {
+		return func() {}
+	}
+	id, err := sessionCommandCgroupID(path)
+	if err != nil {
+		slog.Warn("command cgroup ID unavailable; the session proxy will refuse its listeners",
+			"session_id", sessionID, "path", path, "error", err)
+		return func() {}
+	}
+	return sess.RegisterCommandCgroup(id)
 }
 
 func sanitizeCgroupTag(s string) string {
