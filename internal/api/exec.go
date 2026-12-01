@@ -592,6 +592,9 @@ func runCommandWithResourcesResolvedTimeout(
 		}
 	}()
 
+	// Only the forking thread may resume a ptrace-stopped child.
+	unlockTracerThread := lockThreadForStoppedStart(cmd.SysProcAttr)
+	defer unlockTracerThread()
 	if err := cmd.Start(); err != nil {
 		slog.Debug("exec command start failed", "command", req.Command, "error", err)
 		extra.closeWrapperLogPipe()
@@ -981,6 +984,7 @@ func runCommandWithResourcesResolvedTimeout(
 				return 127, nil, nil, 0, 0, false, false, types.ExecResources{}, releaseErr
 			}
 		}
+		unlockTracerThread()
 
 		notifyStarted()
 
