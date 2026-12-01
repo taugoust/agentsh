@@ -715,8 +715,13 @@ func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string
 		return false, "the session network namespace attributes commands per session"
 	}
 
-	if commandJailRequired(a.cfg) {
-		proxyURL := strings.TrimSpace(sess.ProxyURL())
+	proxyURL := strings.TrimSpace(sess.ProxyURL())
+	externalProxy := sess.ExternalProxy()
+	// ExternalProxy is launcher-owned guest VSOCK egress, enforced and counted
+	// per Draft by the strict host broker, not by a mutable guest command proxy.
+	// Never use the native strict-proxy shortcut for it: all guest-local
+	// monitoring must remain disabled and the relay must be exact loopback.
+	if !externalProxy && commandJailRequired(a.cfg) {
 		if proxyURL == "" {
 			return false, "strict network enforcement has no session proxy"
 		}
@@ -729,7 +734,7 @@ func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string
 	switch {
 	case a.cfg.Sandbox.Network.Transparent.Enabled:
 		return false, "transparent network interception attributes commands per session"
-	case strings.TrimSpace(sess.ProxyURL()) != "":
+	case proxyURL != "" && !externalProxy:
 		return false, "the session network proxy attributes commands per session"
 	case a.cfg.Sandbox.Cgroups.Enabled:
 		return false, "cgroup enforcement without strict network enforcement is serialized"
@@ -739,6 +744,11 @@ func (a *App) sessionSharedExecutionSupport(sess *session.Session) (bool, string
 	ebpf := a.cfg.Sandbox.Network.EBPF
 	if ebpf.Enabled || ebpf.Enforce || ebpf.Required {
 		return false, "eBPF network enforcement without strict network enforcement is serialized"
+	}
+	if externalProxy {
+		if _, err := exactLoopbackProxyAddrPort(proxyURL); err != nil {
+			return false, "trusted guest host-broker proxy is not an exact loopback endpoint"
+		}
 	}
 	return true, ""
 }
