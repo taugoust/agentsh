@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -71,6 +72,11 @@ func validateCommandJailPrivateDirectories(dirs []PrivateDirectory) error {
 		}
 		seen[dir.Path] = struct{}{}
 		targets = append(targets, dir.Path)
+		if !validTmpfsMode(dir.Mode) || !validTmpfsSize(dir.Size) {
+			return fmt.Errorf(
+				"private directory %s has an invalid tmpfs mode %q or size %q",
+				dir.Path, dir.Mode, dir.Size)
+		}
 		if dir.Source != "" {
 			if err := validateCleanMountPath(dir.Source); err != nil {
 				return fmt.Errorf("invalid source of private directory %s: %w", dir.Path, err)
@@ -100,6 +106,44 @@ func validateCommandJailPrivateDirectories(dirs []PrivateDirectory) error {
 		}
 	}
 	return nil
+}
+
+// validTmpfsMode accepts an empty mode or up to four octal digits.
+func validTmpfsMode(mode string) bool {
+	if mode == "" {
+		return true
+	}
+	if len(mode) > 4 {
+		return false
+	}
+	for _, digit := range mode {
+		if digit < '0' || digit > '7' {
+			return false
+		}
+	}
+	return true
+}
+
+// validTmpfsSize accepts an empty size, a byte count with an optional k, m
+// or g suffix, or a percentage of memory up to 100.
+func validTmpfsSize(size string) bool {
+	if size == "" {
+		return true
+	}
+	digits := strings.TrimRight(size, "kmg%")
+	if digits == "" || len(size)-len(digits) > 1 || len(digits) > 18 {
+		return false
+	}
+	for _, digit := range digits {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	if strings.HasSuffix(size, "%") {
+		percent, err := strconv.Atoi(digits)
+		return err == nil && percent > 0 && percent <= 100
+	}
+	return true
 }
 
 func validateCleanMountPath(path string) error {
@@ -314,6 +358,12 @@ func mountPrivateDirectory(dir pinnedPrivateDirectory, targets []string) error {
 		mode, size = "0700", privateTmpfsWritableSize
 		flags = unix.MS_NOSUID | unix.MS_NODEV
 	}
+	if dir.dir.Mode != "" {
+		mode = dir.dir.Mode
+	}
+	if dir.dir.Size != "" {
+		size = dir.dir.Size
+	}
 	if err := unix.Mount(
 		"tmpfs", target, "tmpfs", flags, "mode="+mode+",size="+size,
 	); err != nil {
@@ -389,7 +439,53 @@ func openPrivateMountpoint(root, relative string, dir bool) (int, error) {
 	return fd, nil
 }
 
+// mountpointKindAt reports the file type at name, or 0 when nothing is there.
+func mountpointKindAt(dirFD int, name string) (uint32, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return st.Mode & unix.S_IFMT, nil
+}
+
+// displaceAt moves an entry of the wrong type out of a mountpoint's way.
+// An earlier jailed command may have left a symlink, file or directory
+// where a mountpoint belongs. It stays in the same directory under a
+// fresh name, so nothing of the session is lost or followed.
+func displaceAt(dirFD int, name string) error {
+	for attempt := 0; attempt < 8; attempt++ {
+		var random [6]byte
+		if _, err := unix.Getrandom(random[:], 0); err != nil {
+			return err
+		}
+		displaced := fmt.Sprintf(".agentsh-displaced-%x-%s", random, name)
+		if len(displaced) > 255 {
+			displaced = displaced[:255]
+		}
+		err := unix.Renameat2(dirFD, name, dirFD, displaced, unix.RENAME_NOREPLACE)
+		if err == nil || errors.Is(err, unix.ENOENT) {
+			log.Printf("command jail: moved a leftover %s out of a mountpoint to %s",
+				name, displaced)
+			return nil
+		}
+		if !errors.Is(err, unix.EEXIST) {
+			return err
+		}
+	}
+	return errors.New("no free name to move a leftover mountpoint entry to")
+}
+
 func openOrCreateDirectoryAt(dirFD int, name string) (int, error) {
+	if kind, err := mountpointKindAt(dirFD, name); err != nil {
+		return -1, err
+	} else if kind != 0 && kind != unix.S_IFDIR {
+		if err := displaceAt(dirFD, name); err != nil {
+			return -1, err
+		}
+	}
 	err := unix.Mkdirat(dirFD, name, 0o755)
 	created := err == nil
 	if err != nil && !errors.Is(err, unix.EEXIST) {
@@ -413,6 +509,13 @@ func openOrCreateDirectoryAt(dirFD int, name string) (int, error) {
 }
 
 func openOrCreateFileAt(dirFD int, name string) (int, error) {
+	if kind, err := mountpointKindAt(dirFD, name); err != nil {
+		return -1, err
+	} else if kind != 0 && kind != unix.S_IFREG && kind != unix.S_IFSOCK {
+		if err := displaceAt(dirFD, name); err != nil {
+			return -1, err
+		}
+	}
 	created, err := unix.Openat(
 		dirFD, name, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600,
 	)

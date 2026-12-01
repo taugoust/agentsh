@@ -46,23 +46,47 @@ func TestOpenPrivateMountpointCreatesPartsWithoutFollowingSymlinks(t *testing.T)
 	); err != nil {
 		t.Fatal(err)
 	}
-	for _, relative := range []string{
-		filepath.Join("evil", "agent.1"),
-		filepath.Join("ssh-x", "link"),
-		filepath.Join("..", "escape"),
-	} {
-		if fd, err := openPrivateMountpoint(root, relative, false); err == nil {
-			_ = unix.Close(fd)
-			t.Fatalf("mountpoint %s was opened through a symlink or ..", relative)
-		}
-	}
-	if fd, err := openPrivateMountpoint(root, "evil", true); err == nil {
+	if fd, err := openPrivateMountpoint(root, filepath.Join("..", "escape"), false); err == nil {
 		_ = unix.Close(fd)
-		t.Fatal("directory mountpoint followed a symlink")
+		t.Fatal("mountpoint was opened through ..")
+	}
+	// Leftovers are moved aside, never followed, and do not block the jail.
+	for _, mountpoint := range []struct {
+		relative string
+		dir      bool
+	}{
+		{filepath.Join("evil", "agent.1"), false},
+		{filepath.Join("ssh-x", "link"), false},
+		{"file-dir", true},
+		{"dir-file", false},
+	} {
+		switch mountpoint.relative {
+		case "file-dir":
+			if err := os.WriteFile(filepath.Join(root, "file-dir"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		case "dir-file":
+			if err := os.MkdirAll(filepath.Join(root, "dir-file", "keep"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fd, err := openPrivateMountpoint(root, mountpoint.relative, mountpoint.dir)
+		if err != nil {
+			t.Fatalf("leftover at %s blocked the mountpoint: %v", mountpoint.relative, err)
+		}
+		_ = unix.Close(fd)
+		info, err := os.Lstat(filepath.Join(root, mountpoint.relative))
+		if err != nil || info.IsDir() != mountpoint.dir || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("mountpoint %s = %v, %v", mountpoint.relative, info, err)
+		}
 	}
 	entries, _ := os.ReadDir(outside)
 	if len(entries) != 0 {
 		t.Fatalf("mountpoint creation wrote outside the root: %v", entries)
+	}
+	displaced, _ := filepath.Glob(filepath.Join(root, ".agentsh-displaced-*"))
+	if len(displaced) != 3 {
+		t.Fatalf("displaced leftovers = %v", displaced)
 	}
 }
 
@@ -119,7 +143,8 @@ func TestValidateCommandJailPrivateDirectories(t *testing.T) {
 		{Path: tmp, Source: source, Preserve: []string{filepath.Join(tmp, "s", "a.sock")}},
 		{Path: runUser},
 		// Nested directories are created inside their parent's mount.
-		{Path: filepath.Join(runUser, "1000"), Writable: true},
+		{Path: filepath.Join(runUser, "1000"), Writable: true, Mode: "0700", Size: "16m"},
+		{Path: filepath.Join(root, "session"), Writable: true, Mode: "1777", Size: "50%"},
 	}
 	if err := validateCommandJailPrivateDirectories(valid); err != nil {
 		t.Fatalf("valid private directories refused: %v", err)
@@ -134,6 +159,11 @@ func TestValidateCommandJailPrivateDirectories(t *testing.T) {
 		"bad-source":   {{Path: tmp, Source: link}},
 		"preserve-out": {{Path: tmp, Preserve: []string{runUser}}},
 		"preserve-eq":  {{Path: tmp, Preserve: []string{tmp}}},
+		"bad-mode":     {{Path: tmp, Writable: true, Mode: "0999"}},
+		"long-mode":    {{Path: tmp, Writable: true, Mode: "01777"}},
+		"bad-size":     {{Path: tmp, Writable: true, Size: "1x"}},
+		"option-size":  {{Path: tmp, Writable: true, Size: "1m,uid=0"}},
+		"big-percent":  {{Path: tmp, Writable: true, Size: "200%"}},
 	} {
 		if err := validateCommandJailPrivateDirectories(dirs); err == nil {
 			t.Fatalf("%s: invalid private directories accepted: %+v", name, dirs)

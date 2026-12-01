@@ -86,9 +86,13 @@ type CommandJailConfig struct {
 // sockets below Path that stay reachable at the same path. They are pinned before
 // any mask is mounted and bound back afterwards.
 type PrivateDirectory struct {
-	Path     string   `json:"path"`
-	Source   string   `json:"source,omitempty"`
-	Writable bool     `json:"writable,omitempty"`
+	Path     string `json:"path"`
+	Source   string `json:"source,omitempty"`
+	Writable bool   `json:"writable,omitempty"`
+	// Mode and Size set the octal mode and tmpfs size option of a tmpfs.
+	// Empty means 0755 and 1 MiB read-only, or 0700 and 16 MiB writable.
+	Mode     string   `json:"mode,omitempty"`
+	Size     string   `json:"size,omitempty"`
 	Preserve []string `json:"preserve,omitempty"`
 }
 
