@@ -545,6 +545,7 @@ func (a *App) Router() http.Handler {
 		r.Use(requireUnixSocketTransport)
 	}
 	r.Use(a.authMiddleware)
+	r.Use(a.childPeerGuard)
 
 	if a.cfg.Metrics.Enabled && a.cfg.Metrics.Path != "" && a.metrics != nil {
 		r.Get(a.cfg.Metrics.Path, func(w http.ResponseWriter, r *http.Request) {
