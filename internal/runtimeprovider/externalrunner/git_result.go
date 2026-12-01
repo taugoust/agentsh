@@ -9,54 +9,84 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/runtimeprovider/artifact"
+	"github.com/agentsh/agentsh/internal/runtimeprovider/gitdraft"
 )
 
 const (
-	GitResultSchemaVersion = 1
+	GitResultSchemaVersion = 2
 	GitResultRecordName    = "git-result.json"
 	GitTerminalRecordName  = "git-terminal.json"
 )
 
+type GitTerminalRepository struct {
+	Name   string `json:"name"`
+	Intent string `json:"intent"`
+}
+
 type GitTerminalRecord struct {
-	SchemaVersion    int       `json:"schema_version"`
-	SessionID        string    `json:"session_id"`
-	VolumeID         string    `json:"volume_id"`
-	Intent           string    `json:"intent"`
-	VolumeDeleted    bool      `json:"volume_deleted,omitempty"`
-	ArtifactsDeleted bool      `json:"artifacts_deleted,omitempty"`
-	Complete         bool      `json:"complete,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	SchemaVersion    int                        `json:"schema_version"`
+	SessionID        string                     `json:"session_id"`
+	VolumeID         string                     `json:"volume_id"`
+	Intent           string                     `json:"intent,omitempty"`
+	InputArtifact    artifact.Descriptor        `json:"input_artifact,omitempty"`
+	Mapping          []gitdraft.RepositoryInput `json:"mapping,omitempty"`
+	Repositories     []GitTerminalRepository    `json:"repositories,omitempty"`
+	VolumeDeleted    bool                       `json:"volume_deleted"`
+	ArtifactsDeleted bool                       `json:"artifacts_deleted"`
+	Complete         bool                       `json:"complete"`
+	CreatedAt        time.Time                  `json:"created_at"`
+	UpdatedAt        time.Time                  `json:"updated_at"`
+}
+
+type GitRepositoryResultReport struct {
+	SchemaVersion  int    `json:"schema_version"`
+	SessionID      string `json:"session_id"`
+	VolumeID       string `json:"volume_id"`
+	Name           string `json:"name"`
+	BaselineCommit string `json:"baseline_commit"`
+	AssignedBranch string `json:"assigned_branch"`
+	ResultCommit   string `json:"result_commit"`
+	ResultSHA256   string `json:"result_sha256"`
+	ResultSize     int64  `json:"result_size"`
+	Changed        bool   `json:"changed"`
 }
 
 type GitResultRecord struct {
-	SchemaVersion   int                 `json:"schema_version"`
-	SessionID       string              `json:"session_id"`
-	VolumeID        string              `json:"volume_id"`
-	InputArtifactID string              `json:"input_artifact_id"`
-	InputSHA256     string              `json:"input_sha256"`
-	ResultArtifact  artifact.Descriptor `json:"result_artifact"`
-	BaselineCommit  string              `json:"baseline_commit"`
-	ResultCommit    string              `json:"result_commit"`
-	CreatedAt       time.Time           `json:"created_at"`
+	SchemaVersion   int                         `json:"schema_version"`
+	SessionID       string                      `json:"session_id"`
+	VolumeID        string                      `json:"volume_id"`
+	InputArtifactID string                      `json:"input_artifact_id"`
+	InputSHA256     string                      `json:"input_sha256"`
+	ResultArtifact  artifact.Descriptor         `json:"result_artifact"`
+	BaselineCommit  string                      `json:"baseline_commit,omitempty"`
+	ResultCommit    string                      `json:"result_commit,omitempty"`
+	Repositories    []gitdraft.RepositoryResult `json:"repositories,omitempty"`
+	CreatedAt       time.Time                   `json:"created_at"`
 }
 
 func (r GitResultRecord) Validate(request HostMonitorRequest) error {
-	if r.SchemaVersion != GitResultSchemaVersion || r.SessionID != request.SessionID ||
-		r.VolumeID != request.VolumeID ||
+	if r.SchemaVersion != GitResultSchemaVersion ||
+		r.SessionID != request.SessionID || r.VolumeID != request.VolumeID ||
 		request.InputArtifact == nil ||
 		r.InputArtifactID != request.InputArtifact.ArtifactID ||
 		r.InputSHA256 != request.InputArtifact.SHA256 ||
 		r.ResultArtifact.Validate() != nil ||
 		r.ResultArtifact.SessionID != request.SessionID ||
-		r.ResultArtifact.Kind != artifact.KindGitResultBundle ||
-		!validGitResultOID(r.BaselineCommit) ||
-		!validGitResultOID(r.ResultCommit) ||
-		r.BaselineCommit == r.ResultCommit ||
-		r.CreatedAt.IsZero() {
+		r.ResultArtifact.Kind != artifact.KindGitResultBundle || r.CreatedAt.IsZero() {
 		return fmt.Errorf(
-			"external runner Git result record is invalid or not bound to its immutable request",
+			"external runner Git result record is invalid or not bound to its request",
 		)
+	}
+	if len(r.Repositories) == 0 || len(r.Repositories) > gitdraft.MaxDraftRepositories ||
+		r.BaselineCommit != "" || r.ResultCommit != "" {
+		return fmt.Errorf("external runner multi-repository result roster is invalid")
+	}
+	lastName := ""
+	for _, repository := range r.Repositories {
+		if !gitdraft.ValidRepositoryResult(repository) || repository.Name <= lastName {
+			return fmt.Errorf("external runner repository result identity is invalid")
+		}
+		lastName = repository.Name
 	}
 	return nil
 }
@@ -89,11 +119,12 @@ func ReadGitResultRecord(stateDir string, request HostMonitorRequest) (GitResult
 		return GitResultRecord{}, err
 	}
 	var record GitResultRecord
-	if err := readStrictPrivateJSON(
-		filepath.Join(layout.HostDir, GitResultRecordName),
-		&record,
-	); err != nil {
+	recordPath := filepath.Join(layout.HostDir, GitResultRecordName)
+	if err := readStrictPrivateJSON(recordPath, &record); err != nil {
 		return GitResultRecord{}, err
+	}
+	if record.SchemaVersion != GitResultSchemaVersion {
+		return GitResultRecord{}, fmt.Errorf("unsupported Git Draft result state at %s", recordPath)
 	}
 	if err := record.Validate(request); err != nil {
 		return GitResultRecord{}, err

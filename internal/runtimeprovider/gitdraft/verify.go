@@ -9,15 +9,34 @@ import (
 	"strings"
 )
 
-func VerifyResultBundles(
+func VerifyMappedResultBundle(
 	ctx context.Context,
 	git string,
 	inputBundle, resultBundle *os.File,
-	baseline, result string,
+	baseline, result, assignedBranch string,
+) error {
+	if !validGitBranch(assignedBranch) {
+		return fmt.Errorf("Git Draft assigned branch identity is invalid")
+	}
+	return verifyResultBundleRef(
+		ctx,
+		git,
+		inputBundle,
+		resultBundle,
+		baseline,
+		result,
+		resultRef,
+	)
+}
+
+func verifyResultBundleRef(
+	ctx context.Context,
+	git string,
+	inputBundle, resultBundle *os.File,
+	baseline, result, expectedResultRef string,
 ) error {
 	if !cleanAbsolute(git) || inputBundle == nil || resultBundle == nil || !validOID(baseline) ||
-		!validOID(result) ||
-		baseline == result {
+		!validOID(result) || baseline == result || expectedResultRef == "" {
 		return fmt.Errorf("Git Draft verification identity is invalid")
 	}
 	temporary, err := os.MkdirTemp("", "agentsh-git-draft-verify-*")
@@ -91,7 +110,7 @@ func VerifyResultBundles(
 	if fields := strings.Fields(
 		strings.TrimSpace(resultHeads),
 	); len(fields) != 2 || fields[0] != result ||
-		fields[1] != resultRef {
+		fields[1] != expectedResultRef {
 		return fmt.Errorf("Git Draft result bundle has unexpected heads")
 	}
 	if _, err := run(
@@ -99,21 +118,26 @@ func VerifyResultBundles(
 		"--quiet",
 		"--no-tags",
 		resultPath,
-		resultRef+":"+resultRef,
+		expectedResultRef+":"+expectedResultRef,
 	); err != nil {
 		return err
 	}
-	if _, err := run("merge-base", "--is-ancestor", baselineRef, resultRef); err != nil {
+	if _, err := run(
+		"merge-base",
+		"--is-ancestor",
+		baselineRef,
+		expectedResultRef,
+	); err != nil {
 		return fmt.Errorf("Git Draft result history does not descend from its baseline: %w", err)
 	}
-	commits, err := run("rev-list", "--count", baselineRef+".."+resultRef)
+	commits, err := run("rev-list", "--count", baselineRef+".."+expectedResultRef)
 	if err != nil || strings.TrimSpace(commits) == "0" {
 		return fmt.Errorf("Git Draft result history is empty: %w", err)
 	}
 	if got, err := run(
 		"rev-parse",
 		"--verify",
-		resultRef+"^{commit}",
+		expectedResultRef+"^{commit}",
 	); err != nil ||
 		strings.TrimSpace(got) != result {
 		return fmt.Errorf("Git Draft result commit verification failed: %w", err)

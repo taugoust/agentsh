@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/externalrunner"
@@ -32,6 +33,43 @@ type workspaceBaselineReport struct {
 	Drift         []externalrunner.WorkspaceDrift `json:"drift"`
 }
 
+type gitDraftSealReport struct {
+	SchemaVersion int                         `json:"schema_version"`
+	SessionID     string                      `json:"session_id"`
+	VolumeID      string                      `json:"volume_id"`
+	Repositories  []gitdraft.RepositoryResult `json:"repositories"`
+}
+
+type gitDraftFinalizeReport struct {
+	SchemaVersion    int                                    `json:"schema_version"`
+	SessionID        string                                 `json:"session_id"`
+	VolumeID         string                                 `json:"volume_id"`
+	Repositories     []externalrunner.GitTerminalRepository `json:"repositories"`
+	Complete         bool                                   `json:"complete"`
+	VolumeDeleted    bool                                   `json:"volume_deleted"`
+	ArtifactsDeleted bool                                   `json:"artifacts_deleted"`
+}
+
+func gitDraftFinalizeReportForRecord(
+	record externalrunner.GitTerminalRecord,
+) gitDraftFinalizeReport {
+	repositories := make([]externalrunner.GitTerminalRepository, 0)
+	for _, repository := range record.Repositories {
+		if repository.Intent != "" {
+			repositories = append(repositories, repository)
+		}
+	}
+	return gitDraftFinalizeReport{
+		SchemaVersion:    record.SchemaVersion,
+		SessionID:        record.SessionID,
+		VolumeID:         record.VolumeID,
+		Repositories:     repositories,
+		Complete:         record.Complete,
+		VolumeDeleted:    record.VolumeDeleted,
+		ArtifactsDeleted: record.ArtifactsDeleted,
+	}
+}
+
 func newRuntimeWorkspaceCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:    "runtime-workspace",
@@ -49,16 +87,18 @@ func newRuntimeWorkspaceCmd() *cobra.Command {
 
 func newRuntimeWorkspaceFinalizeGitDraftCmd() *cobra.Command {
 	var stateDir string
+	var repository string
 	var intent string
 	cmd := &cobra.Command{
 		Use:   "finalize-git-draft SESSION_ID",
 		Short: "Delete stopped MicroVM Draft storage under an absorbing terminal intent",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			record, err := externalrunner.FinalizeGitDraftStorage(
+			record, err := externalrunner.FinalizeGitDraftRepositoryStorage(
 				cmd.Context(),
 				args[0],
 				stateDir,
+				repository,
 				intent,
 			)
 			if err != nil {
@@ -66,12 +106,14 @@ func newRuntimeWorkspaceFinalizeGitDraftCmd() *cobra.Command {
 			}
 			encoder := json.NewEncoder(cmd.OutOrStdout())
 			encoder.SetEscapeHTML(false)
-			return encoder.Encode(record)
+			return encoder.Encode(gitDraftFinalizeReportForRecord(record))
 		},
 	}
 	cmd.Flags().
 		StringVar(&stateDir, "state-dir", "", "exact protected AgentSH session state directory")
-	cmd.Flags().StringVar(&intent, "intent", "", "absorbing terminal intent: applied or discarded")
+	cmd.Flags().
+		StringVar(&repository, "repo", "", "exact mapped repository name; omit for all remaining")
+	cmd.Flags().StringVar(&intent, "intent", "", "terminal intent: applied or discarded")
 	_ = cmd.MarkFlagRequired("state-dir")
 	_ = cmd.MarkFlagRequired("intent")
 	return cmd
@@ -79,16 +121,18 @@ func newRuntimeWorkspaceFinalizeGitDraftCmd() *cobra.Command {
 
 func newRuntimeWorkspaceExportGitResultCmd() *cobra.Command {
 	var stateDir string
+	var repository string
 	var output string
 	cmd := &cobra.Command{
 		Use:   "export-git-result SESSION_ID",
 		Short: "Export an exact verified MicroVM Git Draft result bundle",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			record, err := externalrunner.ExportGitDraftResult(
+			record, err := externalrunner.ExportGitDraftRepositoryResult(
 				cmd.Context(),
 				args[0],
 				stateDir,
+				repository,
 				output,
 			)
 			if err != nil {
@@ -101,14 +145,16 @@ func newRuntimeWorkspaceExportGitResultCmd() *cobra.Command {
 	}
 	cmd.Flags().
 		StringVar(&stateDir, "state-dir", "", "exact protected AgentSH session state directory")
+	cmd.Flags().StringVar(&repository, "repo", "", "exact mapped repository name to export")
 	cmd.Flags().StringVar(&output, "output", "", "new private result bundle output path")
 	_ = cmd.MarkFlagRequired("state-dir")
+	_ = cmd.MarkFlagRequired("repo")
 	_ = cmd.MarkFlagRequired("output")
 	return cmd
 }
 
 func newRuntimeWorkspacePrepareGitInputCmd() *cobra.Command {
-	var repository string
+	var repositories []string
 	var output string
 	cmd := &cobra.Command{
 		Use:   "prepare-git-input",
@@ -119,7 +165,20 @@ func newRuntimeWorkspacePrepareGitInputCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			report, err := gitdraft.PrepareInputBundle(cmd.Context(), git, repository, output)
+			mapping := make(map[string]string, len(repositories))
+			for _, value := range repositories {
+				name, path, ok := strings.Cut(value, "=")
+				if !ok || name == "" || path == "" {
+					return fmt.Errorf("repository must use NAME=PATH syntax")
+				}
+				if _, exists := mapping[name]; exists {
+					return fmt.Errorf("repository name %q is duplicated", name)
+				}
+				mapping[name] = path
+			}
+			report, err := gitdraft.PrepareInputEnvelope(
+				cmd.Context(), git, mapping, output,
+			)
 			if err != nil {
 				return err
 			}
@@ -128,8 +187,13 @@ func newRuntimeWorkspacePrepareGitInputCmd() *cobra.Command {
 			return encoder.Encode(report)
 		},
 	}
-	cmd.Flags().StringVar(&repository, "repository", "", "canonical clean Git repository root")
-	cmd.Flags().StringVar(&output, "output", "", "new private Git bundle output path")
+	cmd.Flags().StringArrayVar(
+		&repositories,
+		"repository",
+		nil,
+		"canonical clean Git repository as NAME=PATH; repeat up to 32 times",
+	)
+	cmd.Flags().StringVar(&output, "output", "", "new private aggregate Git input artifact path")
 	_ = cmd.MarkFlagRequired("repository")
 	_ = cmd.MarkFlagRequired("output")
 	return cmd
@@ -148,6 +212,14 @@ func newRuntimeWorkspaceSealGitDraftCmd() *cobra.Command {
 			}
 			encoder := json.NewEncoder(cmd.OutOrStdout())
 			encoder.SetEscapeHTML(false)
+			if record.SchemaVersion == 2 {
+				return encoder.Encode(gitDraftSealReport{
+					SchemaVersion: record.SchemaVersion,
+					SessionID:     record.SessionID,
+					VolumeID:      record.VolumeID,
+					Repositories:  record.Repositories,
+				})
+			}
 			return encoder.Encode(record)
 		},
 	}

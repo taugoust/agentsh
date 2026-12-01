@@ -2,6 +2,7 @@ package guestcontrol
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -24,11 +26,107 @@ const (
 )
 
 type ArtifactTransfer struct {
-	Kind           string `json:"kind"`
-	SHA256         string `json:"sha256"`
-	Size           int64  `json:"size"`
-	BaselineCommit string `json:"baseline_commit,omitempty"`
-	ResultCommit   string `json:"result_commit,omitempty"`
+	Kind           string                       `json:"kind"`
+	SHA256         string                       `json:"sha256"`
+	Size           int64                        `json:"size"`
+	BaselineCommit string                       `json:"baseline_commit,omitempty"`
+	ResultCommit   string                       `json:"result_commit,omitempty"`
+	Repositories   []RepositoryArtifactIdentity `json:"repositories,omitempty"`
+}
+
+type RepositoryArtifactIdentity struct {
+	Name           string `json:"name"`
+	BaselineCommit string `json:"baseline_commit"`
+	AssignedBranch string `json:"assigned_branch"`
+	ResultCommit   string `json:"result_commit"`
+	ResultSHA256   string `json:"result_sha256"`
+	ResultSize     int64  `json:"result_size"`
+	Changed        bool   `json:"changed"`
+}
+
+func (identity *RepositoryArtifactIdentity) UnmarshalJSON(data []byte) error {
+	if err := rejectArtifactDuplicateJSONKeys(data); err != nil {
+		return err
+	}
+	type fields struct {
+		Name           *string `json:"name"`
+		BaselineCommit *string `json:"baseline_commit"`
+		AssignedBranch *string `json:"assigned_branch"`
+		ResultCommit   *string `json:"result_commit"`
+		ResultSHA256   *string `json:"result_sha256"`
+		ResultSize     *int64  `json:"result_size"`
+		Changed        *bool   `json:"changed"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var decoded fields
+	if err := decoder.Decode(&decoded); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return fmt.Errorf("Git Draft repository artifact identity is malformed")
+	}
+	if decoded.Name == nil || decoded.BaselineCommit == nil ||
+		decoded.AssignedBranch == nil || decoded.ResultCommit == nil ||
+		decoded.ResultSHA256 == nil || decoded.ResultSize == nil || decoded.Changed == nil {
+		return fmt.Errorf("Git Draft repository artifact identity omits required fields")
+	}
+	*identity = RepositoryArtifactIdentity{
+		Name: *decoded.Name, BaselineCommit: *decoded.BaselineCommit,
+		AssignedBranch: *decoded.AssignedBranch, ResultCommit: *decoded.ResultCommit,
+		ResultSHA256: *decoded.ResultSHA256, ResultSize: *decoded.ResultSize,
+		Changed: *decoded.Changed,
+	}
+	return nil
+}
+
+func rejectArtifactDuplicateJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := scanArtifactJSONValue(decoder); err != nil {
+		return fmt.Errorf("Git Draft artifact identity JSON is invalid: %w", err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("Git Draft artifact identity has trailing JSON")
+	}
+	return nil
+}
+
+func scanArtifactJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		seen := make(map[string]bool)
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok || seen[key] {
+				return fmt.Errorf("Git Draft artifact identity has duplicate keys")
+			}
+			seen[key] = true
+			if err := scanArtifactJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := scanArtifactJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	default:
+		return fmt.Errorf("Git Draft artifact identity JSON delimiter is invalid")
+	}
 }
 
 func (a ArtifactTransfer) Validate() error {
@@ -40,13 +138,34 @@ func (a ArtifactTransfer) Validate() error {
 	}
 	switch a.Kind {
 	case ArtifactKindGitInputBundle:
-		if a.BaselineCommit != "" || a.ResultCommit != "" {
+		if a.BaselineCommit != "" || a.ResultCommit != "" || len(a.Repositories) != 0 {
 			return fmt.Errorf("Git input byte transfer cannot claim result identity")
 		}
 	case ArtifactKindGitResultBundle:
-		if !validGitOID(a.BaselineCommit) || !validGitOID(a.ResultCommit) ||
-			a.BaselineCommit == a.ResultCommit {
-			return fmt.Errorf("Git result transfer commit identity is invalid")
+		if len(a.Repositories) == 0 {
+			if !validGitOID(a.BaselineCommit) || !validGitOID(a.ResultCommit) ||
+				a.BaselineCommit == a.ResultCommit {
+				return fmt.Errorf("Git result transfer commit identity is invalid")
+			}
+			return nil
+		}
+		if a.BaselineCommit != "" || a.ResultCommit != "" || len(a.Repositories) > 32 {
+			return fmt.Errorf("Git multi-repository result identity is invalid")
+		}
+		lastName := ""
+		for _, repository := range a.Repositories {
+			if !validArtifactRepositoryName(repository.Name) || repository.Name <= lastName ||
+				!validGitOID(repository.BaselineCommit) ||
+				!validGitOID(repository.ResultCommit) ||
+				!validArtifactBranch(repository.AssignedBranch) || repository.ResultSize < 0 ||
+				(repository.Changed && !validArtifactSHA256(repository.ResultSHA256)) ||
+				(!repository.Changed &&
+					(repository.ResultCommit != repository.BaselineCommit ||
+						repository.ResultSize != 0 || repository.ResultSHA256 != "")) ||
+				(repository.Changed != (repository.BaselineCommit != repository.ResultCommit)) {
+				return fmt.Errorf("Git multi-repository result entry is invalid")
+			}
+			lastName = repository.Name
 		}
 	}
 	return nil
@@ -104,7 +223,7 @@ func (c *Client) ImportArtifact(
 	if err != nil {
 		return contextOrError(ctx, err)
 	}
-	if response.Artifact == nil || *response.Artifact != transfer {
+	if response.Artifact == nil || !reflect.DeepEqual(*response.Artifact, transfer) {
 		return fmt.Errorf("guest artifact import response identity mismatch")
 	}
 	return nil
@@ -239,6 +358,45 @@ func readArtifactResponseFrom(
 		return Response{}, fmt.Errorf("guest artifact successful response included an error")
 	}
 	return response, nil
+}
+
+func validArtifactRepositoryName(value string) bool {
+	if len(value) == 0 || len(value) > 64 || value[0] == '.' ||
+		!isASCIILetterOrDigit(value[0]) {
+		return false
+	}
+	for _, character := range value[1:] {
+		if !isASCIILetterOrDigit(byte(character)) && character != '.' &&
+			character != '_' && character != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIILetterOrDigit(value byte) bool {
+	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' ||
+		value >= '0' && value <= '9'
+}
+
+func validArtifactBranch(value string) bool {
+	if value == "" || len(value) > 255 || strings.HasPrefix(value, "-") ||
+		strings.HasSuffix(value, ".") || strings.Contains(value, "..") ||
+		strings.Contains(value, "//") || strings.Contains(value, "@{") ||
+		strings.ContainsAny(value, " ~^:?*[\\\x00\r\n") {
+		return false
+	}
+	for _, part := range strings.Split(value, "/") {
+		if part == "" || part == "." || part == ".." || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+func validArtifactSHA256(value string) bool {
+	return len(value) == len("sha256:")+64 && strings.HasPrefix(value, "sha256:") &&
+		validSHA256Digest(value)
 }
 
 func validGitOID(value string) bool {

@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/guestcontrol"
@@ -27,23 +25,33 @@ var newGitSealControl = func(manifest guestcontrol.Manifest) (gitSealControl, er
 	return guestcontrol.NewVSockClient(manifest)
 }
 
-var verifyGitSealResult = func(
+var putGitSealResultArtifact = func(
+	ctx context.Context,
+	store *artifact.Store,
+	reader io.Reader,
+) (artifact.Descriptor, error) {
+	return store.Put(ctx, artifact.KindGitResultBundle, reader)
+}
+
+var writeGitSealResultRecord = WriteGitResultRecord
+
+var verifyGitSealMultiResult = func(
 	ctx context.Context,
 	input, result *os.File,
-	baseline, resultCommit string,
+	transfer guestcontrol.ArtifactTransfer,
 ) error {
 	git, err := runtimebin.Resolve("git")
 	if err != nil {
 		return err
 	}
-	return gitdraft.VerifyResultBundles(ctx, git, input, result, baseline, resultCommit)
+	return gitdraft.VerifyMultiRepositoryResult(ctx, git, input, result, transfer)
 }
 
-func ExportGitDraftResult(
+func ExportGitDraftRepositoryResult(
 	ctx context.Context,
-	sessionID, stateDir, output string,
-) (GitResultRecord, error) {
-	var result GitResultRecord
+	sessionID, stateDir, repository, output string,
+) (GitRepositoryResultReport, error) {
+	var report GitRepositoryResultReport
 	err := runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
@@ -58,65 +66,131 @@ func ExportGitDraftResult(
 		if err != nil {
 			return err
 		}
-		result, err = ReadGitResultRecord(stateDir, request)
+		record, err := ReadGitResultRecord(stateDir, request)
 		if err != nil {
 			return err
+		}
+		if record.SchemaVersion != GitResultSchemaVersion {
+			return fmt.Errorf("multi-repository Git Draft result is unavailable")
+		}
+		var selected *gitdraft.RepositoryResult
+		for index := range record.Repositories {
+			if record.Repositories[index].Name == repository {
+				selected = &record.Repositories[index]
+				break
+			}
+		}
+		if selected == nil {
+			return fmt.Errorf("Git Draft result repository is not mapped")
 		}
 		store, err := artifact.NewStore(stateDir, sessionID, guestcontrol.MaxArtifactTransferBytes)
 		if err != nil {
 			return err
 		}
-		file, descriptor, err := store.Open(
-			ctx,
-			result.ResultArtifact.ArtifactID,
-			artifact.KindGitResultBundle,
+		inputFile, inputDescriptor, err := store.Open(
+			ctx, request.InputArtifact.ArtifactID, artifact.KindGitInputBundle,
 		)
 		if err != nil {
 			return err
 		}
-		defer file.Close()
-		if descriptor != result.ResultArtifact {
-			return fmt.Errorf("Git result artifact identity changed before export")
+		defer inputFile.Close()
+		if inputDescriptor != *request.InputArtifact {
+			return fmt.Errorf("Git Draft input artifact identity changed")
 		}
-		output = filepath.Clean(strings.TrimSpace(output))
-		if !filepath.IsAbs(output) || output == string(filepath.Separator) {
-			return fmt.Errorf("Git result export path must be clean and absolute")
-		}
-		target, err := os.OpenFile(output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		resultFile, resultDescriptor, err := store.Open(
+			ctx, record.ResultArtifact.ArtifactID, artifact.KindGitResultBundle,
+		)
 		if err != nil {
 			return err
 		}
-		written, copyErr := io.CopyN(target, file, descriptor.Size)
-		syncErr := target.Sync()
-		closeErr := target.Close()
-		if err := errors.Join(
-			copyErr,
-			syncErr,
-			closeErr,
-		); err != nil ||
-			written != descriptor.Size {
-			_ = os.Remove(output)
-			return fmt.Errorf("export exact Git result artifact: %w", err)
+		defer resultFile.Close()
+		if resultDescriptor != record.ResultArtifact {
+			return fmt.Errorf("Git Draft result artifact identity changed")
+		}
+		transfer := guestcontrol.ArtifactTransfer{
+			Kind:   guestcontrol.ArtifactKindGitResultBundle,
+			SHA256: resultDescriptor.SHA256,
+			Size:   resultDescriptor.Size,
+		}
+		for _, result := range record.Repositories {
+			transfer.Repositories = append(transfer.Repositories,
+				guestcontrol.RepositoryArtifactIdentity{
+					Name: result.Name, BaselineCommit: result.BaselineCommit,
+					AssignedBranch: result.AssignedBranch,
+					ResultCommit:   result.ResultCommit, ResultSHA256: result.ResultSHA256,
+					ResultSize: result.ResultSize, Changed: result.Changed,
+				},
+			)
+		}
+		git, err := runtimebin.Resolve("git")
+		if err != nil {
+			return err
+		}
+		verified, err := gitdraft.ExportVerifiedRepositoryResult(
+			ctx, git, inputFile, resultFile, transfer, repository, output,
+		)
+		if err != nil {
+			return err
+		}
+		report = GitRepositoryResultReport{
+			SchemaVersion: 2, SessionID: sessionID, VolumeID: request.VolumeID,
+			Name: verified.Name, BaselineCommit: verified.BaselineCommit,
+			AssignedBranch: verified.AssignedBranch, ResultCommit: verified.ResultCommit,
+			ResultSHA256: verified.ResultSHA256, ResultSize: verified.ResultSize,
+			Changed: verified.Changed,
 		}
 		return nil
 	})
-	return result, err
+	return report, err
 }
 
-func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRecord, error) {
-	var result GitResultRecord
-	err := runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
+func SealGitDraft(
+	ctx context.Context,
+	sessionID, stateDir string,
+) (result GitResultRecord, resultErr error) {
+	var request HostMonitorRequest
+	var resultStore *artifact.Store
+	var resultDescriptor artifact.Descriptor
+	var resultArtifactOwned bool
+	defer func() {
+		if !resultArtifactOwned || resultStore == nil {
+			return
+		}
+		retained, recordErr := ReadGitResultRecord(stateDir, request)
+		if recordErr == nil && retained.ResultArtifact == resultDescriptor {
+			return
+		}
+		if recordErr != nil && !errors.Is(recordErr, os.ErrNotExist) {
+			resultErr = errors.Join(
+				resultErr,
+				fmt.Errorf(
+					"Git result publication state is ambiguous; retained artifact %s: %w",
+					resultDescriptor.ArtifactID,
+					recordErr,
+				),
+			)
+			return
+		}
+		resultErr = errors.Join(
+			resultErr,
+			resultStore.Delete(resultDescriptor.ArtifactID, artifact.KindGitResultBundle),
+		)
+	}()
+	resultErr = runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
 			return err
 		}
 		if manifest.SessionID != sessionID || manifest.Provider != ProviderName ||
-			manifest.State != runtimeprovider.StateReady ||
-			manifest.CleanupPending ||
-			manifest.CleanupComplete {
-			return fmt.Errorf("external Git Draft runtime is not ready for sealing")
+			(manifest.State != runtimeprovider.StateReady &&
+				manifest.State != runtimeprovider.StateStopped) ||
+			(manifest.State == runtimeprovider.StateReady &&
+				(manifest.CleanupPending || manifest.CleanupComplete)) ||
+			(manifest.State == runtimeprovider.StateStopped &&
+				(!manifest.CleanupComplete || manifest.CleanupPending)) {
+			return fmt.Errorf("external Git Draft runtime is not reviewable")
 		}
-		request, err := ReadHostMonitorRequest(stateDir)
+		request, err = ReadHostMonitorRequest(stateDir)
 		if err != nil {
 			return err
 		}
@@ -129,7 +203,14 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 		if err != nil {
 			return err
 		}
+		resultStore = store
 		if existing, readErr := ReadGitResultRecord(stateDir, request); readErr == nil {
+			if manifest.State == runtimeprovider.StateStopped {
+				status, statusErr := ReadHostMonitorStatus(stateDir)
+				if statusErr != nil || !hostMonitorStatusTerminal(status) {
+					return fmt.Errorf("stopped Git Draft lacks terminal monitor evidence")
+				}
+			}
 			file, descriptor, openErr := store.Open(
 				ctx,
 				existing.ResultArtifact.ArtifactID,
@@ -146,6 +227,8 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 			return nil
 		} else if !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
+		} else if manifest.State != runtimeprovider.StateReady {
+			return fmt.Errorf("stopped Git Draft has no retained verified result")
 		}
 		status, err := ReadHostMonitorStatus(stateDir)
 		if err != nil {
@@ -202,14 +285,19 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 			_ = writer.CloseWithError(exportErr)
 			exported <- exportResult{transfer: transfer, err: exportErr}
 		}()
-		descriptor, putErr := store.Put(ctx, artifact.KindGitResultBundle, reader)
+		descriptor, putErr := putGitSealResultArtifact(ctx, store, reader)
+		if descriptor.ArtifactID != "" {
+			resultDescriptor = descriptor
+			resultArtifactOwned = true
+		}
 		_ = reader.CloseWithError(putErr)
 		export := <-exported
 		if err := errors.Join(putErr, export.err); err != nil {
 			return fmt.Errorf("persist sealed Git result artifact: %w", err)
 		}
-		if descriptor.SHA256 != export.transfer.SHA256 || descriptor.Size != export.transfer.Size ||
-			export.transfer.Validate() != nil {
+		if len(export.transfer.Repositories) == 0 ||
+			descriptor.SHA256 != export.transfer.SHA256 ||
+			descriptor.Size != export.transfer.Size || export.transfer.Validate() != nil {
 			_ = store.Delete(descriptor.ArtifactID, artifact.KindGitResultBundle)
 			return fmt.Errorf("sealed Git result host and guest identities differ")
 		}
@@ -237,15 +325,21 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 		if resultDescriptor != descriptor {
 			return fmt.Errorf("Git result artifact changed before verification")
 		}
-		if err := verifyGitSealResult(
-			ctx,
-			inputFile,
-			resultFile,
-			export.transfer.BaselineCommit,
-			export.transfer.ResultCommit,
-		); err != nil {
+		verifyErr := verifyGitSealMultiResult(
+			ctx, inputFile, resultFile, export.transfer,
+		)
+		if verifyErr != nil {
 			_ = store.Delete(descriptor.ArtifactID, artifact.KindGitResultBundle)
-			return fmt.Errorf("verify sealed Git result: %w", err)
+			return fmt.Errorf("verify sealed Git result: %w", verifyErr)
+		}
+		repositoryResults := make([]gitdraft.RepositoryResult, 0, len(export.transfer.Repositories))
+		for _, repository := range export.transfer.Repositories {
+			repositoryResults = append(repositoryResults, gitdraft.RepositoryResult{
+				Name: repository.Name, BaselineCommit: repository.BaselineCommit,
+				AssignedBranch: repository.AssignedBranch,
+				ResultCommit:   repository.ResultCommit, ResultSHA256: repository.ResultSHA256,
+				ResultSize: repository.ResultSize, Changed: repository.Changed,
+			})
 		}
 		result = GitResultRecord{
 			SchemaVersion:   GitResultSchemaVersion,
@@ -256,12 +350,14 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 			ResultArtifact:  descriptor,
 			BaselineCommit:  export.transfer.BaselineCommit,
 			ResultCommit:    export.transfer.ResultCommit,
+			Repositories:    repositoryResults,
 			CreatedAt:       time.Now().UTC(),
 		}
-		if err := WriteGitResultRecord(stateDir, request, result); err != nil {
+		if err := writeGitSealResultRecord(stateDir, request, result); err != nil {
 			return err
 		}
+		resultArtifactOwned = false
 		return nil
 	})
-	return result, err
+	return result, resultErr
 }

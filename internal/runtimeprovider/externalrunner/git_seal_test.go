@@ -6,9 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
-	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,12 @@ func (c *fakeGitSealControl) ExportArtifact(
 	sum := sha256.Sum256(c.data)
 	return guestcontrol.ArtifactTransfer{
 		Kind: kind, SHA256: "sha256:" + hex.EncodeToString(sum[:]), Size: int64(len(c.data)),
-		BaselineCommit: strings.Repeat("1", 40), ResultCommit: strings.Repeat("2", 40),
+		Repositories: []guestcontrol.RepositoryArtifactIdentity{{
+			Name: "api", BaselineCommit: strings.Repeat("1", 40),
+			AssignedBranch: "develop", ResultCommit: strings.Repeat("2", 40),
+			ResultSHA256: "sha256:" + hex.EncodeToString(sum[:]),
+			ResultSize:   int64(len(c.data)), Changed: true,
+		}},
 	}, nil
 }
 
@@ -76,12 +82,19 @@ func TestSealGitDraftPersistsExactResultAndIsIdempotent(t *testing.T) {
 	}
 	control := &fakeGitSealControl{data: []byte("sealed result bundle")}
 	previousControl := newGitSealControl
-	previousVerify := verifyGitSealResult
+	previousVerify := verifyGitSealMultiResult
 	newGitSealControl = func(guestcontrol.Manifest) (gitSealControl, error) { return control, nil }
-	verifyGitSealResult = func(context.Context, *os.File, *os.File, string, string) error {
+	verifyGitSealMultiResult = func(
+		context.Context, *os.File, *os.File, guestcontrol.ArtifactTransfer,
+	) error {
 		return nil
 	}
-	defer func() { newGitSealControl = previousControl; verifyGitSealResult = previousVerify }()
+	previousRecordWrite := writeGitSealResultRecord
+	defer func() {
+		newGitSealControl = previousControl
+		verifyGitSealMultiResult = previousVerify
+		writeGitSealResultRecord = previousRecordWrite
+	}()
 
 	// The delivery copy is guest-visible and therefore untrusted. Corrupting it
 	// after readiness must not alter the host-authoritative manifest used to seal.
@@ -94,43 +107,94 @@ func TestSealGitDraftPersistsExactResultAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first, err := SealGitDraft(context.Background(), request.SessionID, stateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.BaselineCommit != strings.Repeat("1", 40) ||
-		first.ResultCommit != strings.Repeat("2", 40) ||
-		first.ResultArtifact.Kind != artifact.KindGitResultBundle {
-		t.Fatalf("sealed result = %+v", first)
-	}
-	exportPath := filepath.Join(t.TempDir(), "result.bundle")
-	exportedRecord, err := ExportGitDraftResult(
-		context.Background(),
-		request.SessionID,
+	store, err := artifact.NewStore(
 		stateDir,
-		exportPath,
+		request.SessionID,
+		guestcontrol.MaxArtifactTransferBytes,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exportedRecord != first {
-		t.Fatalf("exported record = %+v", exportedRecord)
+	verifyGitSealMultiResult = func(
+		context.Context, *os.File, *os.File, guestcontrol.ArtifactTransfer,
+	) error {
+		return errors.New("injected post-store verification failure")
 	}
-	if exportedData, err := os.ReadFile(
-		exportPath,
-	); err != nil ||
-		string(exportedData) != string(control.data) {
-		t.Fatalf("exported data = %q, %v", exportedData, err)
+	if _, err := SealGitDraft(context.Background(), request.SessionID, stateDir); err == nil {
+		t.Fatal("post-store verification failure was not reported")
+	}
+	verifyGitSealMultiResult = func(
+		context.Context, *os.File, *os.File, guestcontrol.ArtifactTransfer,
+	) error {
+		return nil
+	}
+	artifacts, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, descriptor := range artifacts {
+		if descriptor.Kind == artifact.KindGitResultBundle {
+			t.Fatal("post-store verification failure left an orphan result")
+		}
+	}
+	writeGitSealResultRecord = func(string, HostMonitorRequest, GitResultRecord) error {
+		return errors.New("injected pre-publication failure")
+	}
+	if _, err := SealGitDraft(context.Background(), request.SessionID, stateDir); err == nil {
+		t.Fatal("result-record publication failure was not reported")
+	}
+	artifacts, err = store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, descriptor := range artifacts {
+		if descriptor.Kind == artifact.KindGitResultBundle {
+			t.Fatal("unpublished result artifact was not cleaned up")
+		}
+	}
+	writeGitSealResultRecord = func(
+		stateDir string, request HostMonitorRequest, record GitResultRecord,
+	) error {
+		if err := previousRecordWrite(stateDir, request, record); err != nil {
+			return err
+		}
+		return errors.New("injected error after record publication")
+	}
+	if _, err := SealGitDraft(context.Background(), request.SessionID, stateDir); err == nil {
+		t.Fatal("ambiguous record publication failure was not reported")
+	}
+	published, err := ReadGitResultRecord(stateDir, request)
+	if err != nil {
+		t.Fatalf("valid published result was lost after ambiguous error: %v", err)
+	}
+	publishedFile, _, err := store.Open(
+		context.Background(), published.ResultArtifact.ArtifactID, artifact.KindGitResultBundle,
+	)
+	if err != nil {
+		t.Fatalf("published result artifact was deleted: %v", err)
+	}
+	_ = publishedFile.Close()
+	writeGitSealResultRecord = previousRecordWrite
+	first, err := SealGitDraft(context.Background(), request.SessionID, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.SchemaVersion != GitResultSchemaVersion || len(first.Repositories) != 1 ||
+		first.Repositories[0].Name != "api" ||
+		first.Repositories[0].BaselineCommit != strings.Repeat("1", 40) ||
+		first.Repositories[0].ResultCommit != strings.Repeat("2", 40) ||
+		first.ResultArtifact.Kind != artifact.KindGitResultBundle {
+		t.Fatalf("sealed result = %+v", first)
 	}
 
 	second, err := SealGitDraft(context.Background(), request.SessionID, stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second != first || control.calls != 1 {
+	if !reflect.DeepEqual(second, first) || control.calls != 3 {
 		t.Fatalf("idempotent seal = %+v calls=%d", second, control.calls)
 	}
-	store, err := artifact.NewStore(
+	store, err = artifact.NewStore(
 		stateDir,
 		request.SessionID,
 		guestcontrol.MaxArtifactTransferBytes,
@@ -172,40 +236,8 @@ func TestSealGitDraftPersistsExactResultAndIsIdempotent(t *testing.T) {
 	if err := runtimeprovider.WriteManifest(stateDir, providerManifest); err != nil {
 		t.Fatal(err)
 	}
-	deletedVolumes := 0
-	previousDelete := deleteGitDraftVolume
-	deleteGitDraftVolume = func(context.Context, WorkspaceVolumeRequest, string) error {
-		deletedVolumes++
-		return nil
-	}
-	defer func() { deleteGitDraftVolume = previousDelete }()
-	terminal, err := FinalizeGitDraftStorage(
-		context.Background(),
-		request.SessionID,
-		stateDir,
-		"applied",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !terminal.Complete || !terminal.VolumeDeleted || !terminal.ArtifactsDeleted ||
-		deletedVolumes != 1 {
-		t.Fatalf("terminal = %+v deletes=%d", terminal, deletedVolumes)
-	}
-	if _, err := FinalizeGitDraftStorage(
-		context.Background(),
-		request.SessionID,
-		stateDir,
-		"applied",
-	); err != nil {
-		t.Fatalf("repeated finalization: %v", err)
-	}
-	if _, err := FinalizeGitDraftStorage(
-		context.Background(),
-		request.SessionID,
-		stateDir,
-		"discarded",
-	); err == nil {
-		t.Fatal("conflicting terminal intent was accepted")
+	stoppedSeal, err := SealGitDraft(context.Background(), request.SessionID, stateDir)
+	if err != nil || !reflect.DeepEqual(stoppedSeal, first) {
+		t.Fatalf("retained stopped seal = %+v, %v; want %+v", stoppedSeal, err, first)
 	}
 }

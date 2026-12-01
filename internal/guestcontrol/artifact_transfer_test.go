@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +28,8 @@ func (h *artifactTestHandler) ImportArtifact(
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) != transfer.Size || artifactTestTransfer(transfer.Kind, data) != transfer {
+	if int64(len(data)) != transfer.Size ||
+		!reflect.DeepEqual(artifactTestTransfer(transfer.Kind, data), transfer) {
 		return ErrArtifactTestIdentity
 	}
 	h.imported = data
@@ -92,9 +95,57 @@ func TestClientTransfersAuthenticatedProtocolV3Artifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resultTransfer != artifactTestTransfer(ArtifactKindGitResultBundle, handler.exported) ||
+	if !reflect.DeepEqual(
+		resultTransfer,
+		artifactTestTransfer(ArtifactKindGitResultBundle, handler.exported),
+	) ||
 		!bytes.Equal(result.Bytes(), handler.exported) {
 		t.Fatalf("export = %+v %q", resultTransfer, result.Bytes())
+	}
+}
+
+func TestMultiRepositoryTransferRequiresExplicitUnchangedIdentityFields(t *testing.T) {
+	entry := `{"name":"api","baseline_commit":"1111111111111111111111111111111111111111",` +
+		`"assigned_branch":"main",` +
+		`"result_commit":"1111111111111111111111111111111111111111",` +
+		`"result_sha256":"","result_size":0,"changed":false}`
+	prefix := `{"kind":"git-result-bundle",` +
+		`"sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+		`"size":12,"repositories":[`
+	decode := func(input string) error {
+		var transfer ArtifactTransfer
+		if err := json.Unmarshal([]byte(input), &transfer); err != nil {
+			return err
+		}
+		return transfer.Validate()
+	}
+	if err := decode(prefix + entry + `]}`); err != nil {
+		t.Fatalf("valid unchanged transfer rejected: %v", err)
+	}
+	tests := []struct {
+		name string
+		json string
+	}{
+		{"missing changed", strings.Replace(entry, `,"changed":false`, "", 1)},
+		{"null changed", strings.Replace(entry, `"changed":false`, `"changed":null`, 1)},
+		{"missing result hash", strings.Replace(entry, `,"result_sha256":""`, "", 1)},
+		{
+			"null result hash",
+			strings.Replace(entry, `"result_sha256":""`, `"result_sha256":null`, 1),
+		},
+		{"missing result size", strings.Replace(entry, `,"result_size":0`, "", 1)},
+		{"null result size", strings.Replace(entry, `"result_size":0`, `"result_size":null`, 1)},
+		{
+			"duplicate changed",
+			strings.Replace(entry, `,"changed":false`, `,"changed":false,"changed":true`, 1),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := decode(prefix + test.json + `]}`); err == nil {
+				t.Fatal("transfer with missing, null, or duplicate field was accepted")
+			}
+		})
 	}
 }
 
