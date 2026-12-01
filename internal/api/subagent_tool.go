@@ -29,6 +29,7 @@ const (
 	maxDraftSubagentConcurrency        = 2
 	maxSubagentTextBytes               = 2 * 1024 * 1024
 	subagentDeadlineEpochMSEnvironment = "AGENTSH_SUBAGENT_DEADLINE_EPOCH_MS"
+	piAutoModeEnvironment              = "PI_AUTO"
 )
 
 type spawnSubagentToolRequest struct {
@@ -170,6 +171,23 @@ func (a *App) spawnSubagentTool(w http.ResponseWriter, r *http.Request) {
 	isolation, err := validateSubagentIsolation(req.Mode)
 	if err != nil {
 		writeToolError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isolation == "draft" && (len(r.Header.Values(childCapabilityHeader)) != 0 ||
+		!a.authorizeRemoteSubagentControl(r, sessionID)) {
+		writeToolError(
+			w,
+			http.StatusForbidden,
+			"Draft subagents require the authenticated top-level detached frontend",
+		)
+		return
+	}
+	if isolation == "draft" && strings.TrimSpace(os.Getenv(piAutoModeEnvironment)) == "1" {
+		writeToolError(
+			w,
+			http.StatusForbidden,
+			"Draft subagents cannot be started from a PI_AUTO worker",
+		)
 		return
 	}
 	runtime, err := subagentRuntimeForIsolation(a, isolation)

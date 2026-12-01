@@ -87,15 +87,62 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	return err
 }
 
+func (c *Client) PrepareRemoteSubagent(
+	ctx context.Context,
+	prepare RemoteSubagentPrepareRequest,
+) (RemoteSubagentPrepared, error) {
+	if err := prepare.Validate(); err != nil {
+		return RemoteSubagentPrepared{}, err
+	}
+	request := c.newRequest("prepare_remote_subagent")
+	request.RemoteSubagentPrepare = &prepare
+	response, err := c.exchangeRequest(ctx, request)
+	if err != nil {
+		return RemoteSubagentPrepared{}, err
+	}
+	if response.RemoteSubagentPrepared == nil || response.RemoteSubagentPrepared.Validate() != nil {
+		return RemoteSubagentPrepared{}, errors.New(
+			"guest control response omitted a valid remote subagent capability",
+		)
+	}
+	return *response.RemoteSubagentPrepared, nil
+}
+
+func (c *Client) ActivateRemoteSubagent(ctx context.Context, capability string) error {
+	return c.exchangeRemoteSubagentLifecycle(ctx, "activate_remote_subagent", capability)
+}
+
+func (c *Client) RevokeRemoteSubagent(ctx context.Context, capability string) error {
+	return c.exchangeRemoteSubagentLifecycle(ctx, "revoke_remote_subagent", capability)
+}
+
+func (c *Client) exchangeRemoteSubagentLifecycle(
+	ctx context.Context,
+	operation string,
+	capability string,
+) error {
+	request := c.newRequest(operation)
+	request.RemoteSubagentCapability = capability
+	if err := request.ValidateRemoteSubagent(); err != nil {
+		return err
+	}
+	_, err := c.exchangeRequest(ctx, request)
+	return err
+}
+
 func (c *Client) exchange(ctx context.Context, operation string) (Response, error) {
+	return c.exchangeRequest(ctx, c.newRequest(operation))
+}
+
+func (c *Client) exchangeRequest(ctx context.Context, request Request) (Response, error) {
 	if c == nil || c.dial == nil {
 		return Response{}, fmt.Errorf("guest control client is unavailable")
 	}
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
-	request := c.newRequest(operation)
 	requestID := request.RequestID
+	operation := request.Type
 	conn, err := c.dial(ctx, c.manifest.VSockCID, c.manifest.VSockPort)
 	if err != nil {
 		return Response{}, fmt.Errorf("dial guest control endpoint: %w", err)

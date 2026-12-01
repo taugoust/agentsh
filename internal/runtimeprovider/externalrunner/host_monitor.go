@@ -492,14 +492,22 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 		if err == nil {
 			err = hostEgressBrokerHealth(broker)
 		}
+		frontendToken := ""
+		if err == nil {
+			frontendToken, err = newProviderSecret()
+			if err == nil && frontendToken == handshake.EventToken {
+				err = fmt.Errorf("host and guest frontend credentials must be distinct")
+			}
+		}
 		if err == nil {
 			secret := HostMonitorGuestSecret{
-				SchemaVersion: HostMonitorSchemaVersionV1,
-				MonitorID:     request.MonitorID,
-				SessionID:     request.SessionID,
-				Generation:    handshake.Generation,
-				IncarnationID: handshake.IncarnationID,
-				EventToken:    handshake.EventToken,
+				SchemaVersion:   HostMonitorSchemaVersionV1,
+				MonitorID:       request.MonitorID,
+				SessionID:       request.SessionID,
+				Generation:      handshake.Generation,
+				IncarnationID:   handshake.IncarnationID,
+				EventToken:      frontendToken,
+				GuestEventToken: handshake.EventToken,
 			}
 			if secretErr := WriteHostMonitorGuestSecret(
 				stateDir,
@@ -524,6 +532,19 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 				err = relayPathErr
 			} else {
 				relay, err = deps.newRelay(layout.RelayPath, control)
+				if err == nil {
+					if configurable, ok := relay.(interface {
+						ConfigureSubagents(
+							string, string, string, *guestcontrol.HostSubagentRuntime, ...string,
+						) error
+					}); ok {
+						err = configurable.ConfigureSubagents(
+							request.SessionID, frontendToken, handshake.EventToken,
+							request.HostSubagents,
+							stateDir,
+						)
+					}
+				}
 				if err == nil {
 					err = hostEgressBrokerHealth(broker)
 				}

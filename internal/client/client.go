@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type Client struct {
 	baseURL              string
 	apiKey               string
 	detachedControlToken string
+	unixSocket           string
 	httpClient           *http.Client
 }
 
@@ -54,6 +56,7 @@ func NewWithTimeout(baseURL string, apiKey string, timeout time.Duration) *Clien
 		timeout = DefaultClientTimeout
 	}
 	hc := &http.Client{Timeout: timeout}
+	unixSocket := ""
 	if u, err := url.Parse(baseURL); err == nil && strings.EqualFold(u.Scheme, "unix") {
 		sock := u.Path
 		if sock == "" {
@@ -63,6 +66,11 @@ func NewWithTimeout(baseURL string, apiKey string, timeout time.Duration) *Clien
 		}
 		sock = strings.TrimSpace(sock)
 		if sock != "" {
+			if filepath.IsAbs(sock) && filepath.Clean(sock) == sock &&
+				u.RawQuery == "" && u.Fragment == "" && u.User == nil &&
+				!strings.ContainsAny(sock, "\x00\r\n") {
+				unixSocket = sock
+			}
 			dialer := &net.Dialer{}
 			hc.Transport = &http.Transport{
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -75,6 +83,7 @@ func NewWithTimeout(baseURL string, apiKey string, timeout time.Duration) *Clien
 	return &Client{
 		baseURL:    baseURL,
 		apiKey:     apiKey,
+		unixSocket: unixSocket,
 		httpClient: hc,
 	}
 }

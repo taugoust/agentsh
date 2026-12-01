@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-go test ./internal/api -run '^Test(Subagent|ValidateSpawnSubagentRequest|SplitCommandArgs|ParsePiJSONFinal|AppendSubagentTaskArgs|PrepareSubagentPiDirs|WithEnvOverrides)'
+tests='^Test(Subagent|ValidateSpawnSubagentRequest|SplitCommandArgs|ParsePiJSONFinal|'
+tests+='AppendSubagentTaskArgs|PrepareSubagentPiDirs|WithEnvOverrides|Remote|ResolveRemote|Draft)'
+go test ./internal/api -run "$tests"
+go test ./internal/piprotocol ./internal/guestcontrol

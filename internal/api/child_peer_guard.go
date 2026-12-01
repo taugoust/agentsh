@@ -267,6 +267,9 @@ func (a *App) childPeerGuard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if a.guardChildCapabilityHeader(w, r, next) {
+			return
+		}
 		peer := unixHTTPPeerFromRequest(r)
 		if !peer.Supported || peer.PID <= 0 {
 			next.ServeHTTP(w, r)
@@ -311,6 +314,100 @@ func (a *App) childPeerGuard(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), ctxKeyChildPeer, identity)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (a *App) guardChildCapabilityHeader(
+	w http.ResponseWriter,
+	r *http.Request,
+	next http.Handler,
+) bool {
+	values := r.Header.Values(childCapabilityHeader)
+	if len(values) == 0 {
+		return false
+	}
+	deny := func(message string) bool {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorChildCapabilityInvalid,
+			message,
+			"",
+			errChildCapabilityInvalid,
+		)
+		return true
+	}
+	if len(values) != 1 || strings.TrimSpace(values[0]) != values[0] {
+		return deny("child capability header is ambiguous")
+	}
+	digest, err := parseChildCapabilityToken(values[0])
+	if err != nil {
+		return deny("child capability header is invalid")
+	}
+	a.childCapabilityMu.Lock()
+	record := a.childCapabilities[digest]
+	known := record != nil && !record.revoked
+	remote := known && record.remote
+	a.childCapabilityMu.Unlock()
+	if !known {
+		return deny("child capability is unknown or revoked")
+	}
+	if !remote {
+		return false
+	}
+	access, routeSessionID := childPeerRouteAccess(r)
+	if access == childPeerRefuse || strings.Contains(r.URL.Path, "/tools/spawn_subagent") {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorChildParentOnly,
+			"this endpoint is reserved for the parent agent",
+			"",
+			errChildCapabilityInvalid,
+		)
+		return true
+	}
+	sessionID := routeSessionID
+	if sessionID == "" {
+		if a.detachedRuntime == nil {
+			writeToolDomainError(
+				w,
+				http.StatusForbidden,
+				toolErrorChildCapabilityInvalid,
+				"remote child capability session is unavailable",
+				"",
+				errChildCapabilityInvalid,
+			)
+			return true
+		}
+		sessionID = a.detachedRuntime.Metadata().SessionID
+	}
+	claim, err := a.authenticateChildCapability(r.Context(), r, sessionID)
+	if err == nil && (claim == nil || !claim.remote || claim.digest != digest) {
+		err = errChildCapabilityInvalid
+	}
+	if err == nil && routeSessionID != "" && routeSessionID != claim.sessionID {
+		err = errChildCapabilityInvalid
+	}
+	if err == nil {
+		err = claim.validate()
+	}
+	if err != nil {
+		writeToolDomainError(
+			w,
+			http.StatusForbidden,
+			toolErrorChildCapabilityInvalid,
+			err.Error(),
+			"",
+			err,
+		)
+		return true
+	}
+	identity := childPeerIdentity{
+		digest: claim.digest, sessionID: claim.sessionID, exact: true,
+	}
+	ctx := context.WithValue(r.Context(), ctxKeyChildPeer, identity)
+	next.ServeHTTP(w, r.WithContext(ctx))
+	return true
 }
 
 func writeChildPeerLookupError(w http.ResponseWriter, err error) {
@@ -454,7 +551,7 @@ func (a *App) childPeerCandidates() ([]childPeerCandidate, []chan struct{}) {
 	var pending []chan struct{}
 	for digest, record := range a.childCapabilities {
 		switch {
-		case record == nil || record.revoked:
+		case record == nil || record.revoked || record.remote:
 		case !record.active:
 			pending = append(pending, record.ready)
 		default:

@@ -88,7 +88,10 @@ func listApprovalsForWatch(
 			if !isDetachedSupervisorReachable(meta) {
 				continue
 			}
-			c := client.New("unix://"+meta.SupervisorSock, "")
+			c, _, err := detachedClientForSession(meta.SessionID)
+			if err != nil {
+				continue
+			}
 			items, err := c.ListApprovals(cmd.Context())
 			if err != nil {
 				continue
@@ -145,7 +148,11 @@ func resolveApprovalAcrossDetached(cmd *cobra.Command, id, decision, reason, sco
 		if !isDetachedSupervisorReachable(meta) {
 			continue
 		}
-		c := client.New("unix://"+meta.SupervisorSock, "")
+		c, _, err := detachedClientForSession(meta.SessionID)
+		if err != nil {
+			lastErr = err
+			continue
+		}
 		if err := c.ResolveApprovalWithScope(
 			cmd.Context(),
 			id,

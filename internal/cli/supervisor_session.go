@@ -436,6 +436,7 @@ var detachedSupervisorRuntimeEnvKeys = []string{
 	"AGENTSH_DRAFT_SUBAGENT_ARGS",
 	"AGENTSH_DRAFT_SUBAGENT_HOME",
 	"AGENTSH_DRAFT_SUBAGENT_STATE_DIR",
+	"PI_AUTO",
 	// Host-only callback coordinates let a v3 runtime monitor delegate unknown
 	// egress decisions to the still-active trusted parent subagent request. They
 	// are service environment, never session command environment.
@@ -1276,12 +1277,19 @@ func detachedClientForSession(sessionID string) (*client.Client, supervisorMetad
 	// transport alive for the server-owned finalization bound; individual
 	// identity handshakes still use their explicit short contexts below.
 	c := client.NewWithTimeout("unix://"+meta.SupervisorSock, "", detachedReviewClientTimeout)
+	c, err = authenticateDetachedRelayClient(c, meta)
+	if err != nil {
+		return nil, supervisorMetadata{}, err
+	}
+	if os.Getenv("AGENTSH_CHILD_CAPABILITY") != "" {
+		meta.EventToken = ""
+	}
 	handshakeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := validateDetachedRuntimeHandshake(handshakeCtx, c, meta); err != nil {
 		return nil, supervisorMetadata{}, err
 	}
-	return c.WithDetachedControlToken(meta.EventToken), meta, nil
+	return c, meta, nil
 }
 
 func detachedRuntimeHandshakeStatus(

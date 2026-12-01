@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -269,7 +270,8 @@ func (h Handshake) Validate(manifest Manifest) error {
 		(manifest.ProtocolVersion == ProtocolVersionV3 ||
 			manifest.ProtocolVersion == ProtocolVersionV4) &&
 			(!slices.Contains(h.Capabilities, "artifact_import") ||
-				!slices.Contains(h.Capabilities, "artifact_export")) ||
+				!slices.Contains(h.Capabilities, "artifact_export") ||
+				!slices.Contains(h.Capabilities, "remote_subagents")) ||
 		manifest.ProtocolVersion == ProtocolVersionV4 &&
 			(!slices.Contains(h.Capabilities, "host_egress_proxy") ||
 				!h.EgressReady ||
@@ -280,12 +282,15 @@ func (h Handshake) Validate(manifest Manifest) error {
 }
 
 type Request struct {
-	ProtocolVersion int               `json:"protocol_version"`
-	Type            string            `json:"type"`
-	LaunchNonce     string            `json:"launch_nonce"`
-	ControlToken    string            `json:"control_token"`
-	RequestID       string            `json:"request_id,omitempty"`
-	Artifact        *ArtifactTransfer `json:"artifact,omitempty"`
+	ProtocolVersion          int                           `json:"protocol_version"`
+	Type                     string                        `json:"type"`
+	LaunchNonce              string                        `json:"launch_nonce"`
+	ControlToken             string                        `json:"control_token"`
+	RequestID                string                        `json:"request_id,omitempty"`
+	Artifact                 *ArtifactTransfer             `json:"artifact,omitempty"`
+	RemoteSubagentPrepare    *RemoteSubagentPrepareRequest `json:"remote_subagent_prepare,omitempty"`
+	RemoteSubagentCapability string                        `json:"capability,omitempty"`
+	RemoteSubagentResult     *RemoteSubagentResultTransfer `json:"remote_subagent_result,omitempty"`
 }
 
 type ExecProbeResult struct {
@@ -295,14 +300,112 @@ type ExecProbeResult struct {
 }
 
 type Response struct {
-	ProtocolVersion int               `json:"protocol_version"`
-	Type            string            `json:"type"`
-	RequestID       string            `json:"request_id,omitempty"`
-	OK              bool              `json:"ok"`
-	Error           string            `json:"error,omitempty"`
-	Handshake       *Handshake        `json:"handshake,omitempty"`
-	ExecProbe       *ExecProbeResult  `json:"exec_probe,omitempty"`
-	Artifact        *ArtifactTransfer `json:"artifact,omitempty"`
+	ProtocolVersion            int                         `json:"protocol_version"`
+	Type                       string                      `json:"type"`
+	RequestID                  string                      `json:"request_id,omitempty"`
+	OK                         bool                        `json:"ok"`
+	Error                      string                      `json:"error,omitempty"`
+	Handshake                  *Handshake                  `json:"handshake,omitempty"`
+	ExecProbe                  *ExecProbeResult            `json:"exec_probe,omitempty"`
+	Artifact                   *ArtifactTransfer           `json:"artifact,omitempty"`
+	RemoteSubagentPrepared     *RemoteSubagentPrepared     `json:"remote_subagent_prepared,omitempty"`
+	RemoteSubagentStoredResult *RemoteSubagentStoredResult `json:"stored_result,omitempty"`
+}
+
+type RemoteSubagentPrepareRequest struct {
+	SubagentID string `json:"subagent_id"`
+	RequestID  string `json:"request_id"`
+	Cwd        string `json:"cwd"`
+	Depth      int    `json:"depth"`
+	TimeoutMS  int64  `json:"timeout_ms,omitempty"`
+}
+
+type RemoteSubagentPrepared struct {
+	Capability string `json:"capability"`
+	Cwd        string `json:"cwd"`
+	TimeoutMS  int64  `json:"timeout_ms"`
+}
+
+type RemoteSubagentHandler interface {
+	PrepareRemoteSubagent(
+		context.Context,
+		RemoteSubagentPrepareRequest,
+	) (RemoteSubagentPrepared, error)
+	ActivateRemoteSubagent(context.Context, string) error
+	RevokeRemoteSubagent(context.Context, string) error
+}
+
+func isRemoteSubagentOperation(operation string) bool {
+	switch operation {
+	case "prepare_remote_subagent", "activate_remote_subagent", "revoke_remote_subagent":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r Request) ValidateRemoteSubagent() error {
+	switch r.Type {
+	case "prepare_remote_subagent":
+		if r.RemoteSubagentPrepare == nil || r.RemoteSubagentCapability != "" {
+			return errors.New("remote subagent prepare identity is invalid")
+		}
+		return r.RemoteSubagentPrepare.Validate()
+	case "activate_remote_subagent", "revoke_remote_subagent":
+		if r.RemoteSubagentPrepare != nil || !validRemoteSubagentCapability(
+			r.RemoteSubagentCapability,
+		) {
+			return errors.New("remote subagent capability is invalid")
+		}
+		return nil
+	default:
+		return errors.New("remote subagent operation is invalid")
+	}
+}
+
+func (r RemoteSubagentPrepareRequest) Validate() error {
+	cwd := filepath.Clean(r.Cwd)
+	if !validName(r.SubagentID) || !validName(r.RequestID) || len(r.RequestID) > 128 ||
+		r.Depth < 1 || r.Depth > 32 || r.TimeoutMS < 0 || !filepath.IsAbs(r.Cwd) || cwd != r.Cwd ||
+		(cwd != "/workspace" && !strings.HasPrefix(cwd, "/workspace/")) {
+		return errors.New("remote subagent prepare request is invalid")
+	}
+	return nil
+}
+
+func validRemoteSubagentCapability(value string) bool {
+	decoded, err := base64.RawURLEncoding.DecodeString(value)
+	return err == nil && len(decoded) == 32 &&
+		base64.RawURLEncoding.EncodeToString(decoded) == value
+}
+
+func ValidRemoteSubagentCapability(value string) bool {
+	return validRemoteSubagentCapability(value)
+}
+
+func (r RemoteSubagentPrepared) Validate() error {
+	cwd := filepath.Clean(r.Cwd)
+	if !validRemoteSubagentCapability(r.Capability) || r.TimeoutMS <= 0 ||
+		!filepath.IsAbs(r.Cwd) || cwd != r.Cwd ||
+		(cwd != "/workspace" && !strings.HasPrefix(cwd, "/workspace/")) {
+		return errors.New("remote subagent prepared result is invalid")
+	}
+	return nil
+}
+
+func writeRemoteSubagentError(
+	conn io.Writer,
+	protocol int,
+	request Request,
+	message string,
+) error {
+	return writeResponse(conn, Response{
+		ProtocolVersion: protocol,
+		Type:            request.Type,
+		RequestID:       request.RequestID,
+		OK:              false,
+		Error:           message,
+	})
 }
 
 type Handler interface {
@@ -447,7 +550,27 @@ func handleConnection(
 			},
 		)
 	}
+	if err := request.validateRemoteSubagentResult(); err != nil {
+		return false, writeRemoteSubagentError(conn, protocol, request, err.Error())
+	}
 	artifactOperation := request.Type == "artifact_import" || request.Type == "artifact_export"
+	subagentOperation := isRemoteSubagentOperation(request.Type)
+	if !subagentOperation &&
+		(request.RemoteSubagentPrepare != nil || request.RemoteSubagentCapability != "") {
+		return false, writeResponse(
+			conn,
+			Response{ProtocolVersion: protocol, Type: request.Type, RequestID: request.RequestID,
+				OK: false, Error: "unexpected remote subagent identity"},
+		)
+	}
+	if subagentOperation && (request.ValidateRemoteSubagent() != nil ||
+		(protocol != ProtocolVersionV3 && protocol != ProtocolVersionV4)) {
+		return false, writeResponse(
+			conn,
+			Response{ProtocolVersion: protocol, Type: request.Type, RequestID: request.RequestID,
+				OK: false, Error: "remote subagent request is invalid"},
+		)
+	}
 	if !artifactOperation && request.Artifact != nil {
 		return false, writeResponse(
 			conn,
@@ -460,7 +583,7 @@ func handleConnection(
 			},
 		)
 	}
-	if artifactOperation {
+	if artifactOperation || request.Type == "store_remote_subagent_result" {
 		deadline := time.Now().Add(artifactTransferTimeout)
 		if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
 			deadline = contextDeadline
@@ -505,6 +628,46 @@ func handleConnection(
 				ExecProbe:       &result,
 			},
 		)
+	case "store_remote_subagent_result":
+		return storeRemoteSubagentResultTransfer(ctx, conn, reader, request, handler)
+	case "prepare_remote_subagent":
+		remote, ok := handler.(RemoteSubagentHandler)
+		if !ok || request.RemoteSubagentPrepare == nil {
+			return false, writeRemoteSubagentError(
+				conn, protocol, request, "remote subagents unavailable",
+			)
+		}
+		prepared, err := remote.PrepareRemoteSubagent(ctx, *request.RemoteSubagentPrepare)
+		if err != nil || prepared.Validate() != nil {
+			return false, writeRemoteSubagentError(
+				conn, protocol, request, "remote subagent preparation failed",
+			)
+		}
+		return false, writeResponse(conn, Response{
+			ProtocolVersion: protocol, Type: request.Type, RequestID: request.RequestID,
+			OK: true, RemoteSubagentPrepared: &prepared,
+		})
+	case "activate_remote_subagent", "revoke_remote_subagent":
+		remote, ok := handler.(RemoteSubagentHandler)
+		if !ok {
+			return false, writeRemoteSubagentError(
+				conn, protocol, request, "remote subagents unavailable",
+			)
+		}
+		var err error
+		if request.Type == "activate_remote_subagent" {
+			err = remote.ActivateRemoteSubagent(ctx, request.RemoteSubagentCapability)
+		} else {
+			err = remote.RevokeRemoteSubagent(ctx, request.RemoteSubagentCapability)
+		}
+		if err != nil {
+			return false, writeRemoteSubagentError(
+				conn, protocol, request, "remote subagent lifecycle failed",
+			)
+		}
+		return false, writeResponse(conn, Response{
+			ProtocolVersion: protocol, Type: request.Type, RequestID: request.RequestID, OK: true,
+		})
 	case "shutdown":
 		if err := handler.Shutdown(ctx); err != nil {
 			return false, writeResponse(

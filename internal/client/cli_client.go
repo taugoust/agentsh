@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -89,9 +90,19 @@ func NewForCLI(opts CLIOptions) (CLIClient, error) {
 	if transport == "" {
 		transport = "http"
 	}
+	frontend := os.Getenv("AGENTSH_DETACHED_CONTROL_TOKEN")
+	child := os.Getenv("AGENTSH_CHILD_CAPABILITY")
+	credentialed := frontend != "" || child != ""
+	if credentialed && transport != "http" {
+		return nil, fmt.Errorf("relay credentials require Unix HTTP transport")
+	}
 	switch transport {
 	case "http":
-		return NewWithTimeout(opts.HTTPBaseURL, opts.APIKey, opts.ClientTimeout), nil
+		httpc := NewWithTimeout(opts.HTTPBaseURL, opts.APIKey, opts.ClientTimeout)
+		if credentialed {
+			return httpc.WithUnixRelayCredentials(frontend, child)
+		}
+		return httpc, nil
 	case "grpc":
 		httpc := NewWithTimeout(opts.HTTPBaseURL, opts.APIKey, opts.ClientTimeout)
 		gaddr := strings.TrimSpace(opts.GRPCAddr)

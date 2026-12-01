@@ -297,6 +297,13 @@ func (p *Provider) Start(
 		CreatedAt:               time.Now().UTC(),
 	}
 	if profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3 {
+		hostRuntime, runtimeErr := guestcontrol.CaptureHostSubagentRuntimeForStateDir(
+			request.StateDir,
+		)
+		if runtimeErr != nil {
+			return nil, fmt.Errorf("capture host subagent runtime: %w", runtimeErr)
+		}
+		launchRequest.HostSubagents = hostRuntime
 		contract := *profile.WorkspaceVolume
 		launchRequest.ProfileSchema = profile.Schema
 		launchRequest.WorkspaceVolume = &contract
@@ -544,7 +551,11 @@ func (i *providerInstance) ControlPlane(
 			"external runner control-plane schema binding is inconsistent",
 		)
 	}
-	c := client.NewWithTimeout("unix://"+i.Endpoint().Address, "", 30*time.Second)
+	c, err := client.NewWithTimeout("unix://"+i.Endpoint().Address, "", 30*time.Second).
+		WithUnixRelayCredentials(i.eventToken, "")
+	if err != nil {
+		return runtimeprovider.ControlPlaneSnapshot{}, err
+	}
 	session, err := c.GetSession(ctx, i.request.SessionID)
 	if err != nil {
 		return runtimeprovider.ControlPlaneSnapshot{}, err

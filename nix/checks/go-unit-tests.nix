@@ -74,6 +74,7 @@ in
   proxy-loopback-tests.script = ./proxy-loopback-tests.sh;
   runtime-provider-tests.script = ./runtime-provider-tests.sh;
   guest-control-protocol-tests.script = ./guest-control-protocol-tests.sh;
+  shared-guest-subagent-tests.script = ./shared-guest-subagent-tests.sh;
   microvm-host-egress-tests.script = ./microvm-host-egress-tests.sh;
   # Stable focused gates consumed by lifecycle integration branches.
   detached-supervisor-recovery-tests.script = ./detached-supervisor-recovery-tests.sh;

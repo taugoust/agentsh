@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +30,13 @@ const (
 
 func guestEgressProxyEnvironment(proxyURL string) []string {
 	return []string{detached.EnvGuestEgressProxyURL + "=" + proxyURL}
+}
+
+func guestDraftSupervisorEnvironment(protocol int) []string {
+	if protocol == guestcontrol.ProtocolVersionV3 || protocol == guestcontrol.ProtocolVersionV4 {
+		return []string{"PI_AUTO=1"}
+	}
+	return nil
 }
 
 func newGuestControlCmd(version string) *cobra.Command {
@@ -101,6 +110,7 @@ func newGuestControlRunCmd(version string) *cobra.Command {
 
 			var egressRelay *guestcontrol.EgressRelay
 			supervisorCtx := cmd.Context()
+			fixedEnvironment := guestDraftSupervisorEnvironment(manifest.ProtocolVersion)
 			if manifest.ProtocolVersion == guestcontrol.ProtocolVersionV4 {
 				egressRelay, err = guestcontrol.ListenEgressRelay(
 					manifest.EgressPort,
@@ -116,10 +126,15 @@ func newGuestControlRunCmd(version string) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				proxyEnvironment := guestEgressProxyEnvironment(egressRelay.ProxyURL())
+				fixedEnvironment = append(
+					fixedEnvironment,
+					guestEgressProxyEnvironment(egressRelay.ProxyURL())...,
+				)
+			}
+			if len(fixedEnvironment) > 0 {
 				supervisorCtx, err = withDetachedSupervisorFixedEnvironment(
 					supervisorCtx,
-					proxyEnvironment,
+					fixedEnvironment,
 				)
 				if err != nil {
 					return err
@@ -143,7 +158,8 @@ func newGuestControlRunCmd(version string) *cobra.Command {
 				return fmt.Errorf("start guest AgentSH supervisor: %w", err)
 			}
 			handler := &guestControlHandler{
-				sessionID: manifest.SessionID,
+				sessionID:  manifest.SessionID,
+				eventToken: result.EventToken,
 				client: client.NewWithTimeout(
 					"unix://"+result.SupervisorSock,
 					"",
@@ -202,7 +218,12 @@ func newGuestControlRunCmd(version string) *cobra.Command {
 			capabilities := []string{"exec_probe", "shutdown", "supervisor_proxy"}
 			if manifest.ProtocolVersion == guestcontrol.ProtocolVersionV3 ||
 				manifest.ProtocolVersion == guestcontrol.ProtocolVersionV4 {
-				capabilities = append(capabilities, "artifact_import", "artifact_export")
+				capabilities = append(
+					capabilities,
+					"artifact_import",
+					"artifact_export",
+					"remote_subagents",
+				)
 			}
 			egressReady := false
 			if manifest.ProtocolVersion == guestcontrol.ProtocolVersionV4 {
@@ -402,11 +423,12 @@ func serveGuestControlV4(
 }
 
 type guestControlHandler struct {
-	sessionID string
-	client    *client.Client
-	probe     types.ExecRequest
-	handshake guestcontrol.Handshake
-	draft     *gitdraft.GuestWorkspace
+	sessionID  string
+	eventToken string
+	client     *client.Client
+	probe      types.ExecRequest
+	handshake  guestcontrol.Handshake
+	draft      *gitdraft.GuestWorkspace
 
 	requestMu sync.Mutex
 	requests  map[string]struct{}
@@ -433,6 +455,71 @@ func (h *guestControlHandler) ClaimRequest(requestID string) bool {
 	}
 	h.requests[requestID] = struct{}{}
 	return true
+}
+
+func (h *guestControlHandler) PrepareRemoteSubagent(
+	ctx context.Context,
+	prepare guestcontrol.RemoteSubagentPrepareRequest,
+) (guestcontrol.RemoteSubagentPrepared, error) {
+	if h == nil || h.client == nil || h.eventToken == "" {
+		return guestcontrol.RemoteSubagentPrepared{}, errors.New(
+			"guest remote subagent control is unavailable",
+		)
+	}
+	if err := prepare.Validate(); err != nil {
+		return guestcontrol.RemoteSubagentPrepared{}, err
+	}
+	var prepared guestcontrol.RemoteSubagentPrepared
+	path := "/api/v1/sessions/" + url.PathEscape(h.sessionID) +
+		"/tools/remote_subagent/prepare"
+	body, err := json.Marshal(prepare)
+	if err != nil {
+		return guestcontrol.RemoteSubagentPrepared{}, err
+	}
+	controlClient := h.client.WithDetachedControlToken(h.eventToken)
+	if err := controlClient.DoRawJSON(ctx, "POST", path, body, &prepared); err != nil {
+		return guestcontrol.RemoteSubagentPrepared{}, err
+	}
+	if err := prepared.Validate(); err != nil {
+		return guestcontrol.RemoteSubagentPrepared{}, errors.New(
+			"guest AgentSH returned an invalid remote subagent capability",
+		)
+	}
+	return prepared, nil
+}
+
+func (h *guestControlHandler) ActivateRemoteSubagent(
+	ctx context.Context,
+	capability string,
+) error {
+	return h.remoteSubagentLifecycle(ctx, "activate", capability)
+}
+
+func (h *guestControlHandler) RevokeRemoteSubagent(
+	ctx context.Context,
+	capability string,
+) error {
+	return h.remoteSubagentLifecycle(ctx, "revoke", capability)
+}
+
+func (h *guestControlHandler) remoteSubagentLifecycle(
+	ctx context.Context,
+	action string,
+	capability string,
+) error {
+	if h == nil || h.client == nil || h.eventToken == "" ||
+		(action != "activate" && action != "revoke") ||
+		!guestcontrol.ValidRemoteSubagentCapability(capability) {
+		return errors.New("guest remote subagent lifecycle request is invalid")
+	}
+	path := "/api/v1/sessions/" + url.PathEscape(h.sessionID) +
+		"/tools/remote_subagent/" + action
+	body, err := json.Marshal(map[string]string{"capability": capability})
+	if err != nil {
+		return err
+	}
+	controlClient := h.client.WithDetachedControlToken(h.eventToken)
+	return controlClient.DoRawJSON(ctx, "POST", path, body, nil)
 }
 
 func (h *guestControlHandler) ImportArtifact(
@@ -529,3 +616,4 @@ func (h *guestControlHandler) Shutdown(ctx context.Context) error {
 }
 
 var _ guestcontrol.Handler = (*guestControlHandler)(nil)
+var _ guestcontrol.RemoteSubagentHandler = (*guestControlHandler)(nil)

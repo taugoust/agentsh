@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/config"
+	"github.com/agentsh/agentsh/internal/detachedtransport"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/internal/store/composite"
@@ -580,8 +581,11 @@ printf '%s\n' '{"schema_version":1,"draft_id":"session-11111111-1111-4111-8111-1
 	st := newSQLiteStore(t)
 	store := composite.New(st, st)
 	sessions := session.NewManager(10)
-	sess, err := sessions.Create(workspace, "default")
-	if err != nil {
+	sess, detachedRuntime, _ := newDetachedExpiryFixture(t, sessions)
+	sess.Workspace = workspace
+	sess.WorkspaceMount = workspace
+	sess.VirtualRoot = "/workspace"
+	if err := detachedRuntime.SetControlCredential("test-detached-control"); err != nil {
 		t.Fatal(err)
 	}
 	runtimeHome := filepath.Join(root, "runtime-home")
@@ -596,13 +600,14 @@ printf '%s\n' '{"schema_version":1,"draft_id":"session-11111111-1111-4111-8111-1
 		t.Fatal(err)
 	}
 	app := newTestApp(t, sessions, store)
+	app.detachedRuntime = detachedRuntime
 	app.nethelperBinding = newNethelperBindingState(
 		"/run/agentsh/nethelper/1000/nethelper.sock",
 		"/run/agentsh/nethelper/1000/instance-credential",
 		"",
 		"test-credential",
 	)
-	handler := app.Router()
+	handler := MarkUnixSocketRequests(app.Router())
 
 	for _, tc := range []struct {
 		name            string
@@ -684,6 +689,12 @@ printf '%s\n' '{"schema_version":1,"draft_id":"session-11111111-1111-4111-8111-1
 				"/api/v1/sessions/"+sess.ID+"/tools/spawn_subagent",
 				strings.NewReader(tc.body),
 			)
+			if tc.name == "Draft completed" {
+				req.Header.Set(
+					detachedtransport.ControlTokenHeader,
+					"test-detached-control",
+				)
+			}
 			handler.ServeHTTP(rr, req)
 			if rr.Code != http.StatusOK {
 				t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())

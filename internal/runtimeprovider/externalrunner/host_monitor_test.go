@@ -150,7 +150,18 @@ func (c *fakeHostControl) ImportArtifact(
 }
 
 type fakeHostRelay struct {
-	path string
+	path                      string
+	frontendToken, guestToken string
+}
+
+func (r *fakeHostRelay) ConfigureSubagents(
+	_, frontendToken, guestToken string, _ *guestcontrol.HostSubagentRuntime, _ ...string,
+) error {
+	if frontendToken == "" || guestToken == "" || frontendToken == guestToken {
+		return fmt.Errorf("relay tokens are not distinct")
+	}
+	r.frontendToken, r.guestToken = frontendToken, guestToken
+	return nil
 }
 
 func (r *fakeHostRelay) Path() string { return r.path }
@@ -437,6 +448,7 @@ func TestHostMonitorPublishesOnlyAfterAuthenticationAndStopsExactly(t *testing.T
 		waitDone: make(chan struct{}),
 	}
 	control := &fakeHostControl{handshake: testHostHandshake(manifest), runner: runner}
+	var publishedRelay *fakeHostRelay
 	deps := hostMonitorDeps{
 		newControl: func(got guestcontrol.Manifest) (hostMonitorControl, error) {
 			if got != manifest {
@@ -448,7 +460,8 @@ func TestHostMonitorPublishesOnlyAfterAuthenticationAndStopsExactly(t *testing.T
 			if got != control {
 				t.Fatal("relay received a different authenticated control client")
 			}
-			return &fakeHostRelay{path: path}, nil
+			publishedRelay = &fakeHostRelay{path: path}
+			return publishedRelay, nil
 		},
 		createVolume: func(
 			context.Context,
@@ -515,9 +528,33 @@ func TestHostMonitorPublishesOnlyAfterAuthenticationAndStopsExactly(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	secret, err := ReadHostMonitorGuestSecret(stateDir, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if publishedRelay == nil || secret.EventToken == control.handshake.EventToken ||
+		secret.EventToken != publishedRelay.frontendToken ||
+		secret.GuestEventToken != control.handshake.EventToken ||
+		secret.GuestEventToken != publishedRelay.guestToken {
+		t.Fatal("host frontend and guest credentials were not separated at publication")
+	}
 	if strings.Contains(string(data), manifest.ControlToken) ||
-		strings.Contains(string(data), manifest.SupervisorToken) {
-		t.Fatal("host monitor status leaked a guest credential")
+		strings.Contains(string(data), manifest.SupervisorToken) ||
+		strings.Contains(string(data), secret.EventToken) {
+		t.Fatal("host monitor status leaked a credential")
+	}
+	layout, err := HostMonitorPaths(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestManifest, err := os.ReadFile(layout.GuestManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(guestManifest), secret.EventToken) ||
+		strings.Contains(strings.Join(fixedHostRunnerEnvironment(manifest.VSockCID), "\n"),
+			secret.EventToken) {
+		t.Fatal("host frontend token entered guest manifest or runner environment")
 	}
 	if strings.Contains(string(data), "volume_id") ||
 		strings.Contains(string(data), "volume_closed") ||

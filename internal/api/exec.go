@@ -1410,7 +1410,11 @@ func buildCommandEnvironment(
 	}
 	// This is deliberately last. All sources pass through the same
 	// case-insensitive control-environment scrub.
-	return scrubReservedSupervisorEnvSlice(env), nil
+	env = scrubReservedSupervisorEnvSlice(env)
+	if strings.TrimSpace(os.Getenv(piAutoModeEnvironment)) == "1" {
+		env = overlayTrustedEnv(env, map[string]string{piAutoModeEnvironment: "1"})
+	}
+	return env, nil
 }
 
 func explicitProxyEnvironment(proxyURL string) map[string]string {
@@ -1550,6 +1554,7 @@ func reservedSupervisorEnvKeys() []string {
 		"AGENTSH_DETACHED_EVENT_TOKEN",
 		"AGENTSH_DETACHED_CONTROL_TOKEN",
 		"AGENTSH_DETACHED_EVENT_URL",
+		piAutoModeEnvironment,
 		childCapabilityEnv,
 		"AGENTSH_INTERNAL_COMMAND_JAIL_STAGE",
 		"AGENTSH_INTERNAL_COMMAND_JAIL_MOUNTS",
