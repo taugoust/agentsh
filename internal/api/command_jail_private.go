@@ -448,9 +448,9 @@ func expandSocketGlobDepth(
 // privateTmpToolPath maps a /tmp or /var/tmp path of a file tool request to
 // the session temporary directory that strict jails see there. Paths in the
 // workspace or another directory a jail keeps at its real path are left
-// alone. The policy judges the path both as the request and the jail name
-// it and as the session directory it is. resolveToolFileTarget refuses a
-// target that leaves the session temporary directory.
+// alone. The policy judges the path, and its target, by the names the jail
+// gives them below /tmp. resolveToolFileTarget refuses a target that leaves
+// the session temporary directory.
 func (a *App) privateTmpToolPath(s *session.Session, virtual string) (resolvedToolPath, bool) {
 	if a == nil || s == nil || !commandJailRequired(a.cfg) {
 		return resolvedToolPath{}, false
@@ -487,6 +487,7 @@ func (a *App) privateTmpToolPath(s *session.Session, virtual string) (resolvedTo
 			Virtual:     filepath.ToSlash(clean),
 			policyPaths: []string{clean},
 			tmpRoot:     source,
+			tmpView:     target,
 		}, true
 	}
 	return resolvedToolPath{}, false

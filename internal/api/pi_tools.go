@@ -118,12 +118,15 @@ type resolvedToolPath struct {
 	Identity os.FileInfo
 	// policyPaths are the paths that file policy is checked for: Real,
 	// Target, and Target under the unresolved workspace mount path. A /tmp
-	// path mapped into the session temporary directory is also checked as
-	// the /tmp path a strict jail names it by, before the others.
+	// path mapped into the session temporary directory is checked as a
+	// strict jail names it instead: the requested /tmp path and Target under
+	// the same /tmp directory.
 	policyPaths []string
-	// tmpRoot is the session temporary directory a mapped /tmp path lies in.
-	// Its target must stay below it.
+	// tmpRoot is the session temporary directory a mapped /tmp path lies in,
+	// and tmpView the directory the jail shows it at. Target must stay below
+	// tmpRoot.
 	tmpRoot string
+	tmpView string
 }
 
 func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
@@ -1235,20 +1238,22 @@ func resolveToolFileTarget(
 		return rp, statusForFileError(err), fmt.Errorf("resolve path: %w", err)
 	}
 	rp.Target = target
-	rp.policyPaths = appendToolPolicyPath(
-		appendToolPolicyPath(append([]string(nil), rp.policyPaths...), rp.Real),
-		target,
-	)
 	if rp.tmpRoot != "" {
 		rootResolved, err := resolveToolTarget(rp.tmpRoot)
 		if err != nil {
 			return rp, http.StatusBadRequest, fmt.Errorf(
 				"resolve session temporary directory: %w", err)
 		}
-		if target != rootResolved && !session.IsRealPathUnder(target, rootResolved) {
+		rel, err := filepath.Rel(rootResolved, target)
+		if err != nil || (target != rootResolved &&
+			!session.IsRealPathUnder(target, rootResolved)) {
 			return rp, http.StatusBadRequest, errors.New(
 				"path symlink escapes the session temporary directory")
 		}
+		rp.policyPaths = appendToolPolicyPath(
+			append([]string(nil), rp.policyPaths...), filepath.Join(rp.tmpView, rel))
+	} else {
+		rp.policyPaths = appendToolPolicyPath([]string{rp.Real}, target)
 	}
 	if rp.InWorkspace {
 		root := filepath.Clean(s.WorkspaceMountPath())
