@@ -1,0 +1,392 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/agentsh/agentsh/internal/detached"
+)
+
+// The child peer guard identifies AgentSH-owned child processes by the kernel
+// peer credentials of their Unix socket connection. A child Pi runs outside the
+// command jail and knows the supervisor socket URL. Without this guard a child
+// that leaves out X-AgentSH-Child-Capability is treated as the parent.
+//
+// A peer belongs to an active child capability record when
+//   - it is the record's own process (exact PID),
+//   - it is in the record's process group and the child leads that group, or
+//   - the record's process is in the peer's PPID chain.
+//
+// Every match also requires the record's process to still carry its recorded
+// start identity, so a reused PID never matches a stale record. A process group
+// ID is not reused while the group has members, and a PPID always names a live
+// parent, so the group and ancestry matches are safe against reuse too. Revoked
+// records are ignored.
+//
+// Known gaps: a descendant that leaves the child's group (setsid or setpgid)
+// and is then reparented away from it (double fork) keeps no kernel link to the
+// child. So does a descendant that outlives the child after its capability is
+// revoked. Both are treated like any unrelated peer. Closing these needs a
+// per-child cgroup or a child subreaper.
+
+const (
+	ctxKeyChildPeer ctxKey = "child_peer"
+
+	toolErrorChildParentOnly = "child_parent_only"
+
+	// childPeerMaxAncestors bounds the PPID walk for one request.
+	childPeerMaxAncestors = 64
+	// childPeerReadyWait bounds the wait for a just-spawned child's capability.
+	childPeerReadyWait = 5 * time.Second
+)
+
+var errChildPeerMismatch = errors.New(
+	"child capability does not belong to the calling child process",
+)
+
+// childPeerIdentity is the child capability record a Unix peer belongs to.
+type childPeerIdentity struct {
+	digest    [32]byte
+	sessionID string
+	// exact is true when the peer is the record's own process.
+	exact bool
+}
+
+type childPeerCandidate struct {
+	digest        [32]byte
+	sessionID     string
+	pid           int
+	pgid          int
+	startIdentity string
+	bootID        string
+	stable        bool
+}
+
+// processLineage is what the kernel reports about a peer's process tree.
+type processLineage struct {
+	pgid int
+	// ancestors lists PPIDs, the direct parent first.
+	ancestors []int
+}
+
+func (l processLineage) parent() int {
+	if len(l.ancestors) == 0 {
+		return 0
+	}
+	return l.ancestors[0]
+}
+
+type childPeerAccess uint8
+
+const (
+	// childPeerRefuse marks parent-only endpoints. This is the default for
+	// any endpoint not listed below, so new endpoints are covered.
+	childPeerRefuse childPeerAccess = iota
+	// childPeerAllow marks endpoints a child may call. They have no lane
+	// concept and act only on the child's own session.
+	childPeerAllow
+	// childPeerAttribute marks endpoints whose handler attributes the request
+	// to the child's lane, even when the header is missing.
+	childPeerAttribute
+)
+
+type childPeerRoute struct {
+	method  string
+	pattern []string
+	access  childPeerAccess
+}
+
+func newChildPeerRoute(method, pattern string, access childPeerAccess) childPeerRoute {
+	return childPeerRoute{method: method, pattern: strings.Split(pattern, "/"), access: access}
+}
+
+// childPeerRoutes lists every endpoint a known child may reach, relative to
+// /api/v1. {id} is the session ID and must name the child's own session.
+var childPeerRoutes = []childPeerRoute{
+	// Pi probes these while it attaches. They are read-only.
+	newChildPeerRoute(http.MethodGet, "detached/status", childPeerAllow),
+	newChildPeerRoute(http.MethodGet, "sessions/{id}", childPeerAllow),
+	newChildPeerRoute(http.MethodGet, "sessions/{id}/network-enforcement", childPeerAllow),
+	// Tool calls run with the same policy for parent and child.
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/refresh_direnv", childPeerAllow),
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/read_file", childPeerAllow),
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/write_file", childPeerAllow),
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/edit_file", childPeerAllow),
+	// The handler authenticates its own delegation token.
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/request_guest_egress_approval",
+		childPeerAllow,
+	),
+	// Commands run in the child's lane. A child controls only its own requests.
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/exec_bash", childPeerAttribute),
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/exec_bash/{request}/cancel",
+		childPeerAttribute,
+	),
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/exec_bash/{request}/signal",
+		childPeerAttribute,
+	),
+	// Nested subagents start at the child's recorded depth, and a child
+	// cancels only the spawn requests it made.
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/spawn_subagent", childPeerAttribute),
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/spawn_subagent/{request}/cancel",
+		childPeerAttribute,
+	),
+	// The handler still requires the header with process-group binding.
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/request_draft_landing_approval",
+		childPeerAttribute,
+	),
+}
+
+// childPeerRouteAccess classifies a request path the way chi routes it.
+func childPeerRouteAccess(r *http.Request) (childPeerAccess, string) {
+	if r == nil || r.URL == nil {
+		return childPeerRefuse, ""
+	}
+	path := r.URL.RawPath
+	if path == "" {
+		path = r.URL.Path
+	}
+	rest, ok := strings.CutPrefix(path, "/api/v1/")
+	if !ok {
+		return childPeerRefuse, ""
+	}
+	segments := strings.Split(rest, "/")
+	for _, route := range childPeerRoutes {
+		if route.method != r.Method || len(route.pattern) != len(segments) {
+			continue
+		}
+		sessionID, matched := "", true
+		for i, part := range route.pattern {
+			switch {
+			case strings.HasPrefix(part, "{"):
+				if segments[i] == "" {
+					matched = false
+				}
+				if part == "{id}" {
+					sessionID = segments[i]
+				}
+			case part != segments[i]:
+				matched = false
+			}
+			if !matched {
+				break
+			}
+		}
+		if matched {
+			return route.access, sessionID
+		}
+	}
+	return childPeerRefuse, ""
+}
+
+// childPeerGuard keeps known child processes from acting as the parent on any
+// Unix socket endpoint. Requests from the parent and from unrelated peers pass
+// through unchanged.
+func (a *App) childPeerGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a == nil || !isUnixSocketRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		peer := unixHTTPPeerFromRequest(r)
+		if !peer.Supported || peer.PID <= 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		matches, err := a.childPeerMatches(r.Context(), peer.PID)
+		if err != nil {
+			writeToolDomainError(
+				w,
+				http.StatusRequestTimeout,
+				toolErrorChildCapabilityInvalid,
+				"child capability lookup was cancelled",
+				"",
+				err,
+			)
+			return
+		}
+		if len(matches) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		access, sessionID := childPeerRouteAccess(r)
+		if access == childPeerRefuse {
+			writeToolDomainError(
+				w,
+				http.StatusForbidden,
+				toolErrorChildParentOnly,
+				"this endpoint is reserved for the parent agent",
+				"",
+				nil,
+			)
+			return
+		}
+		identity, err := selectChildPeerIdentity(r, matches)
+		if err == nil && sessionID != "" && sessionID != identity.sessionID {
+			err = errChildPeerMismatch
+		}
+		if err != nil {
+			writeToolDomainError(
+				w,
+				http.StatusForbidden,
+				toolErrorChildCapabilityInvalid,
+				err.Error(),
+				"",
+				err,
+			)
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxKeyChildPeer, identity)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// selectChildPeerIdentity picks the record a known child acts for. A header
+// must name one of the records the peer belongs to. Without a header the peer
+// must belong to exactly one record.
+func selectChildPeerIdentity(
+	r *http.Request,
+	matches []childPeerIdentity,
+) (childPeerIdentity, error) {
+	token := strings.TrimSpace(r.Header.Get(childCapabilityHeader))
+	if token == "" {
+		if len(matches) != 1 {
+			return childPeerIdentity{}, errors.New(
+				"the calling process belongs to several child capabilities, " +
+					"send " + childCapabilityHeader,
+			)
+		}
+		return matches[0], nil
+	}
+	digest, err := parseChildCapabilityToken(token)
+	if err != nil {
+		return childPeerIdentity{}, err
+	}
+	for _, match := range matches {
+		if match.digest == digest {
+			return match, nil
+		}
+	}
+	return childPeerIdentity{}, errChildPeerMismatch
+}
+
+func childPeerIdentityFromRequest(r *http.Request) (childPeerIdentity, bool) {
+	if r == nil {
+		return childPeerIdentity{}, false
+	}
+	identity, ok := r.Context().Value(ctxKeyChildPeer).(childPeerIdentity)
+	return identity, ok
+}
+
+// childPeerMatches returns the active child capability records peerPID
+// belongs to.
+func (a *App) childPeerMatches(ctx context.Context, peerPID int) ([]childPeerIdentity, error) {
+	waited := false
+	for {
+		candidates, pending := a.childPeerCandidates()
+		if len(candidates) == 0 && len(pending) == 0 {
+			return nil, nil
+		}
+		lineage := readProcessLineage(peerPID, childPeerMaxAncestors)
+		// A child is started before its capability is bound to its PID. A
+		// direct child of this supervisor that calls in that window waits
+		// for the binding instead of passing as the parent.
+		if len(pending) > 0 && !waited && lineage.parent() == os.Getpid() {
+			waited = true
+			if err := waitChildCapabilitiesReady(ctx, pending); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		return matchChildPeer(candidates, peerPID, lineage), nil
+	}
+}
+
+func (a *App) childPeerCandidates() ([]childPeerCandidate, []chan struct{}) {
+	a.childCapabilityMu.Lock()
+	defer a.childCapabilityMu.Unlock()
+	var candidates []childPeerCandidate
+	var pending []chan struct{}
+	for digest, record := range a.childCapabilities {
+		switch {
+		case record == nil || record.revoked:
+		case !record.active:
+			pending = append(pending, record.ready)
+		default:
+			candidates = append(candidates, childPeerCandidate{
+				digest: digest, sessionID: record.sessionID,
+				pid: record.pid, pgid: record.pgid,
+				startIdentity: record.processStartIdentity, bootID: record.bootID,
+				stable: record.stableProcessIdentity,
+			})
+		}
+	}
+	return candidates, pending
+}
+
+func waitChildCapabilitiesReady(ctx context.Context, pending []chan struct{}) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(childPeerReadyWait)
+	defer timer.Stop()
+	for _, ready := range pending {
+		select {
+		case <-ready:
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func matchChildPeer(
+	candidates []childPeerCandidate,
+	peerPID int,
+	lineage processLineage,
+) []childPeerIdentity {
+	var matches []childPeerIdentity
+	for _, candidate := range candidates {
+		exact := peerPID == candidate.pid
+		related := exact
+		// Without a stable identity a reused PID cannot be told apart, so
+		// only the exact process matches.
+		if candidate.stable && !related {
+			// Only a group the child leads is its own. A child that shares
+			// its parent's group must not capture that group.
+			inGroup := candidate.pgid == candidate.pid && lineage.pgid == candidate.pgid
+			related = inGroup || slices.Contains(lineage.ancestors, candidate.pid)
+		}
+		if !related {
+			continue
+		}
+		if candidate.stable && !detached.ProcessIdentityMatches(
+			candidate.pid, candidate.startIdentity, candidate.bootID,
+		) {
+			continue
+		}
+		matches = append(matches, childPeerIdentity{
+			digest: candidate.digest, sessionID: candidate.sessionID, exact: exact,
+		})
+	}
+	return matches
+}

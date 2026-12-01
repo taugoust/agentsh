@@ -26,14 +26,20 @@ func decodeSignalResponse(t *testing.T, recorder *httptest.ResponseRecorder) exe
 }
 
 // toolRequestAs builds a tool request over the supervisor socket, as a child
-// Pi when token is set and as the parent otherwise.
+// Pi when token is set and as the parent otherwise. Test capabilities are
+// bound to the test process, so only child requests carry its peer PID.
 func toolRequestAs(path, token, body string) *http.Request {
 	ctx := context.WithValue(context.Background(), ctxKeyUnixSocket, true)
-	ctx = context.WithValue(ctx, ctxKeyUnixPeer, unixHTTPPeer{PID: os.Getpid(), Supported: true})
-	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	if token != "" {
+		ctx = context.WithValue(
+			ctx,
+			ctxKeyUnixPeer,
+			unixHTTPPeer{PID: os.Getpid(), Supported: true},
+		)
 		req.Header.Set(childCapabilityHeader, token)
 	}
+	req = req.WithContext(ctx)
 	return req
 }
 
@@ -160,10 +166,8 @@ func TestExecBashSignal_OtherSessionCannotSignalOrCancel(t *testing.T) {
 	assertCaughtOnce(t, result)
 }
 
-// A child Pi controls only its own lane's requests. The parent (a caller
-// without a child capability) controls every request, because child Pi
-// processes send their capability only on exec_bash itself and cancel their
-// own requests without it.
+// A child Pi controls only its own lane's requests. The parent controls every
+// request. Header-less child callers are covered by the child peer guard tests.
 func TestExecBashSignal_ChildCapabilityControlsOnlyItsLane(t *testing.T) {
 	f := newBackgroundExecFixture(t)
 	f.app.cfg.Sessions.Subagents.MaxExecConcurrency = 2
