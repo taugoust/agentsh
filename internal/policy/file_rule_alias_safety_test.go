@@ -280,7 +280,7 @@ func TestFileRuleAlias_UnresolvedRestrictiveAliasWarns(t *testing.T) {
 		{Name: "deny-not-dir", Paths: []string{filepath.Join(file, "sub", "**")}, Decision: "deny"},
 		{Name: "approve-loop", Paths: []string{filepath.Join(loop, "**")}, Decision: "approve"},
 		{Name: "allow-loop", Paths: []string{filepath.Join(loop, "x", "**")}, Decision: "allow"},
-	}}, false, false)
+	}}, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,5 +292,117 @@ func TestFileRuleAlias_UnresolvedRestrictiveAliasWarns(t *testing.T) {
 	}
 	if strings.Contains(out, "rule=allow-loop") {
 		t.Fatalf("allow rule warned: %s", out)
+	}
+}
+
+// A link reached through an earlier link's target is checked by its
+// resolved name, which another rule's alias may make writable. Here the
+// workspace is written through ~/ws -> /scratch/theo/ws, so its alias
+// covers /scratch/theo/ws/proj/config, and the agent has replaced config,
+// the target of ~/.config-rose, with a link to ~/.ssh.
+func TestFileRuleAlias_LinkWritableThroughOtherRuleAlias(t *testing.T) {
+	logs := captureSlog(t)
+	base := realTempDir(t)
+	home := filepath.Join(base, "home", "theo")
+	scratchWS := filepath.Join(base, "scratch", "theo", "ws")
+	projReal := filepath.Join(scratchWS, "proj")
+	ssh := filepath.Join(home, ".ssh")
+	mustMkdirAll(t, projReal, ssh)
+	mustSymlink(t, scratchWS, filepath.Join(home, "ws"))
+	// rm -rf ~/ws/proj/config && ln -s ~/.ssh ~/ws/proj/config
+	mustSymlink(t, ssh, filepath.Join(projReal, "config"))
+	configRose := filepath.Join(home, ".config-rose")
+	mustSymlink(t, filepath.Join(projReal, "config"), configRose)
+	projectRoot := filepath.Join(home, "ws", "proj")
+
+	e, err := NewEngine(&Policy{Version: 1, Name: "chained", FileRules: []FileRule{
+		{
+			Name:       "allow-workspace",
+			Paths:      []string{projectRoot, projectRoot + "/**"},
+			Operations: []string{"*"},
+			Decision:   "allow",
+		},
+		{
+			Name:       "allow-supervised-xdg-config-read",
+			Paths:      []string{configRose, configRose + "/**"},
+			Operations: []string{"read", "open", "stat"},
+			Decision:   "allow",
+		},
+		{
+			Name:       "deny-ssh-reads",
+			Paths:      []string{ssh + "/**"},
+			Operations: []string{"read"},
+			Decision:   "deny",
+		},
+		{
+			Name:       "approve-outside-workspace",
+			Paths:      []string{base + "/**"},
+			Operations: []string{"write", "create", "delete", "rename"},
+			Decision:   "approve",
+		},
+	}}, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := fileRuleGlobCount(t, e, "allow-workspace"); n != 4 {
+		t.Fatalf("allow-workspace has %d patterns, want two written and two aliases", n)
+	}
+	if n := fileRuleGlobCount(t, e, "allow-supervised-xdg-config-read"); n != 2 {
+		t.Fatalf("allow-supervised-xdg-config-read has %d patterns, want the written two", n)
+	}
+	wantFileDecision(t, e, filepath.Join(projReal, "config"), "delete",
+		types.DecisionAllow, "allow-workspace")
+	wantFileDecision(t, e, filepath.Join(ssh, "id_ed25519"), "read",
+		types.DecisionDeny, "deny-ssh-reads")
+	if !strings.Contains(logs.String(), "rule=allow-supervised-xdg-config-read") {
+		t.Fatalf("skipped alias not logged: %s", logs.String())
+	}
+}
+
+// An approve that is not enforced lets the change through, so it does not
+// protect a link, and an approve rule is then guarded like an allow.
+func TestFileRuleAlias_UnenforcedApproveDoesNotProtectLink(t *testing.T) {
+	base := realTempDir(t)
+	real := filepath.Join(base, "real")
+	mustMkdirAll(t, filepath.Join(real, "cache"))
+	link := filepath.Join(base, "link")
+	mustSymlink(t, real, link)
+	p := &Policy{Version: 1, Name: "approvals", FileRules: []FileRule{
+		{
+			Name:       "allow-cache",
+			Paths:      []string{filepath.Join(link, "cache", "**")},
+			Operations: []string{"*"},
+			Decision:   "allow",
+		},
+		{
+			Name:       "approve-gated",
+			Paths:      []string{filepath.Join(link, "gated", "**")},
+			Operations: []string{"*"},
+			Decision:   "approve",
+		},
+		{
+			Name:       "approve-base",
+			Paths:      []string{base, base + "/**"},
+			Operations: []string{"*"},
+			Decision:   "approve",
+		},
+	}}
+	for _, tc := range []struct {
+		enforce bool
+		globs   int
+	}{
+		{enforce: true, globs: 2},
+		{enforce: false, globs: 1},
+	} {
+		e, err := NewEngine(p, tc.enforce, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rule := range []string{"allow-cache", "approve-gated"} {
+			if n := fileRuleGlobCount(t, e, rule); n != tc.globs {
+				t.Fatalf("enforce approvals %v: %s has %d patterns, want %d",
+					tc.enforce, rule, n, tc.globs)
+			}
+		}
 	}
 }
