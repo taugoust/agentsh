@@ -122,14 +122,15 @@ func TestCommandJailStateRootsSkipMissingAndForeignDirectories(t *testing.T) {
 	if len(roots) != 1 || roots[0] != filepath.Dir(other) {
 		t.Fatalf("foreign sessions dir: %v", roots)
 	}
-	// A symlinked root is masked at its target, which hides both names.
+	// A root link to a directory with another name could mask unrelated
+	// files. It is kept as it is so the wrapper refuses it and fails closed.
 	link := filepath.Join(stateHome, "agentsh")
 	if err := os.Symlink(plain, link); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_STATE_HOME", stateHome)
-	if roots := commandJailStateRoots("", nil); len(roots) != 1 || roots[0] != plain {
-		t.Fatalf("symlinked root: %v", roots)
+	if roots := commandJailStateRoots("", nil); len(roots) != 1 || roots[0] != link {
+		t.Fatalf("root link to a foreign name: %v", roots)
 	}
 	// A dangling link cannot be resolved. It is kept as it is so the wrapper
 	// refuses to mask it and the command fails closed.
@@ -225,13 +226,21 @@ func TestCommandJailMasksHostRelayDir(t *testing.T) {
 	t.Cleanup(func() { jailHostRelayDir = old })
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "missing"))
 
-	// A missing relay dir is created so a relay started later is masked.
+	// Building a jail config does not create a missing relay dir.
 	jail := buildCommandJailConfig(&config.Config{}, nil, "", "", "", "", "", "")
+	if containsString(jail.HideDirectories, dir) {
+		t.Fatalf("missing relay dir was masked: %+v", jail.HideDirectories)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("jail config created the relay dir: %v", err)
+	}
+	// The private dir a relay creates is masked.
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jail = buildCommandJailConfig(&config.Config{}, nil, "", "", "", "", "", "")
 	if !containsString(jail.HideDirectories, dir) {
 		t.Fatalf("relay dir not masked: %+v", jail.HideDirectories)
-	}
-	if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("relay dir not created private: %v %v", info, err)
 	}
 	// A planted symlink is skipped. The relay refuses it too.
 	if err := os.Remove(dir); err != nil {

@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestCompleteCommandJailSetupPublishesCompositionAfterVerifiedBoundary(t *testing.T) {
@@ -137,6 +139,99 @@ func TestRestoreCommandJailWorkingDirReentersOnlyTheSameDirectory(t *testing.T) 
 	}
 	if err := restoreCommandJailWorkingDir(saved); err == nil {
 		t.Fatal("missing directory was accepted")
+	}
+}
+
+// TestRestoreCommandJailWorkingDirRefusesSwappedSymlinks covers another
+// command of the session renaming part of the starting path and putting a
+// symlink in its place, including one to /proc/self/cwd. Each still leads
+// to the same inode, so only refusing to follow links catches it.
+func TestRestoreCommandJailWorkingDirRefusesSwappedSymlinks(t *testing.T) {
+	cases := []struct {
+		name string
+		swap func(t *testing.T, base string)
+	}{
+		{
+			name: "parent renamed and linked",
+			swap: func(t *testing.T, base string) {
+				mustRename(t, filepath.Join(base, "a"), filepath.Join(base, "a-real"))
+				mustSymlink(t, filepath.Join(base, "a-real"), filepath.Join(base, "a"))
+			},
+		},
+		{
+			name: "directory replaced by a magic link",
+			swap: func(t *testing.T, base string) {
+				mustRename(t,
+					filepath.Join(base, "a", "work"), filepath.Join(base, "a", "work-real"))
+				mustSymlink(t, "/proc/self/cwd", filepath.Join(base, "a", "work"))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(base, "a", "work")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(dir)
+			saved, err := captureCommandJailWorkingDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.swap(t, base)
+			// A plain chdir lands on the same inode, which is the bug.
+			var st syscall.Stat_t
+			if err := syscall.Stat(saved.path, &st); err != nil ||
+				st.Ino != saved.ino {
+				t.Fatalf("test setup: swapped path does not lead to the same inode: %v", err)
+			}
+			if err := restoreCommandJailWorkingDir(saved); err == nil {
+				t.Fatal("swapped symlink was followed")
+			}
+			root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(root)
+			fd, err := openDirectoryByComponents(root, saved.path[1:])
+			if err == nil {
+				_ = unix.Close(fd)
+				t.Fatal("component walk followed the swapped symlink")
+			}
+		})
+	}
+	// The component walk opens an ordinary directory.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(root)
+	fd, err := openDirectoryByComponents(root, base[1:])
+	if err != nil {
+		t.Fatalf("component walk of a plain directory: %v", err)
+	}
+	_ = unix.Close(fd)
+}
+
+func mustRename(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
 	}
 }
 

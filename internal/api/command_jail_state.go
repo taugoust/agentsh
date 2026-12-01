@@ -23,17 +23,33 @@ var jailHostRelayDir = func() string { return guestcontrol.HostRelayDir(os.Getui
 // not see. They hold every detached session's metadata and supervisor.sock,
 // not only this session's, and each socket serves the full API. The roots are
 // the state root of this detached session, the state root of the supervisor
-// and the state root under the command's home. Missing roots are skipped.
+// and the state root under the command's home. Missing fixed roots are
+// skipped. A missing detached root is kept so the command fails closed.
 //
 // A root reached through a symlink is replaced by its target, because a
 // mount cannot sit on a symlink and masking the target hides it under both
 // names. A root that exists but cannot be resolved is kept as it is. The
-// wrapper then refuses to mask it and the command fails closed.
+// wrapper then refuses to mask it and the command fails closed. The same
+// happens when a root chosen by its agentsh name resolves to a directory
+// with another name, so a stray link cannot turn the mask into one over
+// unrelated files, such as the whole home.
 func commandJailStateRoots(detachedStateDir string, sess *session.Session) []string {
-	var candidates []string
+	type candidate struct {
+		path  string
+		named bool
+		// required candidates are kept even when missing. The wrapper then
+		// refuses to mask them and the command fails closed.
+		required bool
+	}
+	var candidates []candidate
 	if stateDir := strings.TrimSpace(detachedStateDir); stateDir != "" &&
 		filepath.IsAbs(stateDir) {
-		candidates = append(candidates, detachedStateRoot(filepath.Clean(stateDir)))
+		root := detachedStateRoot(filepath.Clean(stateDir))
+		candidates = append(candidates, candidate{
+			path:     root,
+			named:    filepath.Base(root) == agentshStateDirName,
+			required: true,
+		})
 	}
 	// The other candidates are fixed agentsh state roots. A name check keeps
 	// a broken HOME from turning them into a mask over unrelated files.
@@ -45,16 +61,20 @@ func commandJailStateRoots(detachedStateDir string, sess *session.Session) []str
 		}
 	}
 	for _, root := range fixed {
-		if filepath.Base(filepath.Clean(root)) == agentshStateDirName {
-			candidates = append(candidates, root)
+		root = filepath.Clean(root)
+		if filepath.IsAbs(root) && filepath.Base(root) == agentshStateDirName {
+			candidates = append(candidates, candidate{path: root, named: true})
 		}
 	}
 	var roots []string
-	for _, root := range cleanUniqueAbsolutePaths(candidates) {
-		if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+	for _, c := range candidates {
+		if _, err := os.Lstat(c.path); errors.Is(err, os.ErrNotExist) && !c.required {
 			continue
 		}
-		root = resolveJailPath(root)
+		root := resolveJailPath(c.path)
+		if c.named && filepath.Base(root) != agentshStateDirName {
+			root = c.path
+		}
 		if root == string(filepath.Separator) {
 			continue
 		}
@@ -153,15 +173,13 @@ func commandJailStateTrees(roots, preserve []string) []commandJailDirectoryTree 
 }
 
 // commandJailHostRelayDir returns the microVM host relay directory to mask.
-// Its sockets forward a guest supervisor API. The directory is created now
-// if it is missing, so a relay started later still lands under the mask. A
-// path that is not this user's private directory is skipped: the relay
-// refuses to use it as well.
+// Its sockets forward a guest supervisor API. Building a jail config does
+// not create it. A relay that starts after the command is not masked, and
+// its own peer check refuses the jailed command instead. A path that is not
+// this user's private directory is skipped: the relay refuses to use it as
+// well.
 func commandJailHostRelayDir() string {
 	dir := jailHostRelayDir()
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return ""
-	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
 		info.Mode().Perm() != 0o700 || !helperPathOwnedByCurrentUser(info) {
