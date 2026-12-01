@@ -734,7 +734,8 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		f, info, err = openToolFile(rp, os.O_RDONLY, false)
 	}
 	if err != nil {
-		if rp.OutputArtifact && statusForFileError(err) == http.StatusInternalServerError {
+		switch {
+		case rp.OutputArtifact && statusForFileError(err) == http.StatusInternalServerError:
 			writeToolDomainError(
 				w,
 				http.StatusForbidden,
@@ -743,7 +744,12 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 				rp.Virtual,
 				err,
 			)
-		} else {
+		case req.ByteOffset != nil && errors.Is(err, errToolPathChanged):
+			// A byte-range reader learns of rotation or a swap the same way,
+			// whether it happened before or after the policy check.
+			lease.identityChanged(r.Context())
+			writeFileIdentityChanged(w, rp.Virtual, currentFileIdentity(rp.Target))
+		default:
 			writeToolOpenError(w, err, rp.Virtual)
 		}
 		return
@@ -839,6 +845,15 @@ func writeFileIdentityChanged(w http.ResponseWriter, path string, actual fileIde
 			"inode":  actual.inode,
 		},
 	})
+}
+
+// currentFileIdentity is the identity of the file now at path, or zero.
+func currentFileIdentity(path string) fileIdentity {
+	var st syscall.Stat_t
+	if err := syscall.Lstat(path, &st); err != nil {
+		return fileIdentity{}
+	}
+	return fileIdentity{device: uint64(st.Dev), inode: st.Ino}
 }
 
 func readFileByteRange(

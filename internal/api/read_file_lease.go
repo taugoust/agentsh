@@ -727,9 +727,12 @@ func (c *readLeaseCall) grant(
 		return notGranted("unsupported_file")
 	}
 	// The opened file must be the one the path resolved to when policy was
-	// checked; a symlink swapped in between gets no lease.
+	// checked, and the path must still resolve to it; a symlink swapped in
+	// between gets no lease.
 	target, err := openedTarget(f)
-	if err != nil || rp.Real != c.path || target != rp.Target || target != c.target {
+	now, nowOK := resolvedLeaseTarget(rp.Real)
+	if err != nil || rp.Real != c.path || target != rp.Target || target != c.target ||
+		!nowOK || now != target {
 		return notGranted("target_changed")
 	}
 	ttl := readLeaseTTL(c.req.TTLMS)
