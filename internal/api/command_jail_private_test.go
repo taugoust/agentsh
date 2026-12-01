@@ -433,7 +433,7 @@ func TestJailReadOnlyBindBacks(t *testing.T) {
 	if want := []string{skills, sshConfig}; !reflect.DeepEqual(ownDir.PreserveReadOnly, want) {
 		t.Fatalf("read-only bind-backs = %v, want %v", ownDir.PreserveReadOnly, want)
 	}
-	if want := []string{notes, sock}; !reflect.DeepEqual(ownDir.Preserve, want) {
+	if want := []string{sock, notes}; !reflect.DeepEqual(ownDir.Preserve, want) {
 		t.Fatalf("read-write bind-backs = %v, want %v", ownDir.Preserve, want)
 	}
 }

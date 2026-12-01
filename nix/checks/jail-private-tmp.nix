@@ -485,14 +485,17 @@ pkgs.testers.runNixOSTest {
         assert "HIDDEN" in out and "VISIBLE" not in out and "secret" not in out, out
         # Read-only by policy, so the bind-backs are read-only mounts, also
         # below the writable runtime tmpfs and its Landlock write rule.
+        # statvfs, unlike /proc/self/mountinfo, is not subject to Landlock.
         rc, out = sx(f"echo x >> {AGENT_DIR}/ssh-config && echo WROTE-CONFIG; "
                      f"touch {AGENT_DIR}/skills/new && echo WROTE-SKILLS; "
-                     f"grep -E ' {AGENT_DIR}/(ssh-config|skills) ' /proc/self/mountinfo")
+                     f"{PY} -c 'import os, sys; [print(\"MOUNT\", "
+                     "\"ro\" if os.statvfs(p).f_flag & os.ST_RDONLY else \"rw\", p) "
+                     f"for p in sys.argv[1:]]' {AGENT_DIR}/ssh-config {AGENT_DIR}/skills "
+                     "/run/user/1000")
         assert "WROTE-CONFIG" not in out and "WROTE-SKILLS" not in out, out
-        mounts = [line for line in out.splitlines() if f" {AGENT_DIR}/" in line]
-        assert len(mounts) == 2, out
-        for line in mounts:
-            assert line.split()[5].split(",")[0] == "ro", line
+        assert f"MOUNT ro {AGENT_DIR}/ssh-config" in out, out
+        assert f"MOUNT ro {AGENT_DIR}/skills" in out, out
+        assert "MOUNT rw /run/user/1000" in out, out
         agent.succeed(f"test \"$(cat {AGENT_DIR}/ssh-config)\" = 'Host demo'")
         agent.succeed(f"test ! -e {AGENT_DIR}/skills/new")
         # tools holds a socket the socket rules do not allow, so it stays hidden.
