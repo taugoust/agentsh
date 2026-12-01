@@ -118,8 +118,19 @@ type resolvedToolPath struct {
 	// not exist then.
 	Identity os.FileInfo
 	// policyPaths are the paths that file policy is checked for: Real,
-	// Target, and Target under the unresolved workspace mount path.
+	// Target, and Target under the unresolved workspace mount path. A /tmp
+	// path mapped into the session temporary directory is checked as a
+	// strict jail names it instead: the requested /tmp path and Target under
+	// the same /tmp directory.
 	policyPaths []string
+	// tmpRoot is the session temporary directory a mapped /tmp path lies in,
+	// and tmpView the directory the jail shows it at. Target must stay below
+	// tmpRoot.
+	tmpRoot string
+	tmpView string
+	// openRoot is the resolved directory Target is opened beneath: the session
+	// temporary directory or the workspace mount. Empty means "/".
+	openRoot string
 }
 
 func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
@@ -1128,7 +1139,7 @@ func (a *App) prepareWriteFileTool(
 	if !ok {
 		return resolvedToolPath{}, nil, http.StatusNotFound, errors.New("session not found")
 	}
-	rp, err := resolveToolPath(s, req.Path, req.Cwd)
+	rp, err := a.resolveSessionToolPath(s, req.Path, req.Cwd)
 	if err != nil {
 		return resolvedToolPath{}, nil, http.StatusBadRequest, err
 	}
@@ -1204,7 +1215,7 @@ func (a *App) resolveToolFileRequest(
 			}, http.StatusOK, nil
 		}
 	}
-	rp, err := resolveToolPath(s, reqPath, reqCwd)
+	rp, err := a.resolveSessionToolPath(s, reqPath, reqCwd)
 	if err != nil {
 		return nil, resolvedToolPath{}, http.StatusBadRequest, err
 	}
@@ -1231,7 +1242,24 @@ func resolveToolFileTarget(
 		return rp, statusForFileError(err), fmt.Errorf("resolve path: %w", err)
 	}
 	rp.Target = target
-	rp.policyPaths = appendToolPolicyPath([]string{rp.Real}, target)
+	if rp.tmpRoot != "" {
+		rootResolved, err := resolveToolTarget(rp.tmpRoot)
+		if err != nil {
+			return rp, http.StatusBadRequest, fmt.Errorf(
+				"resolve session temporary directory: %w", err)
+		}
+		rel, err := filepath.Rel(rootResolved, target)
+		if err != nil || (target != rootResolved &&
+			!session.IsRealPathUnder(target, rootResolved)) {
+			return rp, http.StatusBadRequest, errors.New(
+				"path symlink escapes the session temporary directory")
+		}
+		rp.policyPaths = appendToolPolicyPath(
+			append([]string(nil), rp.policyPaths...), filepath.Join(rp.tmpView, rel))
+		rp.openRoot = rootResolved
+	} else {
+		rp.policyPaths = appendToolPolicyPath([]string{rp.Real}, target)
+	}
 	if rp.InWorkspace {
 		root := filepath.Clean(s.WorkspaceMountPath())
 		rootResolved, err := resolveToolTarget(root)
@@ -1240,6 +1268,8 @@ func resolveToolFileTarget(
 				return rp, http.StatusBadRequest, fmt.Errorf("resolve workspace mount: %w", err)
 			}
 			rootResolved = root
+		} else {
+			rp.openRoot = rootResolved
 		}
 		if !session.IsRealPathUnder(target, rootResolved) {
 			return rp, http.StatusBadRequest, errors.New("path symlink escapes workspace mount")
@@ -1264,10 +1294,29 @@ func appendToolPolicyPath(paths []string, path string) []string {
 	return append(paths, path)
 }
 
-func resolveToolPath(s *session.Session, reqPath, reqCwd string) (resolvedToolPath, error) {
-	if strings.TrimSpace(reqPath) == "" {
-		return resolvedToolPath{}, errors.New("path is required")
+// resolveSessionToolPath is resolveToolPath for a file tool request. Under a
+// strict command jail a /tmp or /var/tmp path outside the workspace names
+// the session temporary directory, as it does for the session's commands.
+func (a *App) resolveSessionToolPath(
+	s *session.Session,
+	reqPath, reqCwd string,
+) (resolvedToolPath, error) {
+	rp, err := resolveToolPath(s, reqPath, reqCwd)
+	if err == nil && rp.InWorkspace {
+		return rp, nil
 	}
+	if strings.TrimSpace(reqPath) != "" {
+		virtual, _ := toolRequestVirtualPath(s, reqPath, reqCwd)
+		if mapped, ok := a.privateTmpToolPath(s, virtual); ok {
+			return mapped, nil
+		}
+	}
+	return rp, err
+}
+
+// toolRequestVirtualPath returns the clean absolute path a tool request
+// names, and the working directory it is relative to.
+func toolRequestVirtualPath(s *session.Session, reqPath, reqCwd string) (string, string) {
 	cwd, _, _ := s.GetCwdEnvHistory()
 	if cwd == "" {
 		cwd = s.VirtualRoot
@@ -1289,7 +1338,14 @@ func resolveToolPath(s *session.Session, reqPath, reqCwd string) (resolvedToolPa
 	} else {
 		virtual = filepath.ToSlash(filepath.Join(virtualCwd, reqPath))
 	}
-	virtual = filepath.ToSlash(filepath.Clean(filepath.FromSlash(virtual)))
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(virtual))), virtualCwd
+}
+
+func resolveToolPath(s *session.Session, reqPath, reqCwd string) (resolvedToolPath, error) {
+	if strings.TrimSpace(reqPath) == "" {
+		return resolvedToolPath{}, errors.New("path is required")
+	}
+	virtual, virtualCwd := toolRequestVirtualPath(s, reqPath, reqCwd)
 
 	vroot := s.VirtualRoot
 	if vroot == "" {

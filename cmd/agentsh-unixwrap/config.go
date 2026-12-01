@@ -75,6 +75,28 @@ type CommandJailConfig struct {
 	HideDirectories    []string              `json:"hide_directories,omitempty"`
 	HidePaths          []string              `json:"hide_paths,omitempty"`
 	HideDirectoryTrees []HiddenDirectoryTree `json:"hide_directory_trees,omitempty"`
+	// PrivateDirectories replace shared directories such as /tmp and
+	// /run/user after every mask is in place.
+	PrivateDirectories []PrivateDirectory `json:"private_directories,omitempty"`
+}
+
+// PrivateDirectory replaces Path in the jail. Source is a directory bound at
+// Path. Without Source, Path gets an empty tmpfs, which is remounted
+// read-only unless Writable is set. Preserve lists directories, files and
+// sockets below Path that stay reachable at the same path. They are pinned before
+// any mask is mounted and bound back afterwards.
+type PrivateDirectory struct {
+	Path     string `json:"path"`
+	Source   string `json:"source,omitempty"`
+	Writable bool   `json:"writable,omitempty"`
+	// Mode and Size set the octal mode and tmpfs size option of a tmpfs.
+	// Empty means 0755 and 1 MiB read-only, or 0700 and 16 MiB writable.
+	Mode     string   `json:"mode,omitempty"`
+	Size     string   `json:"size,omitempty"`
+	Preserve []string `json:"preserve,omitempty"`
+	// PreserveReadOnly lists paths below Path that are bound back like
+	// Preserve and then remounted read-only.
+	PreserveReadOnly []string `json:"preserve_read_only,omitempty"`
 }
 
 type HiddenDirectoryTree struct {

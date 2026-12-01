@@ -179,7 +179,7 @@ func (a *App) startPTY(
 	// Record history like non-PTY exec (only for allowed commands).
 	sess.RecordHistory(strings.TrimSpace(originalCmd + " " + strings.Join(originalArgs, " ")))
 
-	workdir, err := resolveWorkingDir(sess, strings.TrimSpace(req.WorkingDir))
+	workdir, err := resolveCommandWorkingDir(a.cfg, sess, strings.TrimSpace(req.WorkingDir))
 	if err != nil {
 		defer unlock()
 		return nil, http.StatusBadRequest, err

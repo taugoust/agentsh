@@ -405,7 +405,7 @@ func runCommandWithResourcesResolvedTimeout(
 
 	s.RecordHistory(strings.TrimSpace(req.Command + " " + strings.Join(req.Args, " ")))
 
-	workdir, err := resolveWorkingDir(s, req.WorkingDir)
+	workdir, err := resolveCommandWorkingDir(cfg, s, req.WorkingDir)
 	if err != nil {
 		msg := []byte(err.Error() + "\n")
 		return 2, []byte{}, msg, 0, int64(
@@ -1095,7 +1095,9 @@ func runCommandWithResourcesResolvedTimeout(
 		waitErr
 }
 
-func resolveWorkingDir(s *session.Session, reqWorkingDir string) (string, error) {
+// workingDirVirtual returns the clean path a request's working directory
+// names, relative paths taken from the session's current directory.
+func workingDirVirtual(s *session.Session, reqWorkingDir string) string {
 	cwd, _, _ := s.GetCwdEnvHistory()
 	virtual := cwd
 	if reqWorkingDir != "" {
@@ -1109,7 +1111,11 @@ func resolveWorkingDir(s *session.Session, reqWorkingDir string) (string, error)
 	}
 	// Normalize to resolve ".." before root boundary check, so paths like
 	// /home/u/proj/../tmp are correctly classified as outside-workspace.
-	virtual = filepath.ToSlash(filepath.Clean(filepath.FromSlash(virtual)))
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(virtual)))
+}
+
+func resolveWorkingDir(s *session.Session, reqWorkingDir string) (string, error) {
+	virtual := workingDirVirtual(s, reqWorkingDir)
 
 	vroot := s.VirtualRoot
 	if vroot == "" {

@@ -1259,6 +1259,53 @@ func (e *Engine) CheckUnixSocket(path string, operation string) Decision {
 	return e.wrapDecision(string(types.DecisionDeny), "default-deny-unix", "", nil)
 }
 
+// UnixSocketConnectPatterns returns the path patterns of the
+// unix_socket_rules that let a connect through without asking, that is
+// every rule covering connect whose decision is allow or audit. A rule that
+// needs approval is left out. An earlier rule can still deny or ask for a
+// path such a pattern matches, so callers check each path with
+// CheckUnixSocket.
+func (e *Engine) UnixSocketConnectPatterns() []string {
+	if e == nil {
+		return nil
+	}
+	var patterns []string
+	for _, r := range e.compiledUnixRules {
+		if matchOp(r.ops, "connect") && DecisionAllowsWithoutApproval(r.rule.Decision) {
+			patterns = append(patterns, r.rule.Paths...)
+		}
+	}
+	return patterns
+}
+
+// FileReadPatterns returns the path patterns of the file_rules that let a
+// read or open through without asking, that is every such rule whose
+// decision is allow or audit.
+func (e *Engine) FileReadPatterns() []string {
+	if e == nil {
+		return nil
+	}
+	var patterns []string
+	for _, r := range e.compiledFileRules {
+		if (matchOp(r.ops, "read") || matchOp(r.ops, "open")) &&
+			DecisionAllowsWithoutApproval(r.rule.Decision) {
+			patterns = append(patterns, r.rule.Paths...)
+		}
+	}
+	return patterns
+}
+
+// DecisionAllowsWithoutApproval reports whether a rule decision lets an
+// operation through without asking anyone: allow or audit.
+func DecisionAllowsWithoutApproval(decision string) bool {
+	switch types.Decision(strings.ToLower(strings.TrimSpace(decision))) {
+	case types.DecisionAllow, types.DecisionAudit:
+		return true
+	default:
+		return false
+	}
+}
+
 // CheckRegistry evaluates registry_rules against a path and operation.
 func (e *Engine) CheckRegistry(path string, operation string) Decision {
 	if e.policy == nil {

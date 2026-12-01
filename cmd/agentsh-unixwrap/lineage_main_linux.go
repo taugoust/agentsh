@@ -28,6 +28,12 @@ type lineageLaunch struct {
 }
 
 func main() {
+	if probed, err := handleJailFeatureProbe(os.Args, os.Stdout); probed {
+		if err != nil {
+			fatalf("report command jail features: %v", err)
+		}
+		return
+	}
 	if err := runLineageMain(); err != nil {
 		fatalf("%v", err)
 	}

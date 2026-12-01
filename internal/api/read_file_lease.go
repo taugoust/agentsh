@@ -558,7 +558,9 @@ func (a *App) beginReadLease(
 	if claim != nil {
 		call.lifecycle = claim.lifecycle
 	}
-	if rp, err := resolveToolPath(sess, req.Path, req.Cwd); err == nil {
+	// Resolve the path as the read itself does, so a lease on a /tmp path
+	// names the session temporary directory a strict jail sees there.
+	if rp, err := a.resolveSessionToolPath(sess, req.Path, req.Cwd); err == nil {
 		call.path = rp.Real
 		call.target, call.targetOK = resolvedLeaseTarget(rp.Real)
 	}

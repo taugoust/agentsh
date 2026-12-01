@@ -200,6 +200,11 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		)
 		return skipMonitoring("the wrapper binary is missing")
 	}
+	if jailRequired {
+		if err := requireCommandJailWrapper(wrapperPath); err != nil {
+			return &wrapperSetupResult{wrappedReq: req, setupErr: err}
+		}
+	}
 
 	sp := createUnixSocketPair()
 	if sp == nil {
@@ -288,6 +293,21 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
+		privateDirs, privateErr := a.commandJailPrivateDirectories(
+			seccompCfg.CommandJail,
+			s,
+			a.detachedCommandJailStateDir(),
+		)
+		if privateErr != nil {
+			_ = sp.parent.Close()
+			_ = sp.child.Close()
+			if sigSP != nil {
+				_ = sigSP.parent.Close()
+				_ = sigSP.child.Close()
+			}
+			return &wrapperSetupResult{wrappedReq: req, setupErr: privateErr}
+		}
+		seccompCfg.CommandJail.PrivateDirectories = privateDirs
 		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 	cfgJSON, marshalErr := json.Marshal(seccompCfg)
@@ -2583,7 +2603,8 @@ func (a *App) execInSessionCoreWithOptions(
 		includeEvents = "all"
 	}
 
-	normalizedPolicyWorkingDir, normalizedPolicyWorkingDirErr := resolveWorkingDir(
+	normalizedPolicyWorkingDir, normalizedPolicyWorkingDirErr := policyWorkingDir(
+		a.cfg,
 		s,
 		req.WorkingDir,
 	)

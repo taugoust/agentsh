@@ -574,7 +574,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 
 	s.RecordHistory(strings.TrimSpace(req.Command + " " + strings.Join(req.Args, " ")))
 
-	workdir, err := resolveWorkingDir(s, req.WorkingDir)
+	workdir, err := resolveCommandWorkingDir(cfg, s, req.WorkingDir)
 	if err != nil {
 		msg := []byte(err.Error() + "\n")
 		return 2, []byte{}, msg, 0, int64(

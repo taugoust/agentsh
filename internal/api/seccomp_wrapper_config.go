@@ -101,10 +101,23 @@ func fileLookupWorkerForWrapper(wrapperPath string) string {
 }
 
 type commandJailConfig struct {
-	Required           bool                       `json:"required"`
-	HideDirectories    []string                   `json:"hide_directories,omitempty"`
-	HidePaths          []string                   `json:"hide_paths,omitempty"`
-	HideDirectoryTrees []commandJailDirectoryTree `json:"hide_directory_trees,omitempty"`
+	Required           bool                          `json:"required"`
+	HideDirectories    []string                      `json:"hide_directories,omitempty"`
+	HidePaths          []string                      `json:"hide_paths,omitempty"`
+	HideDirectoryTrees []commandJailDirectoryTree    `json:"hide_directory_trees,omitempty"`
+	PrivateDirectories []commandJailPrivateDirectory `json:"private_directories,omitempty"`
+}
+
+// commandJailPrivateDirectory mirrors the wrapper's PrivateDirectory.
+type commandJailPrivateDirectory struct {
+	Path     string   `json:"path"`
+	Source   string   `json:"source,omitempty"`
+	Writable bool     `json:"writable,omitempty"`
+	Mode     string   `json:"mode,omitempty"`
+	Size     string   `json:"size,omitempty"`
+	Preserve []string `json:"preserve,omitempty"`
+	// PreserveReadOnly paths are bound back and remounted read-only.
+	PreserveReadOnly []string `json:"preserve_read_only,omitempty"`
 }
 
 type commandJailDirectoryTree struct {
