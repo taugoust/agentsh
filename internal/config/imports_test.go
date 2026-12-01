@@ -13,7 +13,7 @@ import (
 func TestConfigDoesNotDependOnEBPF(t *testing.T) {
 	goBin, err := exec.LookPath("go")
 	if err != nil {
-		t.Skip("go tool not available")
+		t.Fatalf("go tool not available: %v", err)
 	}
 
 	const module = "github.com/agentsh/agentsh/internal/"
