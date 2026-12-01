@@ -1349,9 +1349,16 @@ func (a *App) enforceToolPathPolicy(
 	return a.enforceFilePolicyPaths(ctx, s, operation, paths, target, actor)
 }
 
+// pathApproval is one path of a request whose policy asks for approval.
+type pathApproval struct {
+	path     string
+	decision policy.Decision
+}
+
 // enforceFilePolicyPaths checks file policy for paths that all name target,
-// and applies the strictest decision: a deny for any path wins, then an
-// approval. The approval names target, the file that is actually opened.
+// and applies the strictest decision: a deny for any path wins. Otherwise each
+// path that needs approval is approved on its own, the requested path first;
+// the approval for target names the file that is actually opened.
 func (a *App) enforceFilePolicyPaths(
 	ctx context.Context,
 	s *session.Session,
@@ -1364,8 +1371,8 @@ func (a *App) enforceFilePolicyPaths(
 	if engine == nil {
 		return http.StatusOK, nil
 	}
-	var approval *policy.Decision
-	for _, path := range paths {
+	var pending []pathApproval
+	for i, path := range paths {
 		dec := engine.CheckFile(path, operation)
 		extra := map[string]any{
 			"policy_decision":    string(dec.PolicyDecision),
@@ -1379,21 +1386,45 @@ func (a *App) enforceFilePolicyPaths(
 		if dec.EffectiveDecision == types.DecisionDeny {
 			return http.StatusForbidden, fmt.Errorf("operation denied by policy rule %q", dec.Rule)
 		}
-		if dec.PolicyDecision == types.DecisionApprove &&
-			dec.EffectiveDecision == types.DecisionApprove &&
-			(approval == nil || path == target) {
-			approval = &dec
+		if dec.PolicyDecision != types.DecisionApprove ||
+			dec.EffectiveDecision != types.DecisionApprove {
+			continue
+		}
+		// Later paths name the target, once resolved and once under the
+		// unresolved workspace mount path. One approval covers both.
+		if i > 1 && len(pending) > 0 && pending[len(pending)-1].path == target &&
+			pending[len(pending)-1].decision.Rule == dec.Rule {
+			continue
+		}
+		pending = append(pending, pathApproval{path: path, decision: dec})
+	}
+	for _, approval := range pending {
+		if code, err := a.approveToolFilePath(
+			ctx, s, operation, approval, paths[0], target, actor,
+		); err != nil {
+			return code, err
 		}
 	}
-	if approval == nil {
-		return http.StatusOK, nil
-	}
+	return http.StatusOK, nil
+}
+
+// approveToolFilePath checks the approval cache for one path and otherwise
+// asks for approval of it.
+func (a *App) approveToolFilePath(
+	ctx context.Context,
+	s *session.Session,
+	operation string,
+	approval pathApproval,
+	requested, target string,
+	actor piToolActor,
+) (int, error) {
 	if a.approvals == nil {
 		return http.StatusForbidden, errors.New(
 			"operation requires approval but approvals are not enabled",
 		)
 	}
-	scope, ok, scopeOptions := fileApprovalScopeOptions(operation, target, approval.Rule)
+	path, rule := approval.path, approval.decision.Rule
+	scope, ok, scopeOptions := fileApprovalScopeOptions(operation, path, rule)
 	if !ok {
 		return http.StatusForbidden, errors.New(
 			"operation requires approval but no valid approval scope exists",
@@ -1405,9 +1436,12 @@ func (a *App) enforceFilePolicyPaths(
 		}
 		return http.StatusForbidden, errors.New("operation denied by scoped approval")
 	}
-	fields := map[string]any{"path": target, "operation": operation}
-	if paths[0] != target {
-		fields["requested_path"] = paths[0]
+	fields := map[string]any{"path": path, "operation": operation}
+	if requested != path {
+		fields["requested_path"] = requested
+	}
+	if target != path {
+		fields["target_path"] = target
 	}
 	if actor != nil {
 		fields["actor"] = map[string]any(actor)
@@ -1420,11 +1454,11 @@ func (a *App) enforceFilePolicyPaths(
 		ID:        "approval-" + uuid.NewString(),
 		SessionID: s.ID,
 		Kind:      "file",
-		Target:    target,
-		Rule:      approval.Rule,
-		Message:   approval.Message,
+		Target:    path,
+		Rule:      rule,
+		Message:   approval.decision.Message,
 		Fields:    fields,
-		Timeout:   approval.ApprovalTimeout,
+		Timeout:   approval.decision.ApprovalTimeout,
 	})
 	if err != nil {
 		return http.StatusForbidden, fmt.Errorf("approval failed: %w", err)

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -50,7 +51,11 @@ func resolveToolTarget(path string) (string, error) {
 		info, err := os.Lstat(next)
 		if errors.Is(err, fs.ErrNotExist) {
 			// Nothing exists below a missing component, so the rest
-			// contains no symlinks.
+			// contains no symlinks. A ".." there fails in the kernel
+			// rather than leading back up.
+			if slices.Contains(pending, "..") {
+				return "", &os.PathError{Op: "resolve", Path: path, Err: unix.ENOENT}
+			}
 			return filepath.Join(append([]string{next}, pending...)...), nil
 		}
 		if err != nil {
@@ -94,6 +99,10 @@ func openToolFile(rp resolvedToolPath, flags int, createDirs bool) (*os.File, os
 	exclusive := rp.Identity == nil && flags&unix.O_CREAT != 0
 	if exclusive {
 		flags |= unix.O_EXCL
+	} else {
+		// The checked file existed. If it is gone, fail rather than create
+		// a new file that policy was not checked for as a creation.
+		flags &^= unix.O_CREAT
 	}
 	toolFileBeforeOpenHook(rp.Target)
 	f, err := openToolTarget(rp.Target, flags, 0o644, createDirs)

@@ -77,6 +77,12 @@ func newSymlinkToolFixture(t *testing.T) *symlinkToolFixture {
 				Decision:   string(types.DecisionApprove),
 			},
 			{
+				Name:       "approve-requested",
+				Paths:      []string{filepath.Join(ws, "requested.txt")},
+				Operations: []string{"read"},
+				Decision:   string(types.DecisionApprove),
+			},
+			{
 				Name:       "allow-all",
 				Paths:      []string{"/**"},
 				Operations: []string{"*"},
@@ -515,4 +521,81 @@ func TestPiToolFileSymlink_ByteModeUsesResolvedTargetAndSafeOpen(t *testing.T) {
 		<-done
 		t.Fatal("byte-mode read_file blocked on a FIFO")
 	}
+}
+
+func TestPiToolFileSymlink_ApprovesEachPathThatNeedsIt(t *testing.T) {
+	f := newSymlinkToolFixture(t)
+	f.symlink("approve.txt", filepath.Join(f.ws, "requested.txt"))
+	requested := filepath.Join(f.ws, "requested.txt")
+	target := filepath.Join(f.ws, "approve.txt")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.post("read_file", map[string]any{"path": "requested.txt"}) }()
+
+	// The requested path is approved first, under its own rule.
+	var first approvals.Request
+	select {
+	case first = <-pendingToolFileApproval(ctx, f.app.approvals, f.sess.ID):
+	case rr := <-done:
+		t.Fatalf("read finished without approval: %d %s", rr.Code, rr.Body.String())
+	}
+	if first.Target != requested || first.Rule != "approve-requested" ||
+		first.Fields["target_path"] != target {
+		t.Fatalf("first approval = %q %q %#v", first.Target, first.Rule, first.Fields)
+	}
+	if !f.app.approvals.ResolveForSession(f.sess.ID, first.ID, true, "ok") {
+		t.Fatal("resolve first approval failed")
+	}
+
+	// Then the target, under its rule.
+	var second approvals.Request
+	for second.ID == "" || second.ID == first.ID {
+		select {
+		case second = <-pendingToolFileApproval(ctx, f.app.approvals, f.sess.ID):
+		case rr := <-done:
+			t.Fatalf("read finished after one approval: %d %s", rr.Code, rr.Body.String())
+		}
+	}
+	if second.Target != target || second.Rule != "approve-gated" ||
+		second.Fields["requested_path"] != requested {
+		t.Fatalf("second approval = %q %q %#v", second.Target, second.Rule, second.Fields)
+	}
+	if !f.app.approvals.ResolveForSession(f.sess.ID, second.ID, false, "no") {
+		t.Fatal("resolve second approval failed")
+	}
+	wantToolStatus(t, <-done, http.StatusForbidden, "approval-gated")
+}
+
+func TestPiToolFileSymlink_WriteDoesNotRecreateRemovedFile(t *testing.T) {
+	f := newSymlinkToolFixture(t)
+	plain := filepath.Join(f.ws, "plain.txt")
+
+	swapBeforeOpen(t, func(string) {
+		if err := os.Remove(plain); err != nil {
+			t.Error(err)
+		}
+	})
+	rr := f.post("write_file", map[string]any{"path": "plain.txt", "content": "new"})
+	wantToolStatus(t, rr, http.StatusNotFound, "")
+	if _, err := os.Lstat(plain); !os.IsNotExist(err) {
+		t.Fatalf("write recreated a file removed after the check: %v", err)
+	}
+}
+
+func TestPiToolFileSymlink_DotDotAfterMissingComponentFails(t *testing.T) {
+	f := newSymlinkToolFixture(t)
+	// The kernel fails at the missing directory instead of going back up.
+	f.symlink("missing/../plain.txt", filepath.Join(f.ws, "l"))
+
+	wantToolStatus(
+		t,
+		f.post("read_file", map[string]any{"path": "l"}),
+		http.StatusNotFound,
+		"plain",
+	)
+	rr := f.post("write_file", map[string]any{"path": "l", "content": "x"})
+	wantToolStatus(t, rr, http.StatusNotFound, "")
+	f.wantFile(filepath.Join(f.ws, "plain.txt"), "plain\n")
 }
