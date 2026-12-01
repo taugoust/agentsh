@@ -384,15 +384,54 @@ func TestSessionListenerGuardRefusesHostAddressThroughEgressBroker(t *testing.T)
 	}
 	_, events := emitter.snapshot()
 	refused := false
+	outcomes := map[string]types.Event{}
 	for _, ev := range events {
 		if ev.Type == "net_connect" && ev.Policy != nil &&
 			ev.Policy.Rule == sessionListenerRule &&
 			ev.Policy.EffectiveDecision == types.DecisionDeny {
 			refused = true
 		}
+		if ev.Type == "net_egress_outcome" {
+			outcomes[ev.ID] = ev
+		}
 	}
 	if !refused {
 		t.Fatalf("no session-listener deny event in %+v", events)
+	}
+	if len(outcomes) != 1 {
+		t.Fatalf("HTTP listener refusal outcomes = %+v, want exactly one", outcomes)
+	}
+	for _, outcome := range outcomes {
+		if outcome.Fields["outcome_class"] != "policy_denial" ||
+			outcome.Fields["allowed"] != false || outcome.Fields["success"] != false {
+			t.Fatalf("HTTP listener refusal outcome = %+v", outcome)
+		}
+	}
+
+	connectResponse := runStrictProxyRequest(
+		t,
+		p,
+		"CONNECT 8.8.4.4:8080 HTTP/1.1\r\nHost: 8.8.4.4:8080\r\n\r\n",
+	)
+	if !strings.Contains(connectResponse, "403 Forbidden") {
+		t.Fatalf("CONNECT listener response = %q, want refusal", connectResponse)
+	}
+	_, events = emitter.snapshot()
+	outcomes = map[string]types.Event{}
+	for _, ev := range events {
+		if ev.Type == "net_egress_outcome" {
+			outcomes[ev.ID] = ev
+		}
+	}
+	if len(outcomes) != 2 {
+		t.Fatalf("HTTP+CONNECT listener outcomes = %+v, want exactly two", outcomes)
+	}
+	for _, outcome := range outcomes {
+		if outcome.Fields["outcome_class"] != "policy_denial" ||
+			outcome.Fields["allowed"] != false || outcome.Fields["success"] != false ||
+			outcome.Fields["stage"] != "listener_guard" {
+			t.Fatalf("HTTP+CONNECT listener outcome = %+v", outcome)
+		}
 	}
 
 	// A dual-stack wildcard listener accepts the host's IPv4 address too.

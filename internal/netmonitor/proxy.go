@@ -531,19 +531,16 @@ func (p *Proxy) refuseSupervisorListener(
 		denied,
 		fields,
 	)
-	if writeResponse {
-		msg := message + "\n"
-		_, _ = io.WriteString(
-			client,
-			"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: "+
-				strconv.Itoa(len(msg))+"\r\n\r\n"+msg,
-		)
+	if err := p.appendPreDialEvent(context.Background(), ev); err != nil {
+		logListenerRefusalAuditError(p.sessionID, hostPort, rule, err)
+		p.fail(err)
+		return
 	}
-	if p.emit != nil {
-		if err := p.emit.AppendEvent(context.Background(), ev); err != nil {
-			logListenerRefusalAuditError(p.sessionID, hostPort, rule, err)
-		}
-		p.emit.Publish(ev)
+	if !p.recordPolicyDenial(commandID, host, hostPort, port, denied, "listener_guard") {
+		return
+	}
+	if writeResponse {
+		writePolicyDeniedResponse(client, denied)
 	}
 }
 
@@ -560,6 +557,23 @@ func (p *Proxy) lookup(ctx context.Context, host string) ([]net.IPAddr, error) {
 	}
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
 }
+
+type strictDNSResolutionError struct {
+	policyDenial *policy.Decision
+	cause        error
+}
+
+func (e *strictDNSResolutionError) Error() string {
+	if e.policyDenial != nil {
+		if e.policyDenial.Message != "" {
+			return e.policyDenial.Message
+		}
+		return "DNS policy denied resolution"
+	}
+	return e.cause.Error()
+}
+
+func (e *strictDNSResolutionError) Unwrap() error { return e.cause }
 
 // prepareStrictPublicDialTarget resolves and pins TCP targets before validating
 // the exact IP that dial will receive. Local sockets and other transports are
@@ -587,13 +601,20 @@ func (p *Proxy) prepareStrictPublicDialTarget(
 	if ip, parseErr := netip.ParseAddr(host); parseErr == nil && ip.Zone() == "" {
 		resolvedIP = ip.Unmap().String()
 	} else {
-		var resolved bool
-		resolvedIP, resolved = p.resolveAndEmitDNSChecked(ctx, commandID, host)
-		if !resolved {
-			return target, "", fmt.Errorf(
-				"strict public egress could not resolve dial target %q",
-				host,
-			)
+		var policyDenial *policy.Decision
+		var resolveErr error
+		resolvedIP, policyDenial, resolveErr = p.resolveAndEmitDNSChecked(ctx, commandID, host)
+		if policyDenial != nil {
+			return target, "", &strictDNSResolutionError{policyDenial: policyDenial}
+		}
+		if resolveErr != nil {
+			return target, "", &strictDNSResolutionError{
+				cause: fmt.Errorf(
+					"strict public egress could not resolve dial target %q: %w",
+					host,
+					resolveErr,
+				),
+			}
 		}
 	}
 
@@ -807,7 +828,6 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				Rule:              "http_service_declared_fail_closed",
 				Message:           msg,
 			}
-			writePolicyDeniedResponse(client, failClosedDec)
 			failClosedFields := map[string]any{
 				"method":       "CONNECT",
 				"resolved_ip":  "",
@@ -824,17 +844,23 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				failClosedDec,
 				failClosedFields,
 			)
-			_ = p.emit.AppendEvent(context.Background(), netConnectEv)
-			p.emit.Publish(netConnectEv)
+			if err := p.appendPreDialEvent(context.Background(), netConnectEv); err != nil {
+				p.fail(err)
+				return nil
+			}
+			if !p.recordEgressOutcome(
+				commandID, host, hostPort, port, failClosedDec,
+				egressOutcomePolicyDenial, false, false, "policy",
+			) {
+				return nil
+			}
+			writePolicyDeniedResponse(client, failClosedDec)
 			p.emitDBBypassAttempt(
 				context.Background(),
 				commandID,
 				0,
 				failClosedDec.Rule,
 				failClosedDec.Message,
-			)
-			p.recordEgressOutcome(
-				commandID, host, hostPort, port, failClosedDec, false, false, "policy",
 			)
 			p.emitHTTPServiceDeniedDirect(
 				context.Background(),
@@ -904,11 +930,14 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			dec,
 			eventFields,
 		)
-		writePolicyDeniedResponse(client, dec)
 		if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
 			p.fail(err)
+			return nil
 		}
-		p.recordEgressOutcome(commandID, host, hostPort, port, dec, false, false, "policy")
+		if !p.recordPolicyDenial(commandID, host, hostPort, port, dec, "policy") {
+			return nil
+		}
+		writePolicyDeniedResponse(client, dec)
 		p.emitDBBypassAttempt(context.Background(), commandID, 0, dec.Rule, dec.Message)
 		return nil
 	}
@@ -917,12 +946,22 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	needsOriginalDNS := redirectResult == nil ||
 		(redirectResult.RedirectTo == "" && redirectResult.RedirectToUnix == "")
 	if needsOriginalDNS {
-		var resolved bool
-		resolvedIP, resolved = p.resolveAndEmitDNSChecked(context.Background(), commandID, host)
-		if !resolved {
+		var dnsPolicyDenial *policy.Decision
+		var dnsErr error
+		resolvedIP, dnsPolicyDenial, dnsErr = p.resolveAndEmitDNSChecked(
+			context.Background(), commandID, host,
+		)
+		if dnsPolicyDenial != nil || dnsErr != nil {
 			failed := dec
-			failed.EffectiveDecision = types.DecisionDeny
-			eventFields["proxy_error"] = "destination resolution was denied or failed"
+			allowed := true
+			outcomeClass := egressOutcomeFailure
+			if dnsPolicyDenial != nil {
+				failed = *dnsPolicyDenial
+				allowed = false
+				outcomeClass = egressOutcomePolicyDenial
+			} else {
+				eventFields["proxy_error"] = dnsErr.Error()
+			}
 			connectEv := p.emitNetEvent(
 				context.Background(),
 				"net_connect",
@@ -933,11 +972,21 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				failed,
 				eventFields,
 			)
-			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 			if auditErr := p.appendPreDialEvent(context.Background(), connectEv); auditErr != nil {
 				p.fail(auditErr)
+				return nil
 			}
-			p.recordEgressOutcome(commandID, host, hostPort, port, failed, false, false, "dns")
+			if !p.recordEgressOutcome(
+				commandID, host, hostPort, port, failed,
+				outcomeClass, allowed, false, "dns",
+			) {
+				return nil
+			}
+			if allowed {
+				_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+			} else {
+				writePolicyDeniedResponse(client, failed)
+			}
 			return nil
 		}
 		eventFields["resolved_ip"] = resolvedIP
@@ -957,6 +1006,11 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			dialTarget,
 		)
 		if err != nil {
+			if p.respondStrictDNSFailure(
+				client, commandID, host, hostPort, port, dec, eventFields, err,
+			) {
+				return nil
+			}
 			eventFields["strict_public_egress"] = true
 			eventFields["proxy_error"] = err.Error()
 			if dialResolvedIP != "" {
@@ -973,13 +1027,16 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				denied,
 				eventFields,
 			)
-			writePolicyDeniedResponse(client, denied)
 			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
 				p.fail(err)
+				return nil
 			}
-			p.recordEgressOutcome(
-				commandID, host, hostPort, port, denied, false, false, "strict_public_egress",
-			)
+			if !p.recordPolicyDenial(
+				commandID, host, hostPort, port, denied, "strict_public_egress",
+			) {
+				return nil
+			}
+			writePolicyDeniedResponse(client, denied)
 			return nil
 		}
 		eventFields["strict_public_egress"] = true
@@ -1001,13 +1058,16 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				exactDecision,
 				eventFields,
 			)
-			writePolicyDeniedResponse(client, exactDecision)
 			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
 				p.fail(err)
+				return nil
 			}
-			p.recordEgressOutcome(
-				commandID, host, hostPort, port, exactDecision, false, false, "policy",
-			)
+			if !p.recordPolicyDenial(
+				commandID, host, hostPort, port, exactDecision, "policy",
+			) {
+				return nil
+			}
+			writePolicyDeniedResponse(client, exactDecision)
 			return nil
 		}
 		dec = exactDecision
@@ -1058,7 +1118,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			if auditErr := p.appendPreDialEvent(ctx, deniedEvent); auditErr != nil {
 				p.fail(auditErr)
 			}
-			p.recordEgressOutcome(commandID, host, hostPort, port, denied, false, false, "tls_sni")
+			p.recordPolicyDenial(commandID, host, hostPort, port, denied, "tls_sni")
 			return nil
 		}
 	}
@@ -1108,7 +1168,9 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		return nil
 	}
 	if err != nil {
-		p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, false, "dial")
+		if !p.recordFailure(commandID, host, hostPort, port, dec, true, "dial") {
+			return nil
+		}
 		if !tunnelEstablished {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		}
@@ -1125,15 +1187,8 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		// Forward the exact buffered record framing and bytes only after the
 		// pinned dial's allow event has crossed its durable audit barrier.
 		if err := writeAll(up, firstClientHello); err != nil {
-			p.recordEgressOutcome(
-				commandID,
-				host,
-				hostPort,
-				port,
-				dec,
-				true,
-				false,
-				"upstream_write",
+			p.recordFailure(
+				commandID, host, hostPort, port, dec, true, "upstream_write",
 			)
 			return nil
 		}
@@ -1142,6 +1197,9 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		// Legacy/non-strict redirect behavior remains best-effort.
 		if err := sniRewriteFirstRecord(client, up, redirectSNI); err != nil {
 			if !isSNIParseError(err) {
+				p.recordFailure(
+					commandID, host, hostPort, port, dec, true, "sni_rewrite_io",
+				)
 				return nil // I/O error, connection broken
 			}
 			// Parse error: first record forwarded unchanged, continue
@@ -1175,7 +1233,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	<-errCh
 	<-errCh
 
-	p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, true, "tunnel_closed")
+	p.recordSuccess(commandID, host, hostPort, port, dec, "tunnel_closed")
 	closeEv := p.emitNetEvent(
 		context.Background(),
 		"net_close",
@@ -1235,7 +1293,6 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				Rule:              "http_service_declared_fail_closed",
 				Message:           msg,
 			}
-			writePolicyDeniedResponse(client, failClosedDec)
 			failClosedFields := map[string]any{
 				"method":       req.Method,
 				"resolved_ip":  "",
@@ -1252,17 +1309,23 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				failClosedDec,
 				failClosedFields,
 			)
-			_ = p.emit.AppendEvent(context.Background(), netConnectEv)
-			p.emit.Publish(netConnectEv)
+			if err := p.appendPreDialEvent(context.Background(), netConnectEv); err != nil {
+				p.fail(err)
+				return nil
+			}
+			if !p.recordEgressOutcome(
+				commandID, host, hostPort, port, failClosedDec,
+				egressOutcomePolicyDenial, false, false, "policy",
+			) {
+				return nil
+			}
+			writePolicyDeniedResponse(client, failClosedDec)
 			p.emitDBBypassAttempt(
 				context.Background(),
 				commandID,
 				0,
 				failClosedDec.Rule,
 				failClosedDec.Message,
-			)
-			p.recordEgressOutcome(
-				commandID, host, hostPort, port, failClosedDec, false, false, "policy",
 			)
 			p.emitHTTPServiceDeniedDirect(
 				context.Background(),
@@ -1296,20 +1359,32 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 			dec,
 			connectFields,
 		)
-		writePolicyDeniedResponse(client, dec)
 		if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
 			p.fail(err)
+			return nil
 		}
-		p.recordEgressOutcome(commandID, host, hostPort, port, dec, false, false, "policy")
+		if !p.recordPolicyDenial(commandID, host, hostPort, port, dec, "policy") {
+			return nil
+		}
+		writePolicyDeniedResponse(client, dec)
 		p.emitDBBypassAttempt(context.Background(), commandID, 0, dec.Rule, dec.Message)
 		return nil
 	}
 
-	resolvedIP, resolved := p.resolveAndEmitDNSChecked(context.Background(), commandID, host)
-	if !resolved {
+	resolvedIP, dnsPolicyDenial, dnsErr := p.resolveAndEmitDNSChecked(
+		context.Background(), commandID, host,
+	)
+	if dnsPolicyDenial != nil || dnsErr != nil {
 		failed := dec
-		failed.EffectiveDecision = types.DecisionDeny
-		connectFields["proxy_error"] = "destination resolution was denied or failed"
+		allowed := true
+		outcomeClass := egressOutcomeFailure
+		if dnsPolicyDenial != nil {
+			failed = *dnsPolicyDenial
+			allowed = false
+			outcomeClass = egressOutcomePolicyDenial
+		} else {
+			connectFields["proxy_error"] = dnsErr.Error()
+		}
 		connectEv := p.emitNetEvent(
 			context.Background(),
 			"net_connect",
@@ -1320,11 +1395,21 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 			failed,
 			connectFields,
 		)
-		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		if auditErr := p.appendPreDialEvent(context.Background(), connectEv); auditErr != nil {
 			p.fail(auditErr)
+			return nil
 		}
-		p.recordEgressOutcome(commandID, host, hostPort, port, failed, false, false, "dns")
+		if !p.recordEgressOutcome(
+			commandID, host, hostPort, port, failed,
+			outcomeClass, allowed, false, "dns",
+		) {
+			return nil
+		}
+		if allowed {
+			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		} else {
+			writePolicyDeniedResponse(client, failed)
+		}
 		return nil
 	}
 	connectFields["resolved_ip"] = resolvedIP
@@ -1341,6 +1426,11 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 			approvedDialTarget,
 		)
 		if err != nil {
+			if p.respondStrictDNSFailure(
+				client, commandID, host, hostPort, port, dec, connectFields, err,
+			) {
+				return nil
+			}
 			connectFields["strict_public_egress"] = true
 			connectFields["proxy_error"] = err.Error()
 			if dialResolvedIP != "" {
@@ -1357,13 +1447,16 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				denied,
 				connectFields,
 			)
-			writePolicyDeniedResponse(client, denied)
 			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
 				p.fail(err)
+				return nil
 			}
-			p.recordEgressOutcome(
-				commandID, host, hostPort, port, denied, false, false, "strict_public_egress",
-			)
+			if !p.recordPolicyDenial(
+				commandID, host, hostPort, port, denied, "strict_public_egress",
+			) {
+				return nil
+			}
+			writePolicyDeniedResponse(client, denied)
 			return nil
 		}
 		connectFields["strict_public_egress"] = true
@@ -1383,13 +1476,16 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				exactDecision,
 				connectFields,
 			)
-			writePolicyDeniedResponse(client, exactDecision)
 			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
 				p.fail(err)
+				return nil
 			}
-			p.recordEgressOutcome(
-				commandID, host, hostPort, port, exactDecision, false, false, "policy",
-			)
+			if !p.recordPolicyDenial(
+				commandID, host, hostPort, port, exactDecision, "policy",
+			) {
+				return nil
+			}
+			writePolicyDeniedResponse(client, exactDecision)
 			return nil
 		}
 		dec = exactDecision
@@ -1479,9 +1575,6 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	}
 
 	resp, err := transport.RoundTrip(req)
-	if err != nil {
-		p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, false, "dial_or_request")
-	}
 	if _, _, refused := listenerGuardRefusal(err); refused {
 		p.refuseSupervisorListener(
 			client,
@@ -1497,16 +1590,21 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 		return nil
 	}
 	if err != nil {
+		if !p.recordFailure(
+			commandID, host, hostPort, port, dec, true, "dial_or_request",
+		) {
+			return nil
+		}
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return nil
 	}
 	defer resp.Body.Close()
 
 	if err := resp.Write(client); err != nil {
-		p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, false, "client_response")
+		p.recordFailure(commandID, host, hostPort, port, dec, true, "client_response")
 		return nil
 	}
-	p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, true, "request_complete")
+	p.recordSuccess(commandID, host, hostPort, port, dec, "request_complete")
 	return nil
 }
 
@@ -1755,15 +1853,104 @@ func writePolicyDeniedResponse(client io.Writer, dec policy.Decision) {
 	)
 }
 
+func (p *Proxy) respondStrictDNSFailure(
+	client net.Conn,
+	commandID, host, hostPort string,
+	port int,
+	decision policy.Decision,
+	fields map[string]any,
+	err error,
+) bool {
+	var dnsFailure *strictDNSResolutionError
+	if !errors.As(err, &dnsFailure) {
+		return false
+	}
+	fields["strict_public_egress"] = true
+	fields["proxy_error"] = err.Error()
+	outcomeDecision := decision
+	allowed := true
+	outcomeClass := egressOutcomeFailure
+	if dnsFailure.policyDenial != nil {
+		outcomeDecision = *dnsFailure.policyDenial
+		allowed = false
+		outcomeClass = egressOutcomePolicyDenial
+	}
+	event := p.emitNetEvent(
+		context.Background(), "net_connect", commandID, host, hostPort, port,
+		outcomeDecision, fields,
+	)
+	if auditErr := p.appendPreDialEvent(context.Background(), event); auditErr != nil {
+		p.fail(auditErr)
+		return true
+	}
+	if !p.recordEgressOutcome(
+		commandID, host, hostPort, port, outcomeDecision,
+		outcomeClass, allowed, false, "dns",
+	) {
+		return true
+	}
+	if allowed {
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+	} else {
+		writePolicyDeniedResponse(client, outcomeDecision)
+	}
+	return true
+}
+
+const (
+	egressOutcomePolicyDenial = "policy_denial"
+	egressOutcomeSuccess      = "success"
+	egressOutcomeFailure      = "failure"
+)
+
 func (p *Proxy) recordEgressOutcome(
 	commandID, domain, remote string,
 	port int,
 	dec policy.Decision,
+	outcomeClass string,
 	allowed, success bool,
 	stage string,
-) {
-	p.emitEgressOutcome(
-		context.Background(), commandID, domain, remote, port, dec, allowed, success, stage,
+) bool {
+	return p.emitEgressOutcome(
+		context.Background(), commandID, domain, remote, port, dec,
+		outcomeClass, allowed, success, stage,
+	) == nil
+}
+
+func (p *Proxy) recordPolicyDenial(
+	commandID, domain, remote string,
+	port int,
+	dec policy.Decision,
+	stage string,
+) bool {
+	return p.recordEgressOutcome(
+		commandID, domain, remote, port, dec,
+		egressOutcomePolicyDenial, false, false, stage,
+	)
+}
+
+func (p *Proxy) recordFailure(
+	commandID, domain, remote string,
+	port int,
+	dec policy.Decision,
+	allowed bool,
+	stage string,
+) bool {
+	return p.recordEgressOutcome(
+		commandID, domain, remote, port, dec,
+		egressOutcomeFailure, allowed, false, stage,
+	)
+}
+
+func (p *Proxy) recordSuccess(
+	commandID, domain, remote string,
+	port int,
+	dec policy.Decision,
+	stage string,
+) bool {
+	return p.recordEgressOutcome(
+		commandID, domain, remote, port, dec,
+		egressOutcomeSuccess, true, true, stage,
 	)
 }
 
@@ -1772,33 +1959,44 @@ func (p *Proxy) emitEgressOutcome(
 	commandID, domain, remote string,
 	port int,
 	dec policy.Decision,
+	outcomeClass string,
 	allowed, success bool,
 	stage string,
-) {
+) error {
 	if p == nil || p.emit == nil {
-		return
+		if p != nil && p.strictPublicEgress {
+			return fmt.Errorf("strict public egress requires an audit emitter")
+		}
+		return nil
 	}
 	ev := p.emitNetEvent(ctx, "net_egress_outcome", commandID, domain, remote, port, dec,
 		map[string]any{
-			"allowed": allowed,
-			"success": success,
-			"stage":   stage,
+			"outcome_class": outcomeClass,
+			"allowed":       allowed,
+			"success":       success,
+			"stage":         stage,
 		})
 	if err := p.emit.AppendEvent(ctx, ev); err != nil {
 		if p.strictPublicEgress {
 			p.fail(err)
+			return err
 		}
-		return
+		return nil
 	}
 	if p.strictPublicEgress {
-		if durable, ok := p.emit.(DurableEmitter); ok {
-			if err := durable.FlushSync(ctx); err != nil {
-				p.fail(err)
-				return
-			}
+		durable, ok := p.emit.(DurableEmitter)
+		if !ok {
+			err := fmt.Errorf("strict public egress requires a durable audit emitter")
+			p.fail(err)
+			return err
+		}
+		if err := durable.FlushSync(ctx); err != nil {
+			p.fail(err)
+			return err
 		}
 	}
 	p.emit.Publish(ev)
+	return nil
 }
 
 func (p *Proxy) emitNetEvent(
@@ -2029,7 +2227,7 @@ func parseProxyAuthority(
 // uses resolveAndEmitDNSChecked so a denied or failed lookup can never fall
 // through to a second implicit resolver inside net.Dial/http.Transport.
 func (p *Proxy) resolveAndEmitDNS(ctx context.Context, commandID string, host string) string {
-	ip, _ := p.resolveAndEmitDNSChecked(ctx, commandID, host)
+	ip, _, _ := p.resolveAndEmitDNSChecked(ctx, commandID, host)
 	return ip
 }
 
@@ -2037,14 +2235,14 @@ func (p *Proxy) resolveAndEmitDNSChecked(
 	ctx context.Context,
 	commandID string,
 	host string,
-) (string, bool) {
+) (string, *policy.Decision, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return "", false
+		return "", nil, fmt.Errorf("DNS host is empty")
 	}
 	// No DNS resolution or DNS-policy operation is needed for literal IPs.
 	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
-		return ip.Unmap().String(), true
+		return ip.Unmap().String(), nil, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -2062,10 +2260,12 @@ func (p *Proxy) resolveAndEmitDNSChecked(
 
 	var addrs []net.IPAddr
 	var lookupErr error
+	var policyDenial *policy.Decision
 	if dec.EffectiveDecision == types.DecisionAllow {
 		addrs, lookupErr = p.lookup(ctx, host)
 	} else {
 		dec.EffectiveDecision = types.DecisionDeny
+		policyDenial = &dec
 		lookupErr = fmt.Errorf("DNS policy denied resolution")
 	}
 	ips := make([]string, 0, len(addrs))
@@ -2108,8 +2308,14 @@ func (p *Proxy) resolveAndEmitDNSChecked(
 		p.emit.Publish(ev)
 	}
 
-	if lookupErr != nil || len(ips) == 0 {
-		return "", false
+	if policyDenial != nil {
+		return "", policyDenial, nil
 	}
-	return ips[0], true
+	if lookupErr != nil {
+		return "", nil, lookupErr
+	}
+	if len(ips) == 0 {
+		return "", nil, fmt.Errorf("DNS returned no addresses")
+	}
+	return ips[0], nil, nil
 }

@@ -295,7 +295,9 @@ func TestHostEgressApprovalControlDenialReachesCONNECTAndAudit(t *testing.T) {
 		}
 		if event.Type == "net_egress_outcome" && event.Policy != nil {
 			foundOutcome = event.Fields["allowed"] == false &&
-				event.Fields["success"] == false && event.Policy.Message == reason
+				event.Fields["success"] == false &&
+				event.Fields["outcome_class"] == "policy_denial" &&
+				event.Policy.Message == reason
 		}
 	}
 	if !foundDecision || !foundOutcome {

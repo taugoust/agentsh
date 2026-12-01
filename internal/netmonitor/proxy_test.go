@@ -918,6 +918,138 @@ func TestHandleHTTPDenialPreservesSanitizedReasonWithoutDial(t *testing.T) {
 	t.Fatal("plain HTTP denial was not audited")
 }
 
+func TestHandleHTTPDNSPolicyDenialIsCanonicalPolicyOutcome(t *testing.T) {
+	const reason = "DNS egress is denied by policy"
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		NetworkRules: []policy.NetworkRule{
+			{
+				Name: "allow-http", Domains: []string{"dns-policy.example"}, Ports: []int{80},
+				Decision: "allow",
+			},
+			{
+				Name: "deny-dns", Domains: []string{"dns-policy.example"}, Ports: []int{53},
+				Decision: "deny", Message: reason,
+			},
+		},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := &stubEmitter{}
+	proxy := &Proxy{sessionID: "draft-dns-policy", policy: engine, emit: emitter}
+	var lookups, dials int
+	proxy.lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+		lookups++
+		return nil, errors.New("DNS policy-denied lookup must not run")
+	}
+	proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("DNS policy-denied dial must not run")
+	}
+	response, body := runPlainHTTPProxyRequest(t, proxy, "dns-policy.example:80")
+	if response.StatusCode != http.StatusForbidden || !strings.Contains(body, reason) {
+		t.Fatalf("DNS policy response status=%d body=%q", response.StatusCode, body)
+	}
+	if lookups != 0 || dials != 0 {
+		t.Fatalf("DNS policy denial performed lookups=%d dials=%d", lookups, dials)
+	}
+	outcomes := uniqueEgressOutcomeEvents(emitter.events)
+	if len(outcomes) != 1 || outcomes[0].Fields["outcome_class"] != "policy_denial" ||
+		outcomes[0].Fields["allowed"] != false || outcomes[0].Fields["success"] != false ||
+		outcomes[0].Policy == nil || outcomes[0].Policy.Message != reason {
+		t.Fatalf("DNS policy outcome = %+v", outcomes)
+	}
+}
+
+func TestHandleHTTPOperationalResolverAndDialFailuresAreFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		host   string
+		lookup bool
+	}{
+		{name: "resolver", host: "resolver-failure.example:80", lookup: true},
+		{name: "dial", host: "203.0.113.8:80"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emitter := &stubEmitter{}
+			proxy := &Proxy{sessionID: "draft-operational-failure", emit: emitter}
+			var lookups, dials int
+			proxy.lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+				lookups++
+				return nil, errors.New("temporary resolver failure")
+			}
+			proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+				dials++
+				return nil, errors.New("temporary dial failure")
+			}
+			response, _ := runPlainHTTPProxyRequest(t, proxy, tc.host)
+			if response.StatusCode != http.StatusBadGateway {
+				t.Fatalf("failure response status = %d, want 502", response.StatusCode)
+			}
+			if tc.lookup && (lookups != 1 || dials != 0) {
+				t.Fatalf("resolver path lookups=%d dials=%d", lookups, dials)
+			}
+			if !tc.lookup && (lookups != 0 || dials != 1) {
+				t.Fatalf("dial path lookups=%d dials=%d", lookups, dials)
+			}
+			outcomes := uniqueEgressOutcomeEvents(emitter.events)
+			if len(outcomes) != 1 || outcomes[0].Fields["outcome_class"] != "failure" ||
+				outcomes[0].Fields["allowed"] != true || outcomes[0].Fields["success"] != false {
+				t.Fatalf("operational failure outcome = %+v", outcomes)
+			}
+		})
+	}
+}
+
+func runPlainHTTPProxyRequest(
+	t *testing.T,
+	proxy *Proxy,
+	authority string,
+) (*http.Response, string) {
+	t.Helper()
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte("GET http://" + authority + "/ HTTP/1.1\r\nHost: " +
+		authority + "\r\n\r\n"))
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		_ = client.Close()
+		t.Fatal(err)
+	}
+	var body string
+	if response.StatusCode == http.StatusForbidden {
+		data, readErr := io.ReadAll(response.Body)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		body = string(data)
+		_ = response.Body.Close()
+	}
+	_ = client.Close()
+	<-done
+	return response, body
+}
+
+func uniqueEgressOutcomeEvents(events []types.Event) []types.Event {
+	byID := make(map[string]types.Event)
+	for _, event := range events {
+		if event.Type == "net_egress_outcome" {
+			byID[event.ID] = event
+		}
+	}
+	out := make([]types.Event, 0, len(byID))
+	for _, event := range byID {
+		out = append(out, event)
+	}
+	return out
+}
+
 func TestHandleConnectApprovalGrantPreservesReasonAndDials(t *testing.T) {
 	const sessionID = "draft-approval-allow"
 	engine, err := policy.NewEngine(&policy.Policy{
@@ -996,12 +1128,73 @@ func TestHandleConnectApprovalGrantPreservesReasonAndDials(t *testing.T) {
 				event.Policy.Message == reason && event.SessionID == sessionID
 		}
 		if event.Type == "net_egress_outcome" && event.Fields["success"] == true {
-			outcomeFound = event.Fields["allowed"] == true && event.SessionID == sessionID
+			outcomeFound = event.Fields["allowed"] == true &&
+				event.Fields["outcome_class"] == "success" && event.SessionID == sessionID
 		}
 	}
 	if !decisionFound || !outcomeFound {
 		t.Fatalf("approved egress decision/outcome missing: decision=%t outcome=%t",
 			decisionFound, outcomeFound)
+	}
+}
+
+func TestHandleConnectSNIRewriteIOFailureEmitsFailureOutcome(t *testing.T) {
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		NetworkRules: []policy.NetworkRule{{
+			Name: "allow-api", Domains: []string{"api.example"}, Ports: []int{443},
+			Decision: "allow",
+		}},
+		ConnectRedirectRules: []policy.ConnectRedirectRule{{
+			Name: "rewrite-sni", Match: `^api\.example:443$`,
+			RedirectTo: "203.0.113.8:443", Visibility: "silent",
+			TLS: &policy.ConnectRedirectTLSConfig{Mode: "rewrite_sni", SNI: "rewrite.example"},
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := &stubEmitter{}
+	proxy := &Proxy{sessionID: "draft-sni-io", policy: engine, emit: emitter}
+	proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		upstream, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			_, _ = io.Copy(io.Discard, peer)
+		}()
+		return upstream, nil
+	}
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte(
+		"CONNECT api.example:443 HTTP/1.1\r\nHost: api.example:443\r\n\r\n",
+	))
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	reader := bufio.NewReader(client)
+	status, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(status, "200 Connection Established") {
+		t.Fatalf("CONNECT response %q, err=%v", status, err)
+	}
+	for {
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	_ = client.Close()
+	<-done
+	outcomes := uniqueEgressOutcomeEvents(emitter.events)
+	if len(outcomes) != 1 || outcomes[0].Fields["outcome_class"] != "failure" ||
+		outcomes[0].Fields["allowed"] != true || outcomes[0].Fields["success"] != false ||
+		outcomes[0].Fields["stage"] != "sni_rewrite_io" {
+		t.Fatalf("SNI rewrite I/O outcome = %+v", outcomes)
 	}
 }
 
@@ -1052,6 +1245,7 @@ func TestHandleHTTPApprovalOutcomeCarriesDraftIdentityAndSuccess(t *testing.T) {
 		}
 		if event.SessionID != sessionID || event.CommandID != "" ||
 			event.Fields["allowed"] != true || event.Fields["success"] != true ||
+			event.Fields["outcome_class"] != "success" ||
 			event.Fields["stage"] != "request_complete" || event.ID == "" {
 			t.Fatalf("egress outcome = %+v", event)
 		}

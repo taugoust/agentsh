@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -23,10 +24,14 @@ import (
 type strictAuditTestEmitter struct {
 	mu sync.Mutex
 
-	calls       []string
-	events      []types.Event
-	appendError map[string]error
-	flushError  error
+	calls        []string
+	events       []types.Event
+	appendError  map[string]error
+	flushError   error
+	flushBlockAt int
+	flushCount   int
+	flushStarted chan struct{}
+	flushRelease chan struct{}
 }
 
 func (e *strictAuditTestEmitter) record(call string) {
@@ -51,8 +56,14 @@ func (e *strictAuditTestEmitter) Publish(ev types.Event) {
 func (e *strictAuditTestEmitter) FlushSync(context.Context) error {
 	e.mu.Lock()
 	e.calls = append(e.calls, "flush")
+	e.flushCount++
+	block := e.flushCount == e.flushBlockAt
 	err := e.flushError
 	e.mu.Unlock()
+	if block {
+		close(e.flushStarted)
+		<-e.flushRelease
+	}
 	return err
 }
 
@@ -605,6 +616,79 @@ func TestHandleConnectStrictAuditFailurePreventsDial(t *testing.T) {
 	calls, _ := emitter.snapshot()
 	if got, want := strings.Join(calls, "|"), "append:net_connect"; got != want {
 		t.Fatalf("calls = %v, want append only", calls)
+	}
+}
+
+func TestHandleHTTPDenialWaitsForDurableOutcomeAudit(t *testing.T) {
+	emitter := &strictAuditTestEmitter{
+		flushBlockAt: 2,
+		flushStarted: make(chan struct{}),
+		flushRelease: make(chan struct{}),
+	}
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		NetworkRules: []policy.NetworkRule{
+			{
+				Name:     "deny-http-before-response",
+				Domains:  []string{"denied.example"},
+				Ports:    []int{80},
+				Decision: "deny",
+				Message:  "denied before response",
+			},
+		},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &Proxy{
+		sessionID: "session-denied-barrier", policy: engine, emit: emitter,
+		strictPublicEgress: true,
+	}
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte(
+		"GET http://denied.example/ HTTP/1.1\r\nHost: denied.example\r\n\r\n",
+	))
+	select {
+	case <-emitter.flushStarted:
+	case <-time.After(time.Second):
+		t.Fatal("terminal outcome did not reach its durable flush")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+	var one [1]byte
+	if _, err := client.Read(one[:]); err == nil {
+		t.Fatalf("guest received response before durable outcome: %q", one)
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("read while audit flush blocked = %v, want timeout", err)
+	}
+	close(emitter.flushRelease)
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	_ = client.Close()
+	<-done
+	if err != nil || response.StatusCode != http.StatusForbidden ||
+		!strings.Contains(string(body), "denied before response") {
+		t.Fatalf("denial response status=%d body=%q err=%v", response.StatusCode, body, err)
+	}
+	calls, events := emitter.snapshot()
+	want := []string{
+		"append:net_connect", "flush", "publish:net_connect",
+		"append:net_egress_outcome", "flush", "publish:net_egress_outcome",
+	}
+	if strings.Join(calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("denial audit order = %v, want %v", calls, want)
+	}
+	if len(events) != 2 || events[1].Fields["outcome_class"] != "policy_denial" {
+		t.Fatalf("canonical denial outcome = %+v", events)
 	}
 }
 
