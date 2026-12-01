@@ -147,6 +147,8 @@ var childPeerRoutes = []childPeerRoute{
 		"sessions/{id}/tools/exec_bash/{request}/signal",
 		childPeerAttribute,
 	),
+	// Approvals carry the child's lane, whatever its actor says.
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/request_approval", childPeerAttribute),
 	// Nested subagents start at the child's recorded depth, and a child
 	// cancels only the spawn requests it made.
 	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/spawn_subagent", childPeerAttribute),

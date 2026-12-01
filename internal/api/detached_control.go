@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/agentsh/agentsh/internal/approvals"
@@ -58,7 +59,9 @@ func (a *App) exchangeDetachedControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request detachedtransport.ExchangeRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder := json.NewDecoder(
+		http.MaxBytesReader(w, r.Body, detachedtransport.MaxMessageBytes),
+	)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeJSON(
@@ -148,18 +151,53 @@ func (a *App) exchangeDetachedControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	out := a.detachedControl.Since(identity, request.Cursor, request.Limit, "")
-	cursor := request.Cursor
-	if len(out) > 0 {
-		cursor = out[len(out)-1].Sequence
-	}
+	writeJSON(w, http.StatusOK, a.detachedExchangeResponse(
+		identity,
+		ack,
+		request.Cursor,
+		request.Limit,
+	))
+}
+
+// detachedExchangeResponse builds an exchange response that fits in
+// detachedtransport.MaxMessageBytes. The pending snapshot is bounded first;
+// records fill the rest of the budget and at least one record is always
+// returned, so the cursor advances whatever the records hold.
+func (a *App) detachedExchangeResponse(
+	identity detachedtransport.Identity,
+	ack, cursor uint64,
+	limit int,
+) detachedtransport.ExchangeResponse {
 	pending := a.approvals.ListPendingForSession(identity.SessionID)
-	writeJSON(w, http.StatusOK, detachedtransport.ExchangeResponse{
+	slices.SortFunc(pending, func(left, right approvals.Request) int {
+		if order := left.CreatedAt.Compare(right.CreatedAt); order != 0 {
+			return order
+		}
+		return strings.Compare(left.ID, right.ID)
+	})
+	if len(pending) > 256 {
+		pending = pending[:256]
+	}
+	pending, pendingBytes := detachedtransport.BudgetPending(
+		pending,
+		detachedtransport.PendingBudgetBytes,
+	)
+	records := a.detachedControl.SinceBudget(
+		identity,
+		cursor,
+		limit,
+		"",
+		detachedtransport.ResponseBudgetBytes-pendingBytes,
+	)
+	if len(records) > 0 {
+		cursor = records[len(records)-1].Sequence
+	}
+	return detachedtransport.ExchangeResponse{
 		Version:  detachedtransport.Version,
 		Identity: identity,
 		Ack:      ack,
 		Cursor:   cursor,
-		Records:  out,
+		Records:  records,
 		Pending:  pending,
-	})
+	}
 }

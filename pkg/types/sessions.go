@@ -139,8 +139,16 @@ type Session struct {
 	ExecBashStream bool `json:"exec_bash_stream,omitempty"`
 	// BackgroundExec advertises exec_bash background:true support.
 	BackgroundExec *SessionBackgroundExec `json:"background_exec,omitempty"`
+	// Approvals advertises tools/request_approval support.
+	Approvals *SessionApprovals `json:"approvals,omitempty"`
 	// ReadFile advertises optional read_file tool features.
 	ReadFile *SessionReadFile `json:"read_file,omitempty"`
+}
+
+// SessionApprovals describes the approvals a client may raise through
+// tools/request_approval. RequestKinds lists the accepted once-only kinds.
+type SessionApprovals struct {
+	RequestKinds []string `json:"request_kinds"`
 }
 
 // SessionReadFile describes optional read_file tool features. ByteRange

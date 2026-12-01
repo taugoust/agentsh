@@ -145,6 +145,7 @@ func TestChildExecutionCapability_PeerRouteTable(t *testing.T) {
 		{http.MethodPost, "/api/v1/sessions/s1/tools/exec_bash", childPeerAttribute, "s1"},
 		{http.MethodPost, "/api/v1/sessions/s1/tools/exec_bash/r/cancel", childPeerAttribute, "s1"},
 		{http.MethodPost, "/api/v1/sessions/s1/tools/spawn_subagent", childPeerAttribute, "s1"},
+		{http.MethodPost, "/api/v1/sessions/s1/tools/request_approval", childPeerAttribute, "s1"},
 		{http.MethodGet, "/api/v1/sessions", childPeerRefuse, ""},
 		{http.MethodPatch, "/api/v1/sessions/s1", childPeerRefuse, ""},
 		{http.MethodDelete, "/api/v1/sessions/s1", childPeerRefuse, ""},
