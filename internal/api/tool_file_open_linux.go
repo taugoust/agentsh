@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -119,9 +120,33 @@ func openToolFile(rp resolvedToolPath, flags int, createDirs bool) (*os.File, os
 	}
 	if rp.Identity != nil && !os.SameFile(rp.Identity, info) {
 		_ = f.Close()
-		return nil, nil, errToolPathChanged
+		return nil, nil, &toolPathChangedError{opened: info}
 	}
 	return f, info, nil
+}
+
+// toolPathChangedError is errToolPathChanged for a file that was opened and
+// found to be another file than the one checked.
+type toolPathChangedError struct {
+	opened os.FileInfo
+}
+
+func (e *toolPathChangedError) Error() string { return errToolPathChanged.Error() }
+
+func (e *toolPathChangedError) Unwrap() error { return errToolPathChanged }
+
+// openedIdentity returns the identity of the file an open found in place of
+// the checked one, or zeros when it opened nothing, such as at a symlink.
+func openedIdentity(err error) fileIdentity {
+	var changed *toolPathChangedError
+	if !errors.As(err, &changed) {
+		return fileIdentity{}
+	}
+	st, ok := changed.opened.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileIdentity{}
+	}
+	return fileIdentity{device: st.Dev, inode: st.Ino}
 }
 
 // openToolTarget opens an absolute path that contains no symlinks. Every

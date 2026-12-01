@@ -660,3 +660,63 @@ func TestPiToolFileSymlink_WorkspaceAliasSharesTargetApproval(t *testing.T) {
 			f.app.approvals.ListPendingForSession(f.sess.ID))
 	}
 }
+
+func TestPiToolFileSymlink_ByteModeSwapAtOpenReportsTheOpenedFile(t *testing.T) {
+	f := newSymlinkToolFixture(t)
+	identity := func(rr *httptest.ResponseRecorder) (float64, float64) {
+		t.Helper()
+		var resp toolResponse
+		if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		result, _ := resp.Result.(map[string]any)
+		if rr.Code != http.StatusConflict || resp.Code != toolErrorFileIdentityChanged {
+			t.Fatalf("swap at open = %d %#v", rr.Code, resp)
+		}
+		device, _ := result["device"].(float64)
+		inode, _ := result["inode"].(float64)
+		return device, inode
+	}
+
+	// The file is replaced: the opened file's identity is reported.
+	plain := filepath.Join(f.ws, "plain.txt")
+	swapBeforeOpen(t, func(string) {
+		next := filepath.Join(f.ws, "next.txt")
+		if err := os.WriteFile(next, []byte("next\n"), 0o600); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(next, plain); err != nil {
+			t.Error(err)
+		}
+	})
+	device, inode := identity(f.post("read_file", map[string]any{
+		"path": "plain.txt", "byte_offset": 0,
+	}))
+	var st syscall.Stat_t
+	if err := syscall.Stat(plain, &st); err != nil {
+		t.Fatal(err)
+	}
+	if device != float64(st.Dev) || inode != float64(st.Ino) {
+		t.Fatalf("reported %v/%v, want the opened file %d/%d", device, inode, st.Dev, st.Ino)
+	}
+
+	// A directory on the way is swapped for a symlink: nothing was opened,
+	// so no identity is reported, not the identity the link leads to.
+	sub := filepath.Join(f.ws, "sub")
+	other := filepath.Join(f.ws, "other")
+	for _, dir := range []string{sub, other} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "x.txt"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapBeforeOpen(t, func(string) { replaceWithSymlink(t, "other", sub) })
+	device, inode = identity(f.post("read_file", map[string]any{
+		"path": "sub/x.txt", "byte_offset": 0,
+	}))
+	if device != 0 || inode != 0 {
+		t.Fatalf("reported %v/%v for a swap where nothing was opened", device, inode)
+	}
+}
