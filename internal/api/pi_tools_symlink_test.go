@@ -599,3 +599,64 @@ func TestPiToolFileSymlink_DotDotAfterMissingComponentFails(t *testing.T) {
 	wantToolStatus(t, rr, http.StatusNotFound, "")
 	f.wantFile(filepath.Join(f.ws, "plain.txt"), "plain\n")
 }
+
+func TestPiToolFileSymlink_WorkspaceAliasSharesTargetApproval(t *testing.T) {
+	f := newSymlinkToolFixture(t)
+	// The workspace is mounted through a symlink, so the target also has a
+	// name under the unresolved mount path.
+	mount := filepath.Join(filepath.Dir(f.ws), "ws-link")
+	if err := os.Symlink(f.ws, mount); err != nil {
+		t.Fatal(err)
+	}
+	f.sess.WorkspaceMount = mount
+	f.symlink("approve.txt", filepath.Join(f.ws, "ok.txt"))
+	target := filepath.Join(f.ws, "approve.txt")
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "alias-test",
+		FileRules: []policy.FileRule{
+			{
+				Name:       "approve-gated",
+				Paths:      []string{target, filepath.Join(mount, "approve.txt")},
+				Operations: []string{"read"},
+				Decision:   string(types.DecisionApprove),
+			},
+			{
+				Name:       "allow-all",
+				Paths:      []string{"/**"},
+				Operations: []string{"*"},
+				Decision:   string(types.DecisionAllow),
+			},
+		},
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sess.SetPolicyEngine(engine)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.post("read_file", map[string]any{"path": "ok.txt"}) }()
+
+	var req approvals.Request
+	select {
+	case req = <-pendingToolFileApproval(ctx, f.app.approvals, f.sess.ID):
+	case rr := <-done:
+		t.Fatalf("read finished without approval: %d %s", rr.Code, rr.Body.String())
+	}
+	if req.Target != target {
+		t.Fatalf("approval target = %q, want %q", req.Target, target)
+	}
+	if !f.app.approvals.ResolveForSession(f.sess.ID, req.ID, true, "ok") {
+		t.Fatal("resolve approval failed")
+	}
+	// One approval covers the target under both names.
+	select {
+	case rr := <-done:
+		wantToolStatus(t, rr, http.StatusOK, "")
+	case <-time.After(5 * time.Second):
+		t.Fatalf("read waits for a second approval: %#v",
+			f.app.approvals.ListPendingForSession(f.sess.ID))
+	}
+}

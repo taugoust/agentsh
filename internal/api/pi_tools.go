@@ -1372,7 +1372,7 @@ func (a *App) enforceFilePolicyPaths(
 		return http.StatusOK, nil
 	}
 	var pending []pathApproval
-	for i, path := range paths {
+	for _, path := range paths {
 		dec := engine.CheckFile(path, operation)
 		extra := map[string]any{
 			"policy_decision":    string(dec.PolicyDecision),
@@ -1390,9 +1390,10 @@ func (a *App) enforceFilePolicyPaths(
 			dec.EffectiveDecision != types.DecisionApprove {
 			continue
 		}
-		// Later paths name the target, once resolved and once under the
-		// unresolved workspace mount path. One approval covers both.
-		if i > 1 && len(pending) > 0 && pending[len(pending)-1].path == target &&
+		// Besides the requested path and the target, a path names the target
+		// under the unresolved workspace mount path. One approval covers both.
+		if path != paths[0] && path != target && len(pending) > 0 &&
+			pending[len(pending)-1].path == target &&
 			pending[len(pending)-1].decision.Rule == dec.Rule {
 			continue
 		}
