@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/agentsh/agentsh/internal/peerns"
 )
 
 // HostRelay owns the mode-0600 Unix endpoint consumed by existing AgentSH
@@ -21,6 +24,13 @@ type HostRelay struct {
 
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// HostRelayDir is the private directory that holds the host relay sockets of
+// user uid. It sits in /tmp to keep socket paths short. Strict command jails
+// mask it.
+func HostRelayDir(uid int) string {
+	return filepath.Join(string(filepath.Separator), "tmp", fmt.Sprintf("agentsh-relay-%d", uid))
 }
 
 func ListenHostRelay(path string, client *Client) (*HostRelay, error) {
@@ -137,6 +147,13 @@ func (r *HostRelay) Serve(ctx context.Context) error {
 		go func() {
 			defer connections.Done()
 			defer host.Close()
+			// The relay forwards the full guest supervisor API. A strict command
+			// jail of the same user must not reach it through this socket, so
+			// apply the same peer check as the supervisor's own listener.
+			if verdict := classifyRelayPeer(host); verdict.Refused {
+				slog.Warn("refused host guest-relay connection", "reason", verdict.Reason)
+				return
+			}
 			guest, connectErr := r.client.ConnectSupervisor(ctx)
 			if connectErr != nil {
 				return
@@ -145,6 +162,11 @@ func (r *HostRelay) Serve(ctx context.Context) error {
 			bridgeRelayStreams(ctx, host, guest)
 		}()
 	}
+}
+
+// classifyRelayPeer is peerns.ClassifyConn. Tests replace it.
+var classifyRelayPeer = func(conn net.Conn) peerns.Verdict {
+	return peerns.ClassifyConn(conn, peerns.Options{})
 }
 
 func bridgeRelayStreams(ctx context.Context, left, right io.ReadWriteCloser) {

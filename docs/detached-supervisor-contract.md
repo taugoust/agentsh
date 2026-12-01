@@ -226,6 +226,7 @@ Endpoints:
 ```text
 POST /api/v1/sessions/{id}/tools/exec_bash
 POST /api/v1/sessions/{id}/tools/read_file
+POST /api/v1/sessions/{id}/tools/release_read_lease
 POST /api/v1/sessions/{id}/tools/write_file
 POST /api/v1/sessions/{id}/tools/edit_file
 POST /api/v1/sessions/{id}/tools/spawn_subagent
@@ -347,12 +348,12 @@ Session responses (`GET /api/v1/sessions/{id}`, create, list) advertise support 
 {
   "exec_bash_stream": true,
   "background_exec": {"supported": true, "max_concurrency": 4, "signal": true},
-  "read_file": {"byte_range": true, "expect_identity": true},
+  "read_file": {"byte_range": true, "expect_identity": true, "lease": true, "lease_max_ttl_ms": 86400000},
   "approvals": {"request_kinds": ["pane", "process"]}
 }
 ```
 
-`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit the fields. `background_exec.signal` advertises the `exec_bash` signal operation, `read_file.byte_range` the `read_file` `byte_offset` mode and `read_file.expect_identity` that byte mode enforces `expect_device`/`expect_inode`; older supervisors omit them. A supervisor without `expect_identity` ignores those fields, so a client that relies on them must check it. `approvals.request_kinds` lists the kinds [`request_approval`](#request_approval) accepts; it is absent when the supervisor has no approval manager.
+`background_exec.reason` explains why `supported` is false. Supervisors that predate these features omit the fields. `background_exec.signal` advertises the `exec_bash` signal operation, `read_file.byte_range` the `read_file` `byte_offset` mode and `read_file.expect_identity` that byte mode enforces `expect_device`/`expect_inode`; older supervisors omit them. A supervisor without `expect_identity` ignores those fields, so a client that relies on them must check it. `read_file.lease` advertises [read leases](#read-leases) and `read_file.lease_max_ttl_ms` their longest lifetime; a supervisor without `lease` ignores the `lease` field and grants nothing. `approvals.request_kinds` lists the kinds [`request_approval`](#request_approval) accepts; it is absent when the supervisor has no approval manager.
 
 ### `request_approval`
 
@@ -504,6 +505,41 @@ Optional `expect_device` and `expect_inode` (unsigned integers, both or neither,
 {"ok": false, "code": "file_identity_changed", "error": "file identity changed", "path": "/workspace/app.log", "result": {"path": "/workspace/app.log", "device": 2049, "inode": 7654321}}
 ```
 
+#### Read leases
+
+A watcher that polls one file in byte mode would otherwise raise an approval on every poll when policy requires approval for the file. A read lease lets it skip only the approval step for that file. The optional `lease` object is accepted in byte mode only (anything else is HTTP 400):
+
+```json
+{"path": "/var/log/app.log", "byte_offset": 0, "lease": {"ttl_ms": 3600000}}
+{"path": "/var/log/app.log", "byte_offset": 4096, "expect_device": 2049, "expect_inode": 1234567, "lease": {"token": "…", "fallback": "fail"}}
+```
+
+- `ttl_ms` (positive integer) asks for a new lease. The lease lasts `ttl_ms`, at most 24 hours (`lease_max_ttl_ms`); longer requests are shortened. The approval request the read raises then carries `lease_ttl_ms` and a plain-language `lease_note` in its fields, and the note is appended to its message, so the approver sees that approving also covers repeated reads of this exact file for that long. A lease is granted only after such an approval. A read answered by a stored scoped decision gets none (`not_granted`, reason `stored_approval`): the stored decision already answers repeated reads without asking. The grant also requires that the file actually opened (as named by `/proc/self/fd`) is the symlink target the path resolved to when policy was checked; otherwise it is `not_granted` with reason `target_changed`. The grant is recorded as one `read_file_lease_granted` audit event naming the lease id, lane, real path, target, device, inode, expiry and the approvals behind it.
+- `token` presents a lease. Before any policy check the supervisor checks that the lease exists, has not expired, and was granted to this session and lane (the child capability sent in `X-AgentSH-Child-Capability`, or the parent when it is absent), for the same resolved path and symlink target, and, when `expect_device`/`expect_inode` are given, for that identity. A leased read then skips the approval step only, and only for the paths it was granted for while the current policy still asks for approval under the same rule that was approved. File policy is evaluated as usual, so a deny still refuses it. A stored scoped decision is checked before the lease: a stored deny refuses the read and ends the lease. When the policy now asks for approval under another rule (for example after a policy reload), the lease ends; with `fallback: "fail"` the read is refused with `read_lease_policy_changed`, with `"approval"` it asks for approval as usual. The opened file must have the leased device and inode. Each use is recorded as a lightweight `read_file_lease_used` event, not an approval.
+- `fallback` says what happens when the presented lease is refused: `"fail"` (default) returns the refusal; `"approval"` continues with the normal approval path as if no token was sent. With `ttl_ms` as well, an approved fallback read is granted a new lease.
+
+A result carries `lease`:
+
+```json
+{"status": "granted", "token": "…", "lease_id": "lease-…", "ttl_ms": 3600000, "expires_at": "2026-12-01T13:00:00Z"}
+{"status": "used", "lease_id": "lease-…", "expires_at": "2026-12-01T13:00:00Z"}
+{"status": "not_granted", "reason": "approval_not_required"}
+{"status": "refused", "code": "read_lease_expired"}
+```
+
+`not_granted` reasons are `approval_not_required` (policy allowed the read without approval), `stored_approval`, `target_changed`, `lease_limit`, `unsupported_file` and `internal_error`. `lease_limit` adds `limit`: `lane` (64 leases per lane), `session` (256 per session) or `global` (4096 per supervisor). Expired leases count toward these limits until they are dropped 10 minutes after expiry. `refused` appears after a refused token with `fallback: "approval"` and no grant; a granted fallback adds `refused_code`. The token is returned only at grant. It is 32 random bytes in unpadded base64url, kept server side only as its SHA-256 digest and never written to events or logs; events name the lease by `lease_id`.
+
+A refused lease is HTTP 403 with no content and one of these codes:
+
+- `read_lease_invalid`: the token is unknown, released, revoked, or its session ended.
+- `read_lease_expired`: the lease expired. It is reported once; later uses are `read_lease_invalid`.
+- `read_lease_mismatch`: the lease belongs to another session or lane, or names another path, symlink target or file identity. The lease stays valid for its own file.
+- `read_lease_policy_changed`: the policy now asks for approval of the file under another rule. The lease has ended.
+
+A lease ends on expiry, on release, when its session is destroyed or expires, when its child capability is revoked, when a stored deny or a policy change refuses it as above, and when a leased read finds another file at the path: that read returns `file_identity_changed` (HTTP 409) and the lease is gone. Endings other than session teardown are recorded as `read_file_lease_ended` events with a `reason`. Leases are held in memory and do not survive a supervisor restart.
+
+Release a lease with `POST /api/v1/sessions/{id}/tools/release_read_lease` and `{"token": "…"}` from the same session and lane. The result is `{"released": true}`, or `false` when the lease was already gone; a lease of another session or lane is refused with `read_lease_mismatch`.
+
 ### `write_file`
 
 Request:
@@ -574,6 +610,16 @@ Current approval watching remains CLI polling over the existing HTTP approvals e
 The detached supervisor Unix socket is local and file-permission protected. Stage 1 configures the supervisor API with local unauthenticated HTTP over that Unix socket.
 
 Approval resolution over this socket is therefore trusted by local socket access. Do not expose `supervisor.sock` outside the local user/session boundary.
+
+Commands in a strict command jail run as the same user, so file permissions alone do not keep them out of AgentSH's Unix sockets. Three layers do:
+
+- The jail hides the whole agentsh state root (`<platform user-state>/agentsh`, every session's metadata and `supervisor.sock`), resolved through symlinks. It masks each of these that exists: the state root that holds this detached session, `$XDG_STATE_HOME/agentsh` (or `~/.local/state/agentsh`) of the supervisor, the supervisor user's `$HOME/.local/state/agentsh` even when `XDG_STATE_HOME` points elsewhere, and `.local/state/agentsh` under the command's home. If one of the supervisor's roots is a symlink to a directory not named `agentsh`, strict commands fail instead of masking the target. The root under the command's home is writable by commands, so a symlink there is followed and its target masked whatever its name. It is skipped only when nothing exists there. Only the running session's `runtime/` and `workspace/` directories stay visible. A server that is not detached keeps only this session's entry of its sessions, shadow and overlay directories. After the masks are mounted the jail re-enters its starting directory without following any symlink or procfs magic link and checks that it is the same directory, so `..` from a shadow workspace or private home cannot walk the unmasked tree. The jail also hides the microVM host relay directory `/tmp/agentsh-relay-<uid>` when it exists at command start. A relay started later is protected by its own peer check.
+- The Unix socket policy checks a pathname address both as typed and after resolving its symlinks in the command's own root and working directory. Both must be allowed, and an address that cannot be resolved is denied. When no rule matches the resolved path, the typed path still decides for system aliases whose symlinks are owned by root, such as `/var/run` to `/run`. This needs a supervisor that sees root as root. A detached supervisor started by the per-user systemd manager runs in a user namespace that does not map root, so there a rule must name the target, for example `/run/docker.sock` next to `/var/run/docker.sock`. A rule that names a user-owned symlink, such as an `SSH_AUTH_SOCK` link, must name the real socket instead. A process outside any command jail whose `/proc` root the supervisor may not read, such as the non-dumpable `ssh-agent`, has its absolute paths resolved in the supervisor's view and its relative paths checked as typed. The check runs before the kernel performs the call, so it is racy and the other layers do not rely on it.
+- Every Unix socket API listener refuses a peer that runs in a deeper pid namespace than the supervisor, which every strict command jail does, with HTTP 403. A peer that cannot be classified is refused too, including one outside the supervisor's pid namespace. The microVM host relay applies the same check before it forwards a connection to the guest supervisor. The parent Pi, child Pi processes, the CLI and AgentSH's helpers run in the supervisor's pid namespace and are unaffected.
+
+Clients that legitimately run in a nested pid namespace, such as an agentsh CLI in a flatpak or bubblewrap terminal or a container, are refused by default. `server.unix_socket.allow_nested_pid_namespace_peers: true` accepts them on the API listener of a shared server. It also accepts strict command jails, so it removes the third layer for them. Detached supervisors always refuse nested peers and ignore the option, because their API runs without auth. The microVM host relay has no such opt-out.
+
+These layers cover AgentSH's own sockets. They do not cover forwarders outside AgentSH that reach a supervisor socket, such as an `ssh -L` tunnel socket in `/tmp`. Such a socket must live under the agentsh state root, where the jail hides it, or the forwarder must refuse jailed peers itself. A TCP listener for the API is a separate boundary (agentsh#66).
 
 ## Known unsupported / partial features
 

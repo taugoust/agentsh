@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentsh/agentsh/internal/peerns"
 )
 
 func TestHostRelayPublishesAuthenticatedGuestSupervisor(t *testing.T) {
@@ -100,6 +102,65 @@ func TestHostRelayPublishesAuthenticatedGuestSupervisor(t *testing.T) {
 	}
 	if _, err := os.Lstat(hostPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("host relay socket survived shutdown: %v", err)
+	}
+}
+
+// TestHostRelayRefusesJailedPeers covers the relay half of #69: the relay
+// forwards the guest supervisor API and must refuse the peers the
+// supervisor's own listener refuses.
+func TestHostRelayRefusesJailedPeers(t *testing.T) {
+	manifest := testManifest(t.TempDir())
+	dialed := make(chan struct{}, 1)
+	client, err := newClient(manifest, func(context.Context, uint32, uint32) (controlConn, error) {
+		dialed <- struct{}{}
+		return nil, fmt.Errorf("guest must not be dialed for a refused peer")
+	}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classified := make(chan net.Conn, 1)
+	old := classifyRelayPeer
+	classifyRelayPeer = func(conn net.Conn) peerns.Verdict {
+		classified <- conn
+		return peerns.Verdict{Refused: true, Reason: "peer runs in a nested pid namespace"}
+	}
+	t.Cleanup(func() { classifyRelayPeer = old })
+
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "supervisor.sock")
+	relay, err := ListenHostRelay(path, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- relay.Serve(ctx) }()
+
+	host, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = host.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := host.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("refused peer read = %d, %v, want EOF", n, err)
+	}
+	_ = host.Close()
+	select {
+	case <-dialed:
+		t.Fatal("refused peer reached the guest supervisor")
+	default:
+	}
+	if conn := <-classified; conn == nil {
+		t.Fatal("classifier got no connection")
+	} else if _, ok := conn.(*net.UnixConn); !ok {
+		t.Fatalf("classifier got %T, want the accepted unix connection", conn)
+	}
+	cancel()
+	if err := <-serveDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("host relay shutdown error = %v", err)
 	}
 }
 

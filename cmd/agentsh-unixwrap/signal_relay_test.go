@@ -4,20 +4,25 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/creack/pty"
 )
 
 const (
-	signalRelayHelperEnv = "AGENTSH_TEST_SIGNAL_RELAY_HELPER"
-	signalRelayOwnPGEnv  = "AGENTSH_TEST_SIGNAL_RELAY_OWN_GROUP"
+	signalRelayHelperEnv     = "AGENTSH_TEST_SIGNAL_RELAY_HELPER"
+	signalRelayOwnPGEnv      = "AGENTSH_TEST_SIGNAL_RELAY_OWN_GROUP"
+	signalRelayForkHelperEnv = "AGENTSH_TEST_SIGNAL_RELAY_FORK_HELPER"
 )
 
 // signalRelayScript traps $TRAPSIG, counts every delivery and records the
@@ -50,6 +55,9 @@ type signalRelayOptions struct {
 	selfKill   bool
 	exitOnTrap bool
 	delayStart bool
+	// delayRelay widens the gap between the command's start and relayTo, so
+	// a signal can reach the started command before the relay names it.
+	delayRelay bool
 	terminal   *os.File
 }
 
@@ -85,6 +93,9 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 	}
 	if opts.delayStart {
 		cmd.Env = append(cmd.Env, "DELAY_START=1")
+	}
+	if opts.delayRelay {
+		cmd.Env = append(cmd.Env, "DELAY_RELAY=1")
 	}
 	output := &strings.Builder{}
 	cmd.Stdout, cmd.Stderr = output, output
@@ -193,6 +204,9 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if os.Getenv(signalRelayOwnPGEnv) == "1" {
 		attr.Setpgid = true
+	} else {
+		// Like the command-jail init, which starts its command in its group.
+		relayStarting()
 	}
 	child, err := os.StartProcess(
 		os.Getenv("BASH_PATH"),
@@ -205,6 +219,11 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	)
 	if err != nil {
 		os.Exit(2)
+	}
+	if os.Getenv("DELAY_RELAY") != "" {
+		// Long enough for the test to see "ready" and press the key, short
+		// enough that a kept copy lands within finish's 300 ms window.
+		time.Sleep(150 * time.Millisecond)
 	}
 	stop := relayTo(child.Pid)
 	state, err := child.Wait()
@@ -266,12 +285,19 @@ func TestSignalRelay_TerminalInterruptReachesCommandOnce(t *testing.T) {
 			}
 		}
 	}()
-	run := startSignalRelayWrapper(t, signalRelayOptions{signal: "INT", terminal: slave})
-	if _, err := master.Write([]byte{0x03}); err != nil {
-		t.Fatal(err)
-	}
-	if got := run.finish(); got != "1" {
-		t.Fatalf("SIGINT deliveries = %s, want 1", got)
+	for _, delayRelay := range []bool{false, true} {
+		// With delayRelay the key is pressed after the command started but
+		// before relayTo names it; the relay must not keep and later
+		// deliver a terminal signal the command already received.
+		run := startSignalRelayWrapper(t, signalRelayOptions{
+			signal: "INT", terminal: slave, delayRelay: delayRelay,
+		})
+		if _, err := master.Write([]byte{0x03}); err != nil {
+			t.Fatal(err)
+		}
+		if got := run.finish(); got != "1" {
+			t.Fatalf("delayRelay=%t: SIGINT deliveries = %s, want 1", delayRelay, got)
+		}
 	}
 }
 
@@ -315,5 +341,86 @@ func TestSignalRelay_WrapStyleForwardingEndsCommand(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(run.dir, "count"))
 	if err != nil || strings.TrimSpace(string(raw)) != "1" {
 		t.Fatalf("SIGTERM count = %q err = %v", raw, err)
+	}
+}
+
+// forkSleepingChild forks without resetting any signal handler, like Go's
+// os.StartProcess child for a signal the runtime does not handle, and the
+// child sleeps for ts before exiting 0. It runs only raw system calls after
+// the fork.
+//
+//go:nosplit
+//go:norace
+func forkSleepingChild(ts *syscall.Timespec) (int, syscall.Errno) {
+	pid, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	if pid == 0 {
+		syscall.RawSyscall(syscall.SYS_NANOSLEEP, uintptr(unsafe.Pointer(ts)), 0, 0)
+		syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+	}
+	return int(pid), 0
+}
+
+// TestSignalRelay_ForkHelperProcess is a wrapper that inherited SIGINT as
+// ignored: Go then leaves SIGINT alone, so a forked child keeps the relay
+// handler until its exec. It exits 0 if SIGINT took its default action in
+// such a child.
+func TestSignalRelay_ForkHelperProcess(t *testing.T) {
+	if os.Getenv(signalRelayForkHelperEnv) != "1" {
+		t.Skip("helper process for TestSignalRelay_ForkedChildBeforeExec*")
+	}
+	signal.Ignore(syscall.SIGINT)
+	if err := installSignalRelay(); err != nil {
+		fmt.Println("install:", err)
+		os.Exit(3)
+	}
+	relayStarting()
+	ts := &syscall.Timespec{Sec: 2}
+	runtime.LockOSThread()
+	pid, errno := forkSleepingChild(ts)
+	runtime.UnlockOSThread()
+	if errno != 0 {
+		fmt.Println("fork:", errno)
+		os.Exit(3)
+	}
+	if err := syscall.Kill(pid, syscall.SIGINT); err != nil {
+		fmt.Println("kill:", err)
+		os.Exit(3)
+	}
+	var status syscall.WaitStatus
+	for {
+		_, err := syscall.Wait4(pid, &status, 0, nil)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			fmt.Println("wait:", err)
+			os.Exit(3)
+		}
+	}
+	if !status.Signaled() || status.Signal() != syscall.SIGINT {
+		fmt.Printf("child status = %#x, want killed by SIGINT\n", uint32(status))
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// A child forked by a wrapper that inherited SIGINT as ignored still has the
+// relay handler before its exec. A terminal SIGINT then must take its default
+// action there instead of being swallowed: the relay leaves terminal signals
+// to a command being started.
+func TestSignalRelay_ForkedChildBeforeExecTakesDefaultAction(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestSignalRelay_ForkHelperProcess$")
+	cmd.Env = append(os.Environ(), signalRelayForkHelperEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("fork helper: %v output = %s", err, out)
 	}
 }

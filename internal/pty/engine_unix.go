@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -226,6 +227,15 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (*Session, error) 
 		signalLeaderOnly: req.SignalLeaderOnly,
 	}
 
+	if req.PreExec != nil {
+		// The stopped child is traced by the thread that forked it, and Linux
+		// accepts ptrace requests only from that thread. PreExec may block (the
+		// cgroup hook waits on the network helper), and an unlocked goroutine
+		// can then resume on another thread, where PTRACE_DETACH fails with
+		// ESRCH. Keep fork, PreExec and resume on one thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
 	if err := cmd.Start(); err != nil {
 		_ = master.Close()
 		_ = slave.Close()

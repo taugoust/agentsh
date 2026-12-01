@@ -35,7 +35,7 @@ func finalizePTYCommandBoundaryFailure(
 			cleanupErr,
 		)
 	}
-	resultErr := runErr
+	resultErr := markCommandLocalSetupFailure(runErr, processReaped, handlersJoined, cleanupErr)
 	if !processReaped && waitErr != nil {
 		resultErr = errors.Join(resultErr, fmt.Errorf("reap command-jail wrapper: %w", waitErr))
 	}
@@ -98,7 +98,7 @@ func finalizeCommandBoundaryFailure(
 		)
 	}
 
-	resultErr := runErr
+	resultErr := markCommandLocalSetupFailure(runErr, processReaped, handlersJoined, cleanupErr)
 	if !processReaped && waitErr != nil {
 		resultErr = errors.Join(resultErr, fmt.Errorf("reap command-jail wrapper: %w", waitErr))
 	}

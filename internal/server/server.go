@@ -1019,9 +1019,10 @@ func New(cfg *config.Config) (*Server, error) {
 		}
 		srv.unixLn = unixLn
 		srv.unixPath = unixPath
+		allowNested := cfg.Server.UnixSocket.AllowNestedPIDNamespacePeers
 		srv.unixServer = &http.Server{
-			Handler:           api.MarkUnixSocketRequests(handler),
-			ConnContext:       api.UnixSocketConnContext,
+			Handler:           api.MarkUnixSocketRequests(api.RefuseJailedUnixPeers(handler)),
+			ConnContext:       api.GuardedUnixSocketConnContext(allowNested),
 			ReadHeaderTimeout: 15 * time.Second,
 			ReadTimeout:       readTimeout,
 			// Do not apply the global HTTP write timeout to the trusted local

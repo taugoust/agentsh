@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/agentsh/agentsh/internal/guestcontrol"
 )
 
 func hostMonitorRelayPath(stateDir, _ string) string {
 	digest := sha256.Sum256([]byte(stateDir))
 	return filepath.Join(
-		fmt.Sprintf("/tmp/agentsh-relay-%d", os.Getuid()),
+		guestcontrol.HostRelayDir(os.Getuid()),
 		hex.EncodeToString(digest[:16])+".sock",
 	)
 }

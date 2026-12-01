@@ -197,6 +197,13 @@ func runCommandJailStage(
 		return 127, err
 	}
 
+	// The starting directory was entered before any mask existed. Pin it now
+	// and re-enter it by path once the masks are in place.
+	workingDir, err := captureCommandJailWorkingDir()
+	if err != nil {
+		return 127, err
+	}
+
 	var compositionSetup *compositionSetupState
 	var mounts []mountedFilesystem
 	var hiddenProcRoots []string
@@ -244,7 +251,14 @@ func runCommandJailStage(
 			return err
 		},
 		installRemainingMounts: func() error {
-			return installCommandJailRemainingMounts(cfg.CommandJail, mounts, hiddenProcRoots)
+			if err := installCommandJailRemainingMounts(
+				cfg.CommandJail,
+				mounts,
+				hiddenProcRoots,
+			); err != nil {
+				return err
+			}
+			return restoreCommandJailWorkingDir(workingDir)
 		},
 		publishComposition: func() error { return publishCompositionSetup(compositionSetup) },
 		// Landlock rejects mount topology changes. Apply the ruleset only after
@@ -284,13 +298,17 @@ func runCommandJailStage(
 	}
 	_ = unix.Close(controlFD)
 
-	child, err := os.StartProcess(cmdPath, args, &os.ProcAttr{
+	attr := &os.ProcAttr{
 		Env:   env,
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Sys: &syscall.SysProcAttr{
 			Pdeathsig: syscall.SIGKILL,
 		},
-	})
+	}
+	// Mark the start as late as the API allows: a terminal signal between
+	// here and the fork is lost (see signalrelay.Starting).
+	relayStarting()
+	child, err := os.StartProcess(cmdPath, args, attr)
 	if err != nil {
 		return 127, fmt.Errorf("exec %s in command jail: %w", cmd, err)
 	}
@@ -302,6 +320,153 @@ func runCommandJailStage(
 		return 127, fmt.Errorf("wait jailed command: %w", waitErr)
 	}
 	return processExitCode(state), nil
+}
+
+// commandJailWorkingDir is the stage's starting directory as it was before
+// the masks were mounted.
+type commandJailWorkingDir struct {
+	path string
+	dev  uint64
+	ino  uint64
+}
+
+func captureCommandJailWorkingDir() (commandJailWorkingDir, error) {
+	path, err := unix.Getwd()
+	if err != nil || !filepath.IsAbs(path) {
+		if err == nil {
+			err = fmt.Errorf("%q is not absolute", path)
+		}
+		return commandJailWorkingDir{}, fmt.Errorf(
+			"stage=working_directory: read starting directory: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(".", &st); err != nil {
+		return commandJailWorkingDir{}, fmt.Errorf(
+			"stage=working_directory: stat starting directory: %w", err)
+	}
+	return commandJailWorkingDir{path: path, dev: st.Dev, ino: st.Ino}, nil
+}
+
+// restoreCommandJailWorkingDir re-enters the starting directory by path
+// after the masks are mounted. The old working directory still points into
+// the unmasked mount, so ".." from a directory inside a masked tree, such as
+// a shadow workspace or the private home, would walk the real tree and reach
+// every session's state. Entering it again goes through the new topology.
+// The directory must be the same one as before, otherwise setup fails.
+//
+// The path is opened without following any symlink or procfs magic link.
+// Another command of the session may rename part of a writable shadow
+// workspace path and put a link to /proc/self/cwd in its place. A plain
+// chdir would follow it back into the unmasked mount, and the device and
+// inode would still match.
+//
+// The other references taken before the masks cannot reach a masked tree.
+// The root is never masked, the command is executed by path after the
+// masks, and the command inherits only stdio, checked here not to be a
+// directory. Every other descriptor is close-on-exec.
+func restoreCommandJailWorkingDir(saved commandJailWorkingDir) error {
+	fd, err := openDirectoryNoFollow(saved.path)
+	if err != nil {
+		return fmt.Errorf(
+			"stage=working_directory: re-enter %s after masking: %w", saved.path, err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stage=working_directory: stat %s after masking: %w", saved.path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("stage=working_directory: %s is not a directory", saved.path)
+	}
+	if st.Dev != saved.dev || st.Ino != saved.ino {
+		return fmt.Errorf(
+			"stage=working_directory: %s names another directory after masking", saved.path)
+	}
+	if err := unix.Fchdir(fd); err != nil {
+		return fmt.Errorf(
+			"stage=working_directory: re-enter %s after masking: %w", saved.path, err)
+	}
+	for stdio := 0; stdio <= 2; stdio++ {
+		var fdStat unix.Stat_t
+		if err := unix.Fstat(stdio, &fdStat); err != nil {
+			continue
+		}
+		if fdStat.Mode&unix.S_IFMT == unix.S_IFDIR {
+			return fmt.Errorf(
+				"stage=working_directory: stdio descriptor %d is a directory", stdio)
+		}
+	}
+	return nil
+}
+
+// openat2 is unix.Openat2. Tests replace it to stand in for kernels and
+// seccomp profiles that refuse it.
+var openat2 = unix.Openat2
+
+// openDirectoryNoFollow opens the absolute directory path as an O_PATH
+// descriptor without following symlinks or procfs magic links in any
+// component. It uses openat2. Where openat2 is missing (ENOSYS) or refused
+// by a container seccomp profile (EPERM), it walks one component at a time
+// with O_NOFOLLOW instead, which keeps the same guarantee. It never falls
+// back to a plain path lookup.
+func openDirectoryNoFollow(path string) (int, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return -1, fmt.Errorf("%q is not a clean absolute path", path)
+	}
+	root, err := unix.Open(
+		string(filepath.Separator), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(root)
+	relative := strings.TrimPrefix(path, string(filepath.Separator))
+	if relative == "" {
+		relative = "."
+	}
+	fd, err := openat2(root, relative, &unix.OpenHow{
+		Flags: uint64(unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
+			unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		return openDirectoryByComponents(root, relative)
+	}
+	return fd, err
+}
+
+// openDirectoryByComponents is the openat2 fallback. Each component is
+// opened with O_NOFOLLOW and must be a directory, so a symlink in any
+// position fails.
+func openDirectoryByComponents(root int, relative string) (int, error) {
+	current, err := unix.Dup(root)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		if part == "." && relative == "." {
+			break
+		}
+		if part == "" || part == "." || part == ".." {
+			_ = unix.Close(current)
+			return -1, fmt.Errorf("unexpected path component %q", part)
+		}
+		next, err := unix.Openat(
+			current, part, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(current)
+		if err != nil {
+			return -1, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(next, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(next)
+			if err == nil {
+				err = unix.ENOTDIR
+			}
+			return -1, err
+		}
+		current = next
+	}
+	return current, nil
 }
 
 func validateCommandJailHideTarget(target string, wantDirectory bool) error {
@@ -605,7 +770,7 @@ func maskDirectoryTree(tree HiddenDirectoryTree) error {
 			return fmt.Errorf("preserved directory %s escapes hidden tree", directory.path)
 		}
 		target := filepath.Join(tree.Path, relative)
-		if err := os.MkdirAll(target, 0o700); err != nil {
+		if err := mkdirTraversable(tree.Path, relative); err != nil {
 			return fmt.Errorf("create preserved directory mountpoint %s: %w", target, err)
 		}
 		source := filepath.Join(
@@ -621,6 +786,28 @@ func maskDirectoryTree(tree HiddenDirectoryTree) error {
 	}
 	if err := unix.Mount("", tree.Path, "", flags|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		return fmt.Errorf("remount hidden directory tree read-only: %w", err)
+	}
+	return nil
+}
+
+// mkdirTraversable creates the mountpoint root/relative in a fresh mask.
+// Preserved directories can sit several levels below the masked root, so
+// the empty parents get mode 0755 whatever the umask is. A non-root jail
+// identity must be able to walk through them. The bind mount covers the
+// mode of the last directory.
+func mkdirTraversable(root, relative string) error {
+	current := root
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		if err := os.Mkdir(current, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := os.Chmod(current, 0o755); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -814,12 +1001,8 @@ func commandJailReadyAndWaitForGO(controlFD int) error {
 	if controlFD < 3 {
 		return fmt.Errorf("invalid command-jail control fd %d", controlFD)
 	}
-	n, err := unix.Write(controlFD, []byte{'R'})
-	if err != nil {
+	if err := writeControlByte(controlFD, 'R'); err != nil {
 		return fmt.Errorf("send command-jail READY byte: %w", err)
-	}
-	if n != 1 {
-		return fmt.Errorf("send command-jail READY byte: wrote %d bytes, want 1", n)
 	}
 	_ = unix.SetsockoptTimeval(controlFD, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 30})
 	if err := waitForControlByte(
