@@ -291,10 +291,13 @@ func TestSignalCommand_SIGKILLReachesWholeGroup(t *testing.T) {
 	}
 }
 
-// wantKilledOnly checks that the command saw no SIGTERM. A command that ends
-// with its context is killed with one group SIGKILL. The kernel drops the
-// SIGTERM that follows because every process is already being killed.
-func (r *relayingCommand) wantKilledOnly() {
+// wantKilledWithoutSIGTERM checks the paths that end a command with its
+// context. They send SIGKILL to the whole group, which no relay can catch or
+// repeat, so what can go wrong is a member surviving or a SIGTERM arriving.
+// It checks that the whole group dies and the command saw no SIGTERM. The
+// SIGTERM sent after the SIGKILL is dropped by the kernel because every
+// process is already being killed.
+func (r *relayingCommand) wantKilledWithoutSIGTERM() {
 	r.t.Helper()
 	r.waitKilled(5 * time.Second)
 	if got := r.sigtermCount(); got != 0 {
@@ -302,18 +305,20 @@ func (r *relayingCommand) wantKilledOnly() {
 	}
 }
 
-// A command timeout kills the whole group once.
-func TestWatchProcessGroupCancellation_RelayingWrapperTimeout(t *testing.T) {
+// A command timeout kills the whole group with SIGKILL and sends no SIGTERM
+// that the command could see.
+func TestWatchProcessGroupCancellation_TimeoutKillsWholeGroup(t *testing.T) {
 	run := startRelayingCommand(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	stop := watchProcessGroupCancellation(ctx, run.pid, run.pid, true)
 	defer stop()
-	run.wantKilledOnly()
+	run.wantKilledWithoutSIGTERM()
 }
 
-// exec_bash cancel cancels the command context, which kills the group once.
-func TestCancelExecBashTool_RelayingWrapperKilledOnce(t *testing.T) {
+// exec_bash cancel cancels the command context, which kills the whole group
+// with SIGKILL.
+func TestCancelExecBashTool_KillsWholeGroup(t *testing.T) {
 	f := newBackgroundExecFixture(t)
 	run := startRelayingCommand(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -329,11 +334,12 @@ func TestCancelExecBashTool_RelayingWrapperKilledOnce(t *testing.T) {
 	if !f.cancelAs(t, "", backgroundRequestB) {
 		t.Fatal("cancel did not find the request")
 	}
-	run.wantKilledOnly()
+	run.wantKilledWithoutSIGTERM()
 }
 
-// Session teardown cancels background commands, which kills each group once.
-func TestCloseAndTerminateBackgroundExecs_RelayingWrapperKilledOnce(t *testing.T) {
+// Session teardown cancels background commands, which kills each whole group
+// with SIGKILL.
+func TestCloseAndTerminateBackgroundExecs_KillsWholeGroup(t *testing.T) {
 	f := newBackgroundExecFixture(t)
 	run := startRelayingCommand(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -355,7 +361,7 @@ func TestCloseAndTerminateBackgroundExecs_RelayingWrapperKilledOnce(t *testing.T
 		f.app.closeAndTerminateBackgroundExecs(f.sess)
 		close(done)
 	}()
-	run.wantKilledOnly()
+	run.wantKilledWithoutSIGTERM()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
