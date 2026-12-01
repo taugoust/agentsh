@@ -32,21 +32,33 @@ func Relayed(sig syscall.Signal) bool {
 	}
 }
 
+// pidfdOpen is unix.PidfdOpen. Tests replace it to see how each error is
+// handled whatever the running kernel returns.
+var pidfdOpen = unix.PidfdOpen
+
 // SignalCommandPID signals the command whose process group pid leads, so that
 // each process receives sig once (see SignalCommand). It pins pid with a
 // pidfd first. If pid is no longer a process, nothing is pinned and nothing
 // is signalled: its number could already belong to someone else. The result
-// is then ESRCH. Without pidfd support it falls back to signalling by number.
+// is then ESRCH. pidfd_open reports such a pid as ESRCH, or as EINVAL up to
+// Linux 6.15 when the number is still the ID of a live process group, and
+// ENOENT is treated the same way. Only a kernel without pidfd_open (ENOSYS)
+// falls back to signalling by number.
 func SignalCommandPID(pid int, sig syscall.Signal, wrapper bool) error {
 	if pid <= 0 {
 		return syscall.ESRCH
 	}
-	pidfd, err := unix.PidfdOpen(pid, 0)
+	pidfd, err := pidfdOpen(pid, 0)
 	if err != nil {
-		if errors.Is(err, unix.ESRCH) {
+		switch {
+		case errors.Is(err, unix.ENOSYS):
+			return signalCommandByNumber(pid, sig, wrapper)
+		case errors.Is(err, unix.ESRCH), errors.Is(err, unix.EINVAL),
+			errors.Is(err, unix.ENOENT):
 			return syscall.ESRCH
+		default:
+			return fmt.Errorf("pin process %d: %w", pid, err)
 		}
-		return signalCommandByNumber(pid, sig, wrapper)
 	}
 	defer unix.Close(pidfd)
 	return SignalCommand(pidfd, pid, sig, wrapper)

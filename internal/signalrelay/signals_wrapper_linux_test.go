@@ -169,6 +169,53 @@ func TestSignalCommand_ExitedWrapper(t *testing.T) {
 	staysAlive(t, "member of the reaped wrapper", reaped.member)
 }
 
+// withPidfdOpenError makes pidfd_open fail with errno for one test.
+func withPidfdOpenError(t *testing.T, errno unix.Errno) {
+	t.Helper()
+	previous := pidfdOpen
+	pidfdOpen = func(int, int) (int, error) { return -1, errno }
+	t.Cleanup(func() { pidfdOpen = previous })
+}
+
+// pidfd_open reports a process that is gone as ESRCH, or as EINVAL up to
+// Linux 6.15 when its number is still a live process group ID. Neither, nor
+// ENOENT, leads to a signal by number, whatever the running kernel returns.
+// Only a kernel without pidfd_open (ENOSYS) signals by number. Any other
+// error is returned and nothing is signalled.
+func TestSignalCommand_PidfdOpenErrors(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.ESRCH, unix.EINVAL, unix.ENOENT, unix.EMFILE} {
+		t.Run(unix.ErrnoName(errno), func(t *testing.T) {
+			withPidfdOpenError(t, errno)
+			group := startGroup(t, plainGroupScript)
+			err := SignalCommandPID(group.leader.Process.Pid, syscall.SIGTERM, true)
+			want := error(syscall.ESRCH)
+			if errno == unix.EMFILE {
+				want = unix.EMFILE
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+			staysAlive(t, "wrapper", group.leader.Process.Pid)
+			staysAlive(t, "member", group.member)
+		})
+	}
+	t.Run("ENOSYS", func(t *testing.T) {
+		withPidfdOpenError(t, unix.ENOSYS)
+		wrapped := startGroup(t, plainGroupScript)
+		if err := SignalCommandPID(wrapped.leader.Process.Pid, syscall.SIGTERM, true); err != nil {
+			t.Fatal(err)
+		}
+		waitGone(t, "wrapper", wrapped.leader.Process.Pid)
+		staysAlive(t, "wrapped member", wrapped.member)
+
+		plain := startGroup(t, plainGroupScript)
+		if err := SignalCommandPID(plain.leader.Process.Pid, syscall.SIGTERM, false); err != nil {
+			t.Fatal(err)
+		}
+		waitGone(t, "plain member", plain.member)
+	})
+}
+
 func requireProcessGroupPidfd(t *testing.T) {
 	t.Helper()
 	self, err := unix.PidfdOpen(os.Getpid(), 0)
