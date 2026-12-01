@@ -33,6 +33,9 @@
 //     pass a signal on to the members the command left in the wrapper's
 //     group, if the wrapper leads it.
 //
+// A signal the wrapper inherited as ignored is not caught: it stays ignored
+// for the wrapper and every child, as it would without the relay.
+//
 // A signal sent to the wrapper's whole group from outside it (for example
 // kill(-pgid) by a user) is indistinguishable from one sent to the wrapper
 // alone and therefore reaches group members twice. Every supervisor path
@@ -57,6 +60,8 @@ static volatile pid_t agentsh_relay_self;
 #define AGENTSH_RELAY_STARTING ((pid_t)-2)
 static pid_t agentsh_relay_child;
 static int agentsh_relay_pending[NSIG];
+// Signals that were ignored when Install ran. They are left ignored.
+static int agentsh_relay_ignored[NSIG];
 
 static const int agentsh_relay_signals[] = {
 	SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
@@ -126,16 +131,19 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	pid_t child = __atomic_load_n(&agentsh_relay_child, __ATOMIC_SEQ_CST);
 	pid_t child_group;
 
-	// A forked child keeps this handler until it execs when Go did not reset
-	// it: Go resets only signals its runtime handles, not SIGHUP or SIGINT
-	// inherited as ignored. Take the default action, as after Go's reset;
-	// swallowing a terminal signal here would lose it for the command.
+	// A forked child keeps this handler until it execs when nothing reset it:
+	// Go's forked children reset only signals its runtime handles, and a child
+	// forked from C resets nothing. Give the signal the disposition it would
+	// have after exec: the default action, or ignored if the wrapper inherited
+	// it as ignored. Swallowing a terminal signal here would lose it for the
+	// command.
 	if (self != agentsh_relay_self) {
-		struct sigaction dfl;
-		memset(&dfl, 0, sizeof(dfl));
-		dfl.sa_handler = SIG_DFL;
-		sigemptyset(&dfl.sa_mask);
-		if (sigaction(sig, &dfl, NULL) == 0) {
+		int ignored = __atomic_load_n(&agentsh_relay_ignored[sig], __ATOMIC_SEQ_CST);
+		struct sigaction reset;
+		memset(&reset, 0, sizeof(reset));
+		reset.sa_handler = ignored ? SIG_IGN : SIG_DFL;
+		sigemptyset(&reset.sa_mask);
+		if (sigaction(sig, &reset, NULL) == 0 && !ignored) {
 			(void)kill(self, sig);
 		}
 		goto out;
@@ -199,7 +207,19 @@ static int agentsh_relay_install(void) {
 	}
 	agentsh_relay_self = getpid();
 	for (size_t i = 0; i < count; i++) {
-		if (sigaction(agentsh_relay_signals[i], &action, NULL) != 0) {
+		int sig = agentsh_relay_signals[i];
+		struct sigaction old;
+		if (sigaction(sig, NULL, &old) != 0) {
+			return errno;
+		}
+		// A signal the wrapper inherited as ignored stays ignored, so every
+		// child keeps the ignore across exec as it would without the relay.
+		// A second Install sees it still ignored and records it again.
+		if ((old.sa_flags & SA_SIGINFO) == 0 && old.sa_handler == SIG_IGN) {
+			__atomic_store_n(&agentsh_relay_ignored[sig], 1, __ATOMIC_SEQ_CST);
+			continue;
+		}
+		if (sigaction(sig, &action, NULL) != 0) {
 			return errno;
 		}
 	}
@@ -240,8 +260,10 @@ import (
 // Install catches the relayed signals (HUP, INT, QUIT, TERM, USR1, USR2 and
 // WINCH) in the calling process, which keeps the wrapper alive to report its
 // command's status. Signals that arrive before SetChild names the command are
-// kept and delivered to it once it starts. Do not call os/signal Notify,
-// Ignore or Reset for these signals afterwards.
+// kept and delivered to it once it starts. A signal the process inherited as
+// ignored is left ignored and not relayed, so the command inherits the ignore
+// too. Do not call os/signal Notify, Ignore or Reset for these signals
+// afterwards.
 func Install() error {
 	if errno := C.agentsh_relay_install(); errno != 0 {
 		return fmt.Errorf("install signal relay: %w", syscall.Errno(errno))

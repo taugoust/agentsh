@@ -233,10 +233,12 @@ static void payload_child(const struct agentsh_payload_spec *spec) {
     }
     (void)syscall(SYS_close, spec->sync_child_fd);
 
-    // The fork inherited the parent's signal relay handler, which ignores
-    // signals in any process but the parent. Restore the default for the
-    // relayed signals so one pending now acts as it would right after exec.
-    // Ignored signals stay ignored, as they would across exec.
+    // The fork inherited the parent's signal handlers, the relay's among them.
+    // Give the relayed signals the disposition they will have after exec
+    // before unblocking them, so one pending now acts as it would right after
+    // exec. A handler becomes the default action. A signal the parent left
+    // ignored (the relay keeps inherited ignores) stays ignored, as across
+    // exec.
     static const int relayed[] = {
         SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
     };
