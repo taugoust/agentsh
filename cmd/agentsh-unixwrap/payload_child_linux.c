@@ -236,16 +236,17 @@ static void payload_child(const struct agentsh_payload_spec *spec) {
     // The fork inherited the parent's signal handlers, the relay's among them.
     // Give the relayed signals the disposition they will have after exec
     // before unblocking them, so one pending now acts as it would right after
-    // exec. A handler becomes the default action. A signal the parent left
-    // ignored (the relay keeps inherited ignores) stays ignored, as across
-    // exec.
+    // exec. A handler becomes the default action. A signal the parent ignores
+    // (the relay leaves ignored signals alone) stays ignored, as across exec.
+    // SIG_IGN is checked whatever the flags, since Go sets SA_SIGINFO even
+    // for ignored signals.
     static const int relayed[] = {
         SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
     };
     for (size_t i = 0; i < sizeof(relayed) / sizeof(relayed[0]); i++) {
         struct sigaction current;
         if (sigaction(relayed[i], NULL, &current) == 0 &&
-            ((current.sa_flags & SA_SIGINFO) != 0 || current.sa_handler != SIG_IGN)) {
+            current.sa_handler != SIG_IGN) {
             struct sigaction reset;
             memset(&reset, 0, sizeof(reset));
             reset.sa_handler = SIG_DFL;

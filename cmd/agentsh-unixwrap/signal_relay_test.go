@@ -600,21 +600,31 @@ func forkSleepingChild(ts *syscall.Timespec) (int, syscall.Errno) {
 	return int(pid), 0
 }
 
-// TestSignalRelay_ForkHelperProcess is a wrapper that inherited SIGINT as
-// ignored: Go then leaves SIGINT alone, so a forked child keeps the relay
-// handler until its exec. It exits 0 if SIGINT took its default action in
-// such a child.
+// TestSignalRelay_ForkHelperProcess is a wrapper that forks a child the way
+// the payload parent does from C, which resets no signal handler, so the
+// child keeps the relay's handler until its exec. With FORK_MODE=ignored
+// SIGINT is ignored when the relay is installed, so the relay leaves it
+// ignored and the child inherits the ignore. The helper exits 0 if SIGINT
+// took its default action in the child, or with FORK_MODE=ignored if the
+// child ignored it and exited normally.
 func TestSignalRelay_ForkHelperProcess(t *testing.T) {
 	if os.Getenv(signalRelayForkHelperEnv) != "1" {
 		t.Skip("helper process for TestSignalRelay_ForkedChildBeforeExec*")
 	}
-	signal.Ignore(syscall.SIGINT)
+	ignored := os.Getenv("FORK_MODE") == "ignored"
+	if ignored {
+		signal.Ignore(syscall.SIGINT)
+	} else {
+		// Make sure SIGINT has a handler for the relay to replace, even if
+		// this process inherited it as ignored.
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGINT)
+	}
 	if err := installSignalRelay(); err != nil {
 		fmt.Println("install:", err)
 		os.Exit(3)
 	}
 	relayStarting()
-	ts := &syscall.Timespec{Sec: 2}
+	ts := &syscall.Timespec{Nsec: 300 * int64(time.Millisecond)}
 	runtime.LockOSThread()
 	pid, errno := forkSleepingChild(ts)
 	runtime.UnlockOSThread()
@@ -637,6 +647,13 @@ func TestSignalRelay_ForkHelperProcess(t *testing.T) {
 			os.Exit(3)
 		}
 	}
+	if ignored {
+		if !status.Exited() || status.ExitStatus() != 0 {
+			fmt.Printf("child status = %#x, want SIGINT ignored\n", uint32(status))
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if !status.Signaled() || status.Signal() != syscall.SIGINT {
 		fmt.Printf("child status = %#x, want killed by SIGINT\n", uint32(status))
 		os.Exit(1)
@@ -644,17 +661,28 @@ func TestSignalRelay_ForkHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-// A child forked by a wrapper that inherited SIGINT as ignored still has the
-// relay handler before its exec. A terminal SIGINT then must take its default
-// action there instead of being swallowed: the relay leaves terminal signals
-// to a command being started.
+// A child forked without a handler reset still has the relay handler before
+// its exec. A terminal SIGINT then must take its default action there instead
+// of being swallowed: the relay leaves terminal signals to a command being
+// started.
 func TestSignalRelay_ForkedChildBeforeExecTakesDefaultAction(t *testing.T) {
+	runForkHelper(t, "caught")
+}
+
+// A SIGINT that was ignored when the relay was installed stays ignored in a
+// child forked before its exec.
+func TestSignalRelay_ForkedChildBeforeExecKeepsIgnore(t *testing.T) {
+	runForkHelper(t, "ignored")
+}
+
+func runForkHelper(t *testing.T, mode string) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe, "-test.run=^TestSignalRelay_ForkHelperProcess$")
-	cmd.Env = append(os.Environ(), signalRelayForkHelperEnv+"=1")
+	cmd.Env = append(os.Environ(), signalRelayForkHelperEnv+"=1", "FORK_MODE="+mode)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -33,8 +33,13 @@
 //     pass a signal on to the members the command left in the wrapper's
 //     group, if the wrapper leads it.
 //
-// A signal the wrapper inherited as ignored is not caught: it stays ignored
-// for the wrapper and every child, as it would without the relay.
+// A signal that is ignored when Install runs is not caught: it stays ignored
+// for the wrapper and every child, as it would without the relay. Go keeps an
+// inherited ignore only for SIGHUP and SIGINT. For the other relayed signals
+// the Go runtime installs its own handler at startup, so Install catches them
+// and the command gets their default action, as any Go program's child would.
+// The supervisor sends a signal the wrapper ignores to the whole group
+// instead (see SignalCommand).
 //
 // A signal sent to the wrapper's whole group from outside it (for example
 // kill(-pgid) by a user) is indistinguishable from one sent to the wrapper
@@ -134,8 +139,8 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	// A forked child keeps this handler until it execs when nothing reset it:
 	// Go's forked children reset only signals its runtime handles, and a child
 	// forked from C resets nothing. Give the signal the disposition it would
-	// have after exec: the default action, or ignored if the wrapper inherited
-	// it as ignored. Swallowing a terminal signal here would lose it for the
+	// have after exec: the default action, or ignored if it was ignored when
+	// Install ran. Swallowing a terminal signal here would lose it for the
 	// command.
 	if (self != agentsh_relay_self) {
 		int ignored = __atomic_load_n(&agentsh_relay_ignored[sig], __ATOMIC_SEQ_CST);
@@ -212,10 +217,12 @@ static int agentsh_relay_install(void) {
 		if (sigaction(sig, NULL, &old) != 0) {
 			return errno;
 		}
-		// A signal the wrapper inherited as ignored stays ignored, so every
-		// child keeps the ignore across exec as it would without the relay.
-		// A second Install sees it still ignored and records it again.
-		if ((old.sa_flags & SA_SIGINFO) == 0 && old.sa_handler == SIG_IGN) {
+		// An ignored signal stays ignored, so every child keeps the ignore
+		// across exec as it would without the relay. A second Install sees it
+		// still ignored and records it again. The handler union holds SIG_IGN
+		// whatever the flags: the Go runtime sets SA_SIGINFO even when it
+		// ignores a signal.
+		if (old.sa_handler == SIG_IGN) {
 			__atomic_store_n(&agentsh_relay_ignored[sig], 1, __ATOMIC_SEQ_CST);
 			continue;
 		}
@@ -260,8 +267,9 @@ import (
 // Install catches the relayed signals (HUP, INT, QUIT, TERM, USR1, USR2 and
 // WINCH) in the calling process, which keeps the wrapper alive to report its
 // command's status. Signals that arrive before SetChild names the command are
-// kept and delivered to it once it starts. A signal the process inherited as
-// ignored is left ignored and not relayed, so the command inherits the ignore
+// kept and delivered to it once it starts. A signal that is ignored when
+// Install runs (in Go, an inherited ignore survives only for SIGHUP and
+// SIGINT) is left ignored and not relayed, so the command inherits the ignore
 // too. Do not call os/signal Notify, Ignore or Reset for these signals
 // afterwards.
 func Install() error {
