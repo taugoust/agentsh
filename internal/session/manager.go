@@ -103,13 +103,15 @@ type Session struct {
 	workspaceFinalization WorkspaceFinalizationState
 
 	// Background leases are shared leases accounted separately from child
-	// lanes. execExclusiveDrains records whether the active exclusive lease
-	// required background lanes to drain; execDrainWaiters counts queued
-	// exclusive requests with that requirement. Guarded by execAdmissionMu.
-	execBackgroundActive int
-	execExclusiveDrains  bool
-	execDrainWaiters     int
-	execBackgroundClosed bool
+	// lanes. execExclusiveBlocksBackground records whether the active
+	// exclusive lease blocks new background admission (it either drained
+	// background lanes or uses BlockNewBackground); execDrainWaiters counts
+	// queued exclusive requests that wait for background lanes to drain.
+	// Guarded by execAdmissionMu.
+	execBackgroundActive          int
+	execExclusiveBlocksBackground bool
+	execDrainWaiters              int
+	execBackgroundClosed          bool
 
 	// direnvEnv is server-owned sensitive state. It is merged into child
 	// commands but never copied into types.Session snapshots.
@@ -171,9 +173,12 @@ type Session struct {
 
 	// networkEnforcement contains session-scoped readiness evidence. Active
 	// command reports are retained separately so overlapping strict command
-	// attachments cannot overwrite one another.
+	// attachments cannot overwrite one another. networkReadinessEpoch changes
+	// with every session-level readiness write so read-modify-write callers
+	// can detect that a preflight or rebind replaced readiness meanwhile.
 	networkEnforcement        *types.NetworkEnforcement
 	networkCommandEnforcement map[string]*types.NetworkEnforcement
+	networkReadinessEpoch     uint64
 
 	// commandCgroups holds the IDs of the cgroups this session placed its
 	// commands in. The network proxy uses them to tell the session's own
@@ -181,10 +186,10 @@ type Session struct {
 	commandCgroups map[uint64]int
 }
 
-// SetPolicyEngine stores the session-specific policy engine with expanded variables.
 // SetNetworkEnforcement updates session readiness evidence or atomically upserts
 // the report for one active/failed command attachment. It never discards sibling
-// attachments; preflight recovery uses ResetNetworkEnforcement explicitly.
+// attachments. A failed session-level report is sticky until a preflight or
+// rebind replaces readiness with ReplaceNetworkReadiness.
 func (s *Session) SetNetworkEnforcement(report *types.NetworkEnforcement) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -201,24 +206,89 @@ func (s *Session) SetNetworkEnforcement(report *types.NetworkEnforcement) {
 		s.networkCommandEnforcement[commandID] = cloned
 		return
 	}
-	if s.networkEnforcement != nil &&
-		s.networkEnforcement.Status == types.NetworkEnforcementStatusFailed &&
-		(cloned == nil || cloned.Status != types.NetworkEnforcementStatusFailed) {
-		return
-	}
-	s.networkEnforcement = cloned
+	s.setNetworkReadinessLocked(cloned)
 }
 
-// ResetNetworkEnforcement replaces readiness and clears command attachment
-// history. Callers must hold exclusive execution admission.
-func (s *Session) ResetNetworkEnforcement(report *types.NetworkEnforcement) {
+// setNetworkReadinessLocked writes session-level readiness unless that would
+// erase a sticky failure. It reports whether the write happened.
+func (s *Session) setNetworkReadinessLocked(report *types.NetworkEnforcement) bool {
+	if s.networkEnforcement != nil &&
+		s.networkEnforcement.Status == types.NetworkEnforcementStatusFailed &&
+		(report == nil || report.Status != types.NetworkEnforcementStatusFailed) {
+		return false
+	}
+	s.networkEnforcement = report
+	s.networkReadinessEpoch++
+	return true
+}
+
+// ReplaceNetworkReadiness swaps only session-level readiness and returns the
+// new readiness epoch. Per-command attachments of running commands are kept;
+// only the entries named in dropCommandIDs (for example a preflight's own
+// disposable probe) are removed. Unlike SetNetworkEnforcement it also
+// replaces a sticky failure, so only preflight and rebind may call it.
+func (s *Session) ReplaceNetworkReadiness(
+	report *types.NetworkEnforcement,
+	dropCommandIDs ...string,
+) uint64 {
 	if s == nil {
-		return
+		return 0
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.networkEnforcement = cloneNetworkEnforcement(report)
-	s.networkCommandEnforcement = nil
-	s.mu.Unlock()
+	s.networkReadinessEpoch++
+	for _, commandID := range dropCommandIDs {
+		s.removeNetworkAttachmentLocked(commandID)
+	}
+	return s.networkReadinessEpoch
+}
+
+// ReplaceNetworkReadinessIfEpoch is ReplaceNetworkReadiness guarded by a
+// compare-and-set on the readiness epoch. It returns the new epoch and
+// whether the replacement happened.
+func (s *Session) ReplaceNetworkReadinessIfEpoch(
+	report *types.NetworkEnforcement,
+	epoch uint64,
+) (uint64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.networkReadinessEpoch != epoch {
+		return s.networkReadinessEpoch, false
+	}
+	s.networkEnforcement = cloneNetworkEnforcement(report)
+	s.networkReadinessEpoch++
+	return s.networkReadinessEpoch, true
+}
+
+// SetNetworkReadinessIfEpoch writes session-level readiness only if no other
+// readiness write happened since epoch was read. Like SetNetworkEnforcement it
+// never erases a sticky failure. Command attachments are untouched. It is for
+// observations derived from current state, so a write that keeps Status and
+// Readiness unchanged does not advance the epoch; it must not make a
+// concurrent preflight or rebind lose its own compare-and-set.
+func (s *Session) SetNetworkReadinessIfEpoch(
+	report *types.NetworkEnforcement,
+	epoch uint64,
+) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.networkReadinessEpoch != epoch {
+		return false
+	}
+	cloned := cloneNetworkEnforcement(report)
+	if current := s.networkEnforcement; current != nil && cloned != nil &&
+		current.Status == cloned.Status && current.Readiness == cloned.Readiness {
+		s.networkEnforcement = cloned
+		return true
+	}
+	return s.setNetworkReadinessLocked(cloned)
 }
 
 // SetNetworkEnforcementBaseline updates session readiness without touching
@@ -229,7 +299,97 @@ func (s *Session) SetNetworkEnforcementBaseline(report *types.NetworkEnforcement
 	}
 	s.mu.Lock()
 	s.networkEnforcement = cloneNetworkEnforcement(report)
+	s.networkReadinessEpoch++
 	s.mu.Unlock()
+}
+
+// NetworkReadiness returns a copy of the session-level readiness report,
+// without command attachments, and its epoch.
+func (s *Session) NetworkReadiness() (*types.NetworkEnforcement, uint64) {
+	if s == nil {
+		return nil, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneNetworkEnforcement(s.networkEnforcement), s.networkReadinessEpoch
+}
+
+// NetworkReadinessEpoch returns the current session-level readiness epoch.
+func (s *Session) NetworkReadinessEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.networkReadinessEpoch
+}
+
+// NetworkEnforcementWithEpoch returns NetworkEnforcement and the readiness
+// epoch it was computed from.
+func (s *Session) NetworkEnforcementWithEpoch() (*types.NetworkEnforcement, uint64) {
+	if s == nil {
+		return nil, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.networkEnforcementLocked(), s.networkReadinessEpoch
+}
+
+// NetworkAttachments returns a copy of every tracked command attachment,
+// active or failed, sorted by command ID.
+func (s *Session) NetworkAttachments() []*types.NetworkAttachmentEvidence {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	commandIDs := make([]string, 0, len(s.networkCommandEnforcement))
+	for commandID := range s.networkCommandEnforcement {
+		commandIDs = append(commandIDs, commandID)
+	}
+	sort.Strings(commandIDs)
+	out := make([]*types.NetworkAttachmentEvidence, 0, len(commandIDs))
+	for _, commandID := range commandIDs {
+		report := s.networkCommandEnforcement[commandID]
+		if report == nil || report.Attachment == nil {
+			continue
+		}
+		attachment := cloneNetworkAttachment(report.Attachment)
+		if report.Status == types.NetworkEnforcementStatusFailed {
+			attachment.Status = types.NetworkEnforcementStatusFailed
+		}
+		out = append(out, attachment)
+	}
+	return out
+}
+
+// PruneInactiveNetworkAttachments removes the entries of commands that no
+// longer hold an execution lease and returns their command IDs. Preflight uses
+// it to forget evidence of commands that are no longer running.
+//
+// The active command IDs are snapshotted under execAdmissionMu before mu is
+// taken: admission and release take execAdmissionMu then mu, so holding mu
+// while asking admission would invert the lock order and deadlock. A command
+// admitted after the snapshot has no entry to prune yet as long as the caller
+// excludes attachment recording, which the API does with its swap lock.
+func (s *Session) PruneInactiveNetworkAttachments() []string {
+	if s == nil {
+		return nil
+	}
+	active := s.ActiveCommandIDs()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var removed []string
+	for commandID := range s.networkCommandEnforcement {
+		if _, running := active[commandID]; !running {
+			removed = append(removed, commandID)
+		}
+	}
+	sort.Strings(removed)
+	for _, commandID := range removed {
+		s.removeNetworkAttachmentLocked(commandID)
+	}
+	return removed
 }
 
 // NetworkAttachment returns a copy of one command's attachment evidence.
@@ -334,15 +494,30 @@ func (s *Session) networkEnforcementLocked() *types.NetworkEnforcement {
 	if selected == nil {
 		return cloneNetworkEnforcement(s.networkEnforcement)
 	}
-	if s.networkEnforcement != nil &&
-		s.networkEnforcement.Status == types.NetworkEnforcementStatusFailed {
-		out := cloneNetworkEnforcement(s.networkEnforcement)
+	base := s.networkEnforcement
+	if base != nil && base.Status == types.NetworkEnforcementStatusFailed {
+		out := cloneNetworkEnforcement(base)
 		out.Attachments = attachments
 		out.Normalize()
 		return out
 	}
 	out := cloneNetworkEnforcement(selected)
 	out.Attachments = attachments
+	if base != nil {
+		// Readiness is session-scoped. A command report keeps the readiness it
+		// observed at attach time, so overlay the current session readiness:
+		// while a preflight or rebind has invalidated it, running attachments
+		// stay listed but the report is not proven for new commands.
+		current := cloneNetworkEnforcement(base)
+		out.Readiness = current.Readiness
+		out.Preflight = current.Preflight
+		if !current.CheckedAt.IsZero() {
+			out.CheckedAt = current.CheckedAt
+		}
+		if current.HelperLifecycle != nil {
+			out.HelperLifecycle = current.HelperLifecycle
+		}
+	}
 	if selectedFailed {
 		out.Status = types.NetworkEnforcementStatusFailed
 		out.Readiness = types.NetworkEnforcementStatusFailed
@@ -713,6 +888,29 @@ func (s *Session) LockExec() func() {
 // minted capability has been authenticated.
 func (s *Session) LockExecContext(ctx context.Context) (func(), error) {
 	lease, err := s.AcquireExecution(ctx, ExecutionAdmission{})
+	if err != nil {
+		return nil, err
+	}
+	return lease.Release, nil
+}
+
+// LockExecBlockingNewBackground acquires exclusive admission for session-wide
+// operations (network preflight, nethelper rebind). It waits for foreground
+// and child lanes, never for running background lanes, and blocks new
+// background admission until released.
+func (s *Session) LockExecBlockingNewBackground(ctx context.Context) (func(), error) {
+	lease, err := s.AcquireExecution(ctx, ExecutionAdmission{BlockNewBackground: true})
+	if err != nil {
+		return nil, err
+	}
+	return lease.Release, nil
+}
+
+// LockExecIgnoringBackground acquires exclusive admission that runs alongside
+// background lanes, like foreground exec_bash. Callers must only use it when
+// shared execution is supported for the session.
+func (s *Session) LockExecIgnoringBackground(ctx context.Context) (func(), error) {
+	lease, err := s.AcquireExecution(ctx, ExecutionAdmission{IgnoreBackground: true})
 	if err != nil {
 		return nil, err
 	}

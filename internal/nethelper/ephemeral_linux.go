@@ -14,6 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// EphemeralRuntimeBase holds one root-owned runtime directory per UID, each
+// holding that UID's ephemeral helper leases.
+const EphemeralRuntimeBase = ephemeralRuntimeBase
+
 const (
 	ephemeralRuntimeBase = "/run/agentsh/nethelper"
 	ephemeralPinBase     = "/sys/fs/bpf/agentsh/nethelper-ephemeral"
@@ -118,6 +122,33 @@ func EphemeralPathsForUID(uid uint32, leaseID string) (EphemeralLeasePaths, erro
 		PinLeaseDir:            pinLeaseDir,
 		PinRoot:                filepath.Join(pinLeaseDir, "pins"),
 	}, nil
+}
+
+// EphemeralUIDRuntimeRoot returns the per-UID runtime root,
+// /run/agentsh/nethelper/<uid>, below which every ephemeral lease of uid lives.
+func EphemeralUIDRuntimeRoot(uid uint32) string {
+	return filepath.Join(ephemeralRuntimeBase, strconv.FormatUint(uint64(uid), 10))
+}
+
+// EphemeralUIDRuntimeRootForPath returns the per-UID runtime root,
+// /run/agentsh/nethelper/<uid>, when path is an object directly inside one of
+// its ephemeral lease directories. Every lease of the UID, including one
+// bootstrapped by a later rebind, lives below this root.
+func EphemeralUIDRuntimeRootForPath(path string) (string, bool) {
+	path = strings.TrimSpace(path)
+	if !filepath.IsAbs(path) {
+		return "", false
+	}
+	leaseDir := filepath.Dir(filepath.Clean(path))
+	uidRoot := filepath.Dir(leaseDir)
+	if filepath.Dir(uidRoot) != ephemeralRuntimeBase ||
+		ValidateEphemeralLeaseID(filepath.Base(leaseDir)) != nil {
+		return "", false
+	}
+	if _, err := strconv.ParseUint(filepath.Base(uidRoot), 10, 32); err != nil {
+		return "", false
+	}
+	return uidRoot, true
 }
 
 // ValidateEphemeralServiceInvocation proves that ephemeral serve mode is
