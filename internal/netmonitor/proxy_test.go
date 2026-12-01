@@ -1,8 +1,12 @@
 package netmonitor
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,8 +272,8 @@ func TestMaybeApproveUsesSessionScopedDecision(t *testing.T) {
 		Rule:              "r",
 	}
 	got := p.maybeApprove(context.Background(), "cmd2", dec, "network", "example.com:443")
-	if got.EffectiveDecision != types.DecisionAllow {
-		t.Fatalf("expected scoped approval to allow, got %v", got.EffectiveDecision)
+	if got.EffectiveDecision != types.DecisionAllow || got.Message != "ok" {
+		t.Fatalf("scoped approval result = %+v, want allow with cached reason", got)
 	}
 }
 
@@ -284,8 +288,44 @@ func TestMaybeApproveUsesSessionScopedDeny(t *testing.T) {
 		Rule:              "r",
 	}
 	got := p.maybeApprove(context.Background(), "cmd2", dec, "network", "example.com:443")
-	if got.EffectiveDecision != types.DecisionDeny {
-		t.Fatalf("expected scoped denial to deny, got %v", got.EffectiveDecision)
+	if got.EffectiveDecision != types.DecisionDeny || got.Message != "no" {
+		t.Fatalf("scoped denial result = %+v, want deny with cached reason", got)
+	}
+}
+
+func TestMaybeApprovePreservesInteractiveResolutionReason(t *testing.T) {
+	manager := approvals.New("remote", time.Minute, nil)
+	proxy := &Proxy{sessionID: "s-approval-reason", approvals: manager}
+	decision := policy.Decision{
+		PolicyDecision: types.DecisionApprove, EffectiveDecision: types.DecisionApprove,
+		Rule: "needs-approval", Message: "policy requested approval",
+	}
+	result := make(chan policy.Decision, 1)
+	go func() {
+		result <- proxy.maybeApprove(
+			context.Background(), "", decision, "network", "unknown.example:443",
+		)
+	}()
+	deadline := time.Now().Add(time.Second)
+	var pending []approvals.Request
+	for time.Now().Before(deadline) {
+		pending = manager.ListPendingForSession(proxy.sessionID)
+		if len(pending) != 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending approvals = %+v", pending)
+	}
+	if !manager.ResolveForSessionWithScope(
+		proxy.sessionID, pending[0].ID, false, "classifier said no", approvals.ScopeOnce,
+	) {
+		t.Fatal("could not resolve approval")
+	}
+	got := <-result
+	if got.EffectiveDecision != types.DecisionDeny || got.Message != "classifier said no" {
+		t.Fatalf("resolved decision = %+v", got)
 	}
 }
 
@@ -760,6 +800,264 @@ func TestHandleConnect_NonRedirectedNetworkDenyReturnsForbidden(t *testing.T) {
 	}
 	client.Close()
 	<-done
+}
+
+func TestHandleConnectDenialPreservesSanitizedReasonWithoutDial(t *testing.T) {
+	const actualReason = "blocked\r\nX-Injected: yes token=secret https://user:pass@example.com"
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		NetworkRules: []policy.NetworkRule{{
+			Name: "deny-test", Decision: "deny", Message: actualReason,
+			Domains: []string{"127.0.0.1"}, Ports: []int{443},
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := &stubEmitter{}
+	proxy := &Proxy{sessionID: "draft-reason", policy: engine, emit: emitter}
+	var dials int
+	proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("denied destination was dialed")
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte(
+		"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
+	))
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusForbidden || response.Header.Get("X-Injected") != "" ||
+		!strings.Contains(string(body), "blocked X-Injected: yes token=[redacted]") ||
+		strings.Contains(string(body), "secret") || strings.Contains(string(body), "user:pass") {
+		t.Fatalf("unsafe or missing denial reason: status=%d headers=%v body=%q",
+			response.StatusCode, response.Header, body)
+	}
+	if dials != 0 {
+		t.Fatalf("denied request attempted %d upstream dials", dials)
+	}
+	_ = client.Close()
+	<-done
+	for _, event := range emitter.events {
+		if event.Type == "net_connect" && event.Policy != nil {
+			if event.Policy.Message != actualReason {
+				t.Fatalf("audit reason = %q, want actual %q", event.Policy.Message, actualReason)
+			}
+			return
+		}
+	}
+	t.Fatal("denied network event was not emitted")
+}
+
+func TestHandleHTTPDenialPreservesSanitizedReasonWithoutDial(t *testing.T) {
+	const actualReason = "HTTP egress denied; access_token=hidden"
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		NetworkRules: []policy.NetworkRule{{
+			Name: "deny-http", Domains: []string{"denied.example"}, Ports: []int{80},
+			Decision: "deny", Message: actualReason,
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := &stubEmitter{}
+	proxy := &Proxy{sessionID: "draft-http-deny", policy: engine, emit: emitter}
+	var dials int
+	proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("denied HTTP request dialed")
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte(
+		"GET http://denied.example/path HTTP/1.1\r\nHost: denied.example\r\n\r\n",
+	))
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	_ = client.Close()
+	<-done
+	if err != nil || response.StatusCode != http.StatusForbidden ||
+		!strings.Contains(string(body), "HTTP egress denied; access_token=[redacted]") ||
+		strings.Contains(string(body), "hidden") || dials != 0 {
+		t.Fatalf("plain HTTP denial status=%d body=%q dials=%d err=%v",
+			response.StatusCode, body, dials, err)
+	}
+	for _, event := range emitter.events {
+		if event.Type == "net_connect" && event.Policy != nil {
+			if event.SessionID != "draft-http-deny" || event.Policy.Message != actualReason {
+				t.Fatalf("plain HTTP audit event = %+v", event)
+			}
+			return
+		}
+	}
+	t.Fatal("plain HTTP denial was not audited")
+}
+
+func TestHandleConnectApprovalGrantPreservesReasonAndDials(t *testing.T) {
+	const sessionID = "draft-approval-allow"
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		NetworkRules: []policy.NetworkRule{{
+			Name: "approval-required", Domains: []string{"approval.example"}, Ports: []int{8080},
+			Decision: "approve", Message: "classifier review required",
+		}},
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := approvals.New("remote", time.Minute, nil)
+	emitter := &stubEmitter{}
+	proxy := &Proxy{sessionID: sessionID, policy: engine, approvals: manager, emit: emitter}
+	proxy.lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("203.0.113.8")}}, nil
+	}
+	var dials int
+	proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		client, _ := net.Pipe()
+		return client, nil
+	}
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte(
+		"CONNECT approval.example:8080 HTTP/1.1\r\nHost: approval.example:8080\r\n\r\n",
+	))
+	deadline := time.Now().Add(time.Second)
+	var pending []approvals.Request
+	for time.Now().Before(deadline) {
+		pending = manager.ListPendingForSession(sessionID)
+		if len(pending) > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending approvals = %+v", pending)
+	}
+	const reason = "classifier approved destination"
+	if !manager.ResolveForSessionWithScope(
+		sessionID, pending[0].ID, true, reason, approvals.ScopeOnce,
+	) {
+		t.Fatal("could not resolve approval")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	reader := bufio.NewReader(client)
+	status, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(status, "200 Connection Established") {
+		t.Fatalf("CONNECT status=%q err=%v", status, err)
+	}
+	for {
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	_ = client.Close()
+	<-done
+	if dials != 1 {
+		t.Fatalf("approved CONNECT dials = %d, want 1", dials)
+	}
+	var decisionFound, outcomeFound bool
+	for _, event := range emitter.events {
+		if event.Type == "net_connect" && event.Policy != nil {
+			decisionFound = event.Policy.EffectiveDecision == types.DecisionAllow &&
+				event.Policy.Message == reason && event.SessionID == sessionID
+		}
+		if event.Type == "net_egress_outcome" && event.Fields["success"] == true {
+			outcomeFound = event.Fields["allowed"] == true && event.SessionID == sessionID
+		}
+	}
+	if !decisionFound || !outcomeFound {
+		t.Fatalf("approved egress decision/outcome missing: decision=%t outcome=%t",
+			decisionFound, outcomeFound)
+	}
+}
+
+func TestHandleHTTPApprovalOutcomeCarriesDraftIdentityAndSuccess(t *testing.T) {
+	const sessionID = "session-egress-success"
+	emitter := &stubEmitter{}
+	proxy := &Proxy{sessionID: sessionID, emit: emitter}
+	proxy.lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("203.0.113.8")}}, nil
+	}
+	proxy.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		client, upstream := net.Pipe()
+		go func() {
+			defer upstream.Close()
+			request, err := http.ReadRequest(bufio.NewReader(upstream))
+			if err == nil {
+				_ = request.Body.Close()
+				_, _ = io.WriteString(upstream,
+					"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			}
+		}()
+		return client, nil
+	}
+	urlParts := "egress.example.test:8080"
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		_ = proxy.handleConn(server)
+		close(done)
+	}()
+	_, _ = client.Write([]byte("GET http://" + urlParts + "/ HTTP/1.1\r\nHost: " +
+		urlParts + "\r\n\r\n"))
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	_ = client.Close()
+	if err != nil || response.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("upstream response status=%d body=%q err=%v", response.StatusCode, body, err)
+	}
+	<-done
+	for _, event := range emitter.events {
+		if event.Type != "net_egress_outcome" {
+			continue
+		}
+		if event.SessionID != sessionID || event.CommandID != "" ||
+			event.Fields["allowed"] != true || event.Fields["success"] != true ||
+			event.Fields["stage"] != "request_complete" || event.ID == "" {
+			t.Fatalf("egress outcome = %+v", event)
+		}
+		return
+	}
+	t.Fatal("successful HTTP request emitted no outcome event")
 }
 
 func TestCheckConnectNetwork_DeniedApprovalWithUnixRedirectStaysDenied(t *testing.T) {

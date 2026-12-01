@@ -576,7 +576,10 @@ func TestHandleConnectStrictAuditAppendAndFlushPrecedeDial(t *testing.T) {
 		t.Fatalf("response = %q, want dial failure", response)
 	}
 	calls, _ := emitter.snapshot()
-	want := []string{"append:net_connect", "flush", "publish:net_connect", "dial:tcp:8.8.8.8:8443"}
+	want := []string{
+		"append:net_connect", "flush", "publish:net_connect", "dial:tcp:8.8.8.8:8443",
+		"append:net_egress_outcome", "flush", "publish:net_egress_outcome",
+	}
 	if strings.Join(calls, "|") != strings.Join(want, "|") {
 		t.Fatalf("call order = %v, want %v", calls, want)
 	}
@@ -638,7 +641,10 @@ func TestHandleConnectDefaultModeKeepsBestEffortAudit(t *testing.T) {
 		"CONNECT 203.0.113.10:443 HTTP/1.1\r\nHost: 203.0.113.10:443\r\n\r\n",
 	)
 	calls, _ := emitter.snapshot()
-	want := []string{"append:net_connect", "publish:net_connect", "dial:tcp:203.0.113.10:443"}
+	want := []string{
+		"append:net_connect", "publish:net_connect", "dial:tcp:203.0.113.10:443",
+		"append:net_egress_outcome", "publish:net_egress_outcome",
+	}
 	if strings.Join(calls, "|") != strings.Join(want, "|") {
 		t.Fatalf("default-mode calls = %v, want legacy best-effort order %v", calls, want)
 	}

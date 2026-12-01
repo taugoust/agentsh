@@ -35,8 +35,9 @@ type hostEgressBroker interface {
 }
 
 type runningHostEgressBroker struct {
-	proxy *netmonitor.Proxy
-	audit *hostNetworkAudit
+	proxy   *netmonitor.Proxy
+	audit   *hostNetworkAudit
+	control *hostEgressApprovalControl
 
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -48,6 +49,7 @@ type runningHostEgressBroker struct {
 func newRunningHostEgressBroker(
 	proxy *netmonitor.Proxy,
 	audit *hostNetworkAudit,
+	controls ...*hostEgressApprovalControl,
 ) (*runningHostEgressBroker, error) {
 	if proxy == nil || audit == nil || proxy.Done() == nil || audit.Done() == nil {
 		return nil, fmt.Errorf("host egress broker health dependencies are incomplete")
@@ -58,8 +60,25 @@ func newRunningHostEgressBroker(
 		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
+	if len(controls) > 0 {
+		broker.control = controls[0]
+	}
 	go broker.monitor()
 	return broker, nil
+}
+
+func closeHostEgressControl(control *hostEgressApprovalControl) error {
+	if control == nil {
+		return nil
+	}
+	return control.Close()
+}
+
+func controlDone(control *hostEgressApprovalControl) <-chan struct{} {
+	if control == nil {
+		return nil
+	}
+	return control.Done()
 }
 
 func (b *runningHostEgressBroker) monitor() {
@@ -78,11 +97,21 @@ func (b *runningHostEgressBroker) monitor() {
 		} else {
 			cause = fmt.Errorf("host egress audit stopped unexpectedly")
 		}
+	case <-controlDone(b.control):
+		if err := b.control.Err(); err != nil {
+			cause = fmt.Errorf("host egress approval control failed: %w", err)
+		} else {
+			cause = fmt.Errorf("host egress approval control stopped unexpectedly")
+		}
+	}
+	var controlErr error
+	if b.control != nil {
+		controlErr = b.control.Close()
 	}
 	proxyErr := b.proxy.Close()
 	auditErr := b.audit.Close()
 	b.mu.Lock()
-	b.err = errors.Join(cause, proxyErr, auditErr)
+	b.err = errors.Join(cause, proxyErr, auditErr, controlErr)
 	b.mu.Unlock()
 	close(b.done)
 }
@@ -152,6 +181,13 @@ func startHostEgressBroker(
 	if err != nil {
 		return nil, errors.Join(err, audit.Close())
 	}
+	var control *hostEgressApprovalControl
+	if approvalBinding == nil {
+		control, err = startHostEgressApprovalControl(layout, sessionID, approvalManager)
+		if err != nil {
+			return nil, errors.Join(err, audit.Close())
+		}
+	}
 	listener, err := listenHostEgressVSock(
 		egressPort,
 		expectedCID,
@@ -159,7 +195,7 @@ func startHostEgressBroker(
 		hostEgressAuthTimeout,
 	)
 	if err != nil {
-		return nil, errors.Join(err, audit.Close())
+		return nil, errors.Join(err, audit.Close(), closeHostEgressControl(control))
 	}
 	proxy, _, err := netmonitor.StartProxyWithOptions(netmonitor.ProxyStartOptions{
 		Listener:              listener,
@@ -168,11 +204,16 @@ func startHostEgressBroker(
 		InitialRequestTimeout: hostEgressInitialHTTPTimeout,
 	}, sessionID, nil, engine, approvalManager, audit)
 	if err != nil {
-		return nil, errors.Join(err, listener.Close(), audit.Close())
+		return nil, errors.Join(
+			err,
+			listener.Close(),
+			audit.Close(),
+			closeHostEgressControl(control),
+		)
 	}
-	broker, err := newRunningHostEgressBroker(proxy, audit)
+	broker, err := newRunningHostEgressBroker(proxy, audit, control)
 	if err != nil {
-		return nil, errors.Join(err, proxy.Close(), audit.Close())
+		return nil, errors.Join(err, proxy.Close(), audit.Close(), closeHostEgressControl(control))
 	}
 	return broker, nil
 }

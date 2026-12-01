@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/agentsh/agentsh/internal/approvals"
 	dbevents "github.com/agentsh/agentsh/internal/db/events"
@@ -799,19 +801,13 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			!engine.DeclaredHTTPServiceAllowsDirect(host) {
 			msg := "direct HTTPS to " + host + " is blocked; use " + envVar +
 				" to route through the gateway"
-			_, _ = io.WriteString(
-				client,
-				"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: "+
-					strconv.Itoa(
-						len(msg),
-					)+"\r\n\r\n"+msg,
-			)
 			failClosedDec := policy.Decision{
 				PolicyDecision:    types.DecisionDeny,
 				EffectiveDecision: types.DecisionDeny,
 				Rule:              "http_service_declared_fail_closed",
 				Message:           msg,
 			}
+			writePolicyDeniedResponse(client, failClosedDec)
 			failClosedFields := map[string]any{
 				"method":       "CONNECT",
 				"resolved_ip":  "",
@@ -836,6 +832,9 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				0,
 				failClosedDec.Rule,
 				failClosedDec.Message,
+			)
+			p.recordEgressOutcome(
+				commandID, host, hostPort, port, failClosedDec, false, false, "policy",
 			)
 			p.emitHTTPServiceDeniedDirect(
 				context.Background(),
@@ -905,9 +904,11 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			dec,
 			eventFields,
 		)
-		_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\n\r\n")
-		_ = p.emit.AppendEvent(context.Background(), connectEv)
-		p.emit.Publish(connectEv)
+		writePolicyDeniedResponse(client, dec)
+		if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
+			p.fail(err)
+		}
+		p.recordEgressOutcome(commandID, host, hostPort, port, dec, false, false, "policy")
 		p.emitDBBypassAttempt(context.Background(), commandID, 0, dec.Rule, dec.Message)
 		return nil
 	}
@@ -933,8 +934,10 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				eventFields,
 			)
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
-			_ = p.emit.AppendEvent(context.Background(), connectEv)
-			p.emit.Publish(connectEv)
+			if auditErr := p.appendPreDialEvent(context.Background(), connectEv); auditErr != nil {
+				p.fail(auditErr)
+			}
+			p.recordEgressOutcome(commandID, host, hostPort, port, failed, false, false, "dns")
 			return nil
 		}
 		eventFields["resolved_ip"] = resolvedIP
@@ -970,11 +973,13 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				denied,
 				eventFields,
 			)
-			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\n\r\n")
-			if p.emit != nil {
-				_ = p.emit.AppendEvent(context.Background(), connectEv)
-				p.emit.Publish(connectEv)
+			writePolicyDeniedResponse(client, denied)
+			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
+				p.fail(err)
 			}
+			p.recordEgressOutcome(
+				commandID, host, hostPort, port, denied, false, false, "strict_public_egress",
+			)
 			return nil
 		}
 		eventFields["strict_public_egress"] = true
@@ -996,11 +1001,13 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 				exactDecision,
 				eventFields,
 			)
-			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\n\r\n")
-			if p.emit != nil {
-				_ = p.emit.AppendEvent(context.Background(), connectEv)
-				p.emit.Publish(connectEv)
+			writePolicyDeniedResponse(client, exactDecision)
+			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
+				p.fail(err)
 			}
+			p.recordEgressOutcome(
+				commandID, host, hostPort, port, exactDecision, false, false, "policy",
+			)
 			return nil
 		}
 		dec = exactDecision
@@ -1051,6 +1058,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			if auditErr := p.appendPreDialEvent(ctx, deniedEvent); auditErr != nil {
 				p.fail(auditErr)
 			}
+			p.recordEgressOutcome(commandID, host, hostPort, port, denied, false, false, "tls_sni")
 			return nil
 		}
 	}
@@ -1100,6 +1108,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		return nil
 	}
 	if err != nil {
+		p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, false, "dial")
 		if !tunnelEstablished {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		}
@@ -1116,6 +1125,16 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		// Forward the exact buffered record framing and bytes only after the
 		// pinned dial's allow event has crossed its durable audit barrier.
 		if err := writeAll(up, firstClientHello); err != nil {
+			p.recordEgressOutcome(
+				commandID,
+				host,
+				hostPort,
+				port,
+				dec,
+				true,
+				false,
+				"upstream_write",
+			)
 			return nil
 		}
 		initialUpBytes = int64(len(firstClientHello))
@@ -1156,6 +1175,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	<-errCh
 	<-errCh
 
+	p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, true, "tunnel_closed")
 	closeEv := p.emitNetEvent(
 		context.Background(),
 		"net_close",
@@ -1209,19 +1229,13 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 			!engine.DeclaredHTTPServiceAllowsDirect(host) {
 			msg := "direct HTTP to " + host + " is blocked; use " + envVar +
 				" to route through the gateway"
-			_, _ = io.WriteString(
-				client,
-				"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: "+
-					strconv.Itoa(
-						len(msg),
-					)+"\r\n\r\n"+msg,
-			)
 			failClosedDec := policy.Decision{
 				PolicyDecision:    types.DecisionDeny,
 				EffectiveDecision: types.DecisionDeny,
 				Rule:              "http_service_declared_fail_closed",
 				Message:           msg,
 			}
+			writePolicyDeniedResponse(client, failClosedDec)
 			failClosedFields := map[string]any{
 				"method":       req.Method,
 				"resolved_ip":  "",
@@ -1246,6 +1260,9 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				0,
 				failClosedDec.Rule,
 				failClosedDec.Message,
+			)
+			p.recordEgressOutcome(
+				commandID, host, hostPort, port, failClosedDec, false, false, "policy",
 			)
 			p.emitHTTPServiceDeniedDirect(
 				context.Background(),
@@ -1279,10 +1296,11 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 			dec,
 			connectFields,
 		)
-		resp := "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nblocked by policy\n"
-		_, _ = io.WriteString(client, resp)
-		_ = p.emit.AppendEvent(context.Background(), connectEv)
-		p.emit.Publish(connectEv)
+		writePolicyDeniedResponse(client, dec)
+		if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
+			p.fail(err)
+		}
+		p.recordEgressOutcome(commandID, host, hostPort, port, dec, false, false, "policy")
 		p.emitDBBypassAttempt(context.Background(), commandID, 0, dec.Rule, dec.Message)
 		return nil
 	}
@@ -1303,8 +1321,10 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 			connectFields,
 		)
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
-		_ = p.emit.AppendEvent(context.Background(), connectEv)
-		p.emit.Publish(connectEv)
+		if auditErr := p.appendPreDialEvent(context.Background(), connectEv); auditErr != nil {
+			p.fail(auditErr)
+		}
+		p.recordEgressOutcome(commandID, host, hostPort, port, failed, false, false, "dns")
 		return nil
 	}
 	connectFields["resolved_ip"] = resolvedIP
@@ -1337,11 +1357,13 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				denied,
 				connectFields,
 			)
-			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\n\r\n")
-			if p.emit != nil {
-				_ = p.emit.AppendEvent(context.Background(), connectEv)
-				p.emit.Publish(connectEv)
+			writePolicyDeniedResponse(client, denied)
+			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
+				p.fail(err)
 			}
+			p.recordEgressOutcome(
+				commandID, host, hostPort, port, denied, false, false, "strict_public_egress",
+			)
 			return nil
 		}
 		connectFields["strict_public_egress"] = true
@@ -1361,11 +1383,13 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 				exactDecision,
 				connectFields,
 			)
-			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\n\r\n")
-			if p.emit != nil {
-				_ = p.emit.AppendEvent(context.Background(), connectEv)
-				p.emit.Publish(connectEv)
+			writePolicyDeniedResponse(client, exactDecision)
+			if err := p.appendPreDialEvent(context.Background(), connectEv); err != nil {
+				p.fail(err)
 			}
+			p.recordEgressOutcome(
+				commandID, host, hostPort, port, exactDecision, false, false, "policy",
+			)
 			return nil
 		}
 		dec = exactDecision
@@ -1455,6 +1479,9 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	}
 
 	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, false, "dial_or_request")
+	}
 	if _, _, refused := listenerGuardRefusal(err); refused {
 		p.refuseSupervisorListener(
 			client,
@@ -1476,8 +1503,10 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	defer resp.Body.Close()
 
 	if err := resp.Write(client); err != nil {
+		p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, false, "client_response")
 		return nil
 	}
+	p.recordEgressOutcome(commandID, host, hostPort, port, dec, true, true, "request_complete")
 	return nil
 }
 
@@ -1641,6 +1670,9 @@ func (p *Proxy) maybeApprove(
 			} else {
 				dec.EffectiveDecision = types.DecisionDeny
 			}
+			if scoped.Reason != "" {
+				dec.Message = scoped.Reason
+			}
 			return dec
 		}
 	}
@@ -1668,7 +1700,105 @@ func (p *Proxy) maybeApprove(
 	} else {
 		dec.EffectiveDecision = types.DecisionAllow
 	}
+	if res.Reason != "" {
+		dec.Message = res.Reason
+	}
 	return dec
+}
+
+var (
+	proxyURLUserinfo = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
+	proxySecretValue = regexp.MustCompile(
+		`(?i)(\b[a-z0-9_-]*(?:password|passwd|secret|token|credential|` +
+			`api[_-]?key)[a-z0-9_-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)`,
+	)
+	proxyAuthSecret = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/=_~.-]+`)
+)
+
+const maxProxyReasonBytes = 256
+
+// sanitizedProxyReason keeps policy and approval explanations useful without
+// allowing response splitting, unbounded bodies, or common credential forms.
+func sanitizedProxyReason(reason string) string {
+	reason = proxyURLUserinfo.ReplaceAllString(reason, "$1[redacted]@")
+	reason = proxySecretValue.ReplaceAllString(reason, "$1[redacted]")
+	reason = proxyAuthSecret.ReplaceAllString(reason, "$1 [redacted]")
+	var out strings.Builder
+	for _, r := range reason {
+		if unicode.IsControl(r) {
+			if r == '\n' || r == '\r' || r == '\t' {
+				out.WriteByte(' ')
+			}
+			continue
+		}
+		if out.Len()+len(string(r)) > maxProxyReasonBytes {
+			break
+		}
+		out.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(out.String()), " ")
+}
+
+func writePolicyDeniedResponse(client io.Writer, dec policy.Decision) {
+	reason := sanitizedProxyReason(dec.Message)
+	if reason == "" {
+		reason = "egress denied by policy"
+	}
+	body := reason + "\n"
+	_, _ = fmt.Fprintf(
+		client,
+		"HTTP/1.1 403 Forbidden\r\n"+
+			"Content-Type: text/plain; charset=utf-8\r\n"+
+			"Content-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(body),
+		body,
+	)
+}
+
+func (p *Proxy) recordEgressOutcome(
+	commandID, domain, remote string,
+	port int,
+	dec policy.Decision,
+	allowed, success bool,
+	stage string,
+) {
+	p.emitEgressOutcome(
+		context.Background(), commandID, domain, remote, port, dec, allowed, success, stage,
+	)
+}
+
+func (p *Proxy) emitEgressOutcome(
+	ctx context.Context,
+	commandID, domain, remote string,
+	port int,
+	dec policy.Decision,
+	allowed, success bool,
+	stage string,
+) {
+	if p == nil || p.emit == nil {
+		return
+	}
+	ev := p.emitNetEvent(ctx, "net_egress_outcome", commandID, domain, remote, port, dec,
+		map[string]any{
+			"allowed": allowed,
+			"success": success,
+			"stage":   stage,
+		})
+	if err := p.emit.AppendEvent(ctx, ev); err != nil {
+		if p.strictPublicEgress {
+			p.fail(err)
+		}
+		return
+	}
+	if p.strictPublicEgress {
+		if durable, ok := p.emit.(DurableEmitter); ok {
+			if err := durable.FlushSync(ctx); err != nil {
+				p.fail(err)
+				return
+			}
+		}
+	}
+	p.emit.Publish(ev)
 }
 
 func (p *Proxy) emitNetEvent(
