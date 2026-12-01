@@ -92,6 +92,11 @@ type ServerUnixSocketConfig struct {
 	Enabled     bool   `yaml:"enabled"`
 	Path        string `yaml:"path"`
 	Permissions string `yaml:"permissions"` // e.g. "0660"
+	// AllowNestedPIDNamespacePeers accepts clients in a deeper pid namespace
+	// than the server, such as a flatpak or bubblewrap terminal or a
+	// container. Strict command jails also run in one, so this lets jailed
+	// commands use the API again. The default refuses them.
+	AllowNestedPIDNamespacePeers bool `yaml:"allow_nested_pid_namespace_peers"`
 }
 
 type ServerTLSConfig struct {

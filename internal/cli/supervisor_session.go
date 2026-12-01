@@ -302,6 +302,10 @@ func configureSupervisorMVP(cfg *config.Config, stateDir, sockPath string) error
 	// The socket carries exact-session lifecycle and approval authority. Never
 	// inherit a broader configured mode into the detached supervisor.
 	cfg.Server.UnixSocket.Permissions = "0600"
+	// The API runs without auth here, so refusing peers in a nested pid
+	// namespace is what keeps the session's own strict-jailed commands out.
+	// An operator opt-out meant for a shared server must not switch it off.
+	cfg.Server.UnixSocket.AllowNestedPIDNamespacePeers = false
 	cfg.Auth.Type = "none"
 	cfg.Development.DisableAuth = true
 	cfg.Development.AllowUnauthenticatedUnixApprovals = false

@@ -4,9 +4,13 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestCompleteCommandJailSetupPublishesCompositionAfterVerifiedBoundary(t *testing.T) {
@@ -74,6 +78,201 @@ func TestPathHiddenByDirectoryTreesPreservesOnlyExplicitRuntimeSubtrees(t *testi
 	}
 	if pathHiddenByDirectoryTrees(filepath.Join(string(filepath.Separator), "unrelated"), trees) {
 		t.Fatal("unrelated path is hidden by detached state tree")
+	}
+}
+
+func TestMkdirTraversableKeepsDeepMountpointParentsWalkable(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	root := t.TempDir()
+	relative := filepath.Join("sessions", "session-1", "workspace")
+	if err := mkdirTraversable(root, relative); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		filepath.Join(root, "sessions"),
+		filepath.Join(root, "sessions", "session-1"),
+		filepath.Join(root, relative),
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("%s mode = %o, want 755", path, info.Mode().Perm())
+		}
+	}
+	// A second preserved directory reuses the existing parents.
+	sibling := filepath.Join("sessions", "session-1", "runtime")
+	if err := mkdirTraversable(root, sibling); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreCommandJailWorkingDirReentersOnlyTheSameDirectory(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "work")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	saved, err := captureCommandJailWorkingDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreCommandJailWorkingDir(saved); err != nil {
+		t.Fatalf("same directory refused: %v", err)
+	}
+	// A different directory at the same path, as a mask would leave, fails.
+	if err := os.Rename(dir, filepath.Join(base, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreCommandJailWorkingDir(saved); err == nil {
+		t.Fatal("replaced directory was accepted")
+	}
+	// A starting directory that the masks removed fails too.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreCommandJailWorkingDir(saved); err == nil {
+		t.Fatal("missing directory was accepted")
+	}
+}
+
+// TestRestoreCommandJailWorkingDirRefusesSwappedSymlinks covers another
+// command of the session renaming part of the starting path and putting a
+// symlink in its place, including one to /proc/self/cwd. Each still leads
+// to the same inode, so only refusing to follow links catches it.
+func TestRestoreCommandJailWorkingDirRefusesSwappedSymlinks(t *testing.T) {
+	cases := []struct {
+		name string
+		swap func(t *testing.T, base string)
+	}{
+		{
+			name: "parent renamed and linked",
+			swap: func(t *testing.T, base string) {
+				mustRename(t, filepath.Join(base, "a"), filepath.Join(base, "a-real"))
+				mustSymlink(t, filepath.Join(base, "a-real"), filepath.Join(base, "a"))
+			},
+		},
+		{
+			name: "directory replaced by a magic link",
+			swap: func(t *testing.T, base string) {
+				mustRename(t,
+					filepath.Join(base, "a", "work"), filepath.Join(base, "a", "work-real"))
+				mustSymlink(t, "/proc/self/cwd", filepath.Join(base, "a", "work"))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(base, "a", "work")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(dir)
+			saved, err := captureCommandJailWorkingDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.swap(t, base)
+			// A plain chdir lands on the same inode, which is the bug.
+			var st syscall.Stat_t
+			if err := syscall.Stat(saved.path, &st); err != nil ||
+				st.Ino != saved.ino {
+				t.Fatalf("test setup: swapped path does not lead to the same inode: %v", err)
+			}
+			if err := restoreCommandJailWorkingDir(saved); err == nil {
+				t.Fatal("swapped symlink was followed")
+			}
+			root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(root)
+			fd, err := openDirectoryByComponents(root, saved.path[1:])
+			if err == nil {
+				_ = unix.Close(fd)
+				t.Fatal("component walk followed the swapped symlink")
+			}
+		})
+	}
+	// The component walk opens an ordinary directory.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(root)
+	fd, err := openDirectoryByComponents(root, base[1:])
+	if err != nil {
+		t.Fatalf("component walk of a plain directory: %v", err)
+	}
+	_ = unix.Close(fd)
+}
+
+// TestRestoreCommandJailWorkingDirFallbackWhenOpenat2IsRefused covers
+// kernels without openat2 and container seccomp profiles that answer it
+// with EPERM. The component walk takes over and still refuses symlinks.
+func TestRestoreCommandJailWorkingDirFallbackWhenOpenat2IsRefused(t *testing.T) {
+	for _, refusal := range []unix.Errno{unix.EPERM, unix.ENOSYS} {
+		t.Run(refusal.Error(), func(t *testing.T) {
+			calls := 0
+			old := openat2
+			openat2 = func(int, string, *unix.OpenHow) (int, error) {
+				calls++
+				return -1, refusal
+			}
+			t.Cleanup(func() { openat2 = old })
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(base, "a", "work")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(dir)
+			saved, err := captureCommandJailWorkingDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreCommandJailWorkingDir(saved); err != nil {
+				t.Fatalf("plain directory refused by the fallback: %v", err)
+			}
+			mustRename(t, filepath.Join(base, "a"), filepath.Join(base, "a-real"))
+			mustSymlink(t, filepath.Join(base, "a-real"), filepath.Join(base, "a"))
+			if err := restoreCommandJailWorkingDir(saved); err == nil {
+				t.Fatal("fallback followed a swapped symlink")
+			}
+			if calls != 2 {
+				t.Fatalf("openat2 calls = %d, want 2", calls)
+			}
+		})
+	}
+}
+
+func mustRename(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
 	}
 }
 
