@@ -87,10 +87,17 @@ func newCommandTimeoutExtender(
 	if allowance := commandApprovalAllowanceFrom(parent); allowance != nil {
 		allowance.attach(extender, now)
 	}
-	if timeout > 0 {
-		extender.timer = time.AfterFunc(time.Until(extender.deadline), extender.expire)
+	// Approval waits before the timer existed may already have used up the
+	// deadline. Expire now, so the command cannot start before a timer
+	// callback would run.
+	if timeout > 0 && !now.Before(extender.deadline) {
+		extender.expireLocked(now)
+	} else {
+		if timeout > 0 {
+			extender.timer = time.AfterFunc(time.Until(extender.deadline), extender.expire)
+		}
+		extender.parentStop = context.AfterFunc(parent, extender.cancelFromParent)
 	}
-	extender.parentStop = context.AfterFunc(parent, extender.cancelFromParent)
 	extender.mu.Unlock()
 	return context.WithValue(baseCtx, commandTimeoutControllerKey{}, extender), extender
 }

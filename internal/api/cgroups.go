@@ -343,6 +343,7 @@ func applyCgroupV2WithProxyEndpoints(
 	var allowCgid uint64
 	var refreshCancel context.CancelFunc
 	var helperCleanup func() error
+	var helperCleanupDeferred *nethelperCleanupDeferredError
 	var attachmentEvidence map[string]any
 	cleanupEBPFResources := func() error {
 		var cleanupErr error
@@ -358,7 +359,12 @@ func applyCgroupV2WithProxyEndpoints(
 		}
 		if helperCleanup != nil {
 			if err := helperCleanup(); err != nil {
-				cleanupErr = errors.Join(cleanupErr, err)
+				var deferred *nethelperCleanupDeferredError
+				if errors.As(err, &deferred) {
+					helperCleanupDeferred = deferred
+				} else {
+					cleanupErr = errors.Join(cleanupErr, err)
+				}
 			}
 			helperCleanup = nil
 		}
@@ -440,7 +446,11 @@ func applyCgroupV2WithProxyEndpoints(
 			// resources and the command cgroup have been cleaned. Emitting this
 			// earlier can falsely attest successful teardown before a helper
 			// cleanup failure is known.
-			app.recordNetworkAttachmentEnded(sessionID, cmdID)
+			if helperCleanupDeferred != nil {
+				app.recordNetworkCleanupDeferred(sessionID, cmdID, helperCleanupDeferred)
+			} else {
+				app.recordNetworkAttachmentEnded(sessionID, cmdID)
+			}
 		}
 		return errors.Join(kernelErr, cgroupErr)
 	}
@@ -1034,7 +1044,7 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 		ProtocolVersion:          nethelper.CurrentProtocolVersion,
 		RequestID:                cmdID,
 		SessionID:                sessionID,
-		HelperInstanceCredential: nethelperInstanceCredential(app),
+		HelperInstanceCredential: strings.TrimSpace(binding.Credential),
 		SupervisorPID:            os.Getpid(),
 		SupervisorCgroupPath:     supervisorCgroup,
 		CgroupPath:               cgroupPath,
@@ -1244,6 +1254,8 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 		proxyRequired,
 		regResp.PinPath != "",
 		pinReloaded,
+		binding.Generation,
+		binding.LeaseID,
 	)
 
 	ev := types.Event{
@@ -1257,10 +1269,65 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 	_ = emit.AppendEvent(ctx, ev)
 	emit.Publish(ev)
 
+	pinned := regResp.PinPath != ""
 	cleanup := func() error {
-		return cleanupRegistration(nethelper.CleanupReasonSessionEnded)
+		// The client is the setup-time one, so a command that outlives a
+		// rebind still cleans up on the helper that registered it.
+		err := cleanupRegistration(nethelper.CleanupReasonSessionEnded)
+		if err == nil {
+			return nil
+		}
+		if deferred := app.deferNethelperCleanup(binding, pinned, err); deferred != nil {
+			return deferred
+		}
+		return err
 	}
 	return cleanup, nil
+}
+
+// nethelperCleanupDeferredError reports a command registration whose helper
+// was retired by a rebind and is gone. Its pinned kernel gate persists and
+// keeps the command cgroup fail-closed. The gone helper cannot remove the
+// pins; each lease has its own pin root, which only the stale-lease reaper of
+// a later helper bootstrap removes once the command cgroup is gone. The
+// cleanup is therefore deferred rather than failed.
+type nethelperCleanupDeferredError struct {
+	cause      error
+	generation uint64
+	leaseID    string
+}
+
+func (e *nethelperCleanupDeferredError) Error() string {
+	return "nethelper cleanup of a retired, gone helper deferred to the next helper " +
+		"bootstrap's stale-lease pin reaper: " +
+		e.cause.Error()
+}
+
+func (e *nethelperCleanupDeferredError) Unwrap() error { return e.cause }
+
+// deferNethelperCleanup returns a deferral when the cleanup RPC to a retired
+// helper failed because the helper is gone (connection refused or no socket)
+// and the registration is pinned. Any other cleanup error stays a failure.
+func (a *App) deferNethelperCleanup(
+	binding nethelperBinding,
+	pinned bool,
+	cleanupErr error,
+) *nethelperCleanupDeferredError {
+	if a == nil || a.nethelperBinding == nil || !pinned || cleanupErr == nil {
+		return nil
+	}
+	retired, ok := a.nethelperBinding.retiredBinding(binding.Generation, binding.LeaseID)
+	if !ok || !nethelperBindingPinsReapable(retired) {
+		return nil
+	}
+	if !nethelperGone(cleanupErr) {
+		return nil
+	}
+	return &nethelperCleanupDeferredError{
+		cause:      cleanupErr,
+		generation: retired.Generation,
+		leaseID:    retired.LeaseID,
+	}
 }
 
 func helperPolicyEntries(
@@ -1550,10 +1617,6 @@ func warningsContain(warnings []string, fragment string) bool {
 		}
 	}
 	return false
-}
-
-func nethelperInstanceCredential(app *App) string {
-	return strings.TrimSpace(app.nethelperBindingSnapshot().Credential)
 }
 
 func sanitizeCgroupTag(s string) string {

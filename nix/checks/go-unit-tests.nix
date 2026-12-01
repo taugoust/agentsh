@@ -85,6 +85,7 @@ in
   pi-file-tool-tests.script = ./pi-file-tool-tests.sh;
   file-monitor-target-tests.script = ./file-monitor-target-tests.sh;
   file-monitor-benchmarks.script = ./file-monitor-benchmarks.sh;
+  exclusive-ops-background-tests.script = ./exclusive-ops-background-tests.sh;
   adoption-approval-tests.script = ./adoption-approval-tests.sh;
   read-file-tool-tests.script = ./read-file-tool-tests.sh;
 }
