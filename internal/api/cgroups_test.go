@@ -57,7 +57,7 @@ func TestCgroupHookActivatesForEBPFOnlyConfig(t *testing.T) {
 	cfg.Sandbox.Network.EBPF.Enabled = true
 
 	app := &App{cfg: cfg}
-	if hook := app.cgroupHook("sess", "cmd", policy.Limits{}); hook == nil {
+	if hook := app.cgroupHook("sess", "cmd", policy.Limits{}, nil); hook == nil {
 		t.Fatal("expected cgroup hook when eBPF is enabled without cgroup resource limits")
 	}
 }
@@ -65,7 +65,7 @@ func TestCgroupHookActivatesForEBPFOnlyConfig(t *testing.T) {
 func TestCgroupHookNilWhenNoCgroupConsumers(t *testing.T) {
 	cfg := &config.Config{}
 	app := &App{cfg: cfg}
-	if hook := app.cgroupHook("sess", "cmd", policy.Limits{}); hook != nil {
+	if hook := app.cgroupHook("sess", "cmd", policy.Limits{}, nil); hook != nil {
 		t.Fatal("expected nil hook when cgroups and eBPF are disabled")
 	}
 }

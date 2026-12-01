@@ -91,7 +91,7 @@ func ExchangeDetachedControl(
 			Body:       string(data),
 		}
 	}
-	decoder := json.NewDecoder(io.LimitReader(httpResponse.Body, 1<<20))
+	decoder := json.NewDecoder(io.LimitReader(httpResponse.Body, detachedtransport.MaxMessageBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&response); err != nil {
 		return detachedtransport.ExchangeResponse{}, fmt.Errorf(

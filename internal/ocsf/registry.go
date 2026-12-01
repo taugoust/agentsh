@@ -148,6 +148,9 @@ var pendingTypes = map[string]struct{}{
 	"session_destroyed":                  {},
 	"session_expired":                    {},
 	"session_updated":                    {},
+
+	// A retired nethelper's command cleanup handed to its orphan reaper.
+	"network_enforcement_cleanup_deferred": {},
 }
 
 // register installs a Mapping in the registry and removes the type

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agentsh/agentsh/internal/approvals"
 )
@@ -19,6 +20,63 @@ const (
 	Version            = 2
 	ControlTokenHeader = "X-AgentSH-Detached-Control-Token"
 )
+
+// Byte bounds of the exchange. Every message must fit in MaxMessageBytes,
+// which both ends read at most. A record larger than MaxRecordBytes is refused
+// when it is created, so one record always fits in an exchange and the cursor
+// can always advance.
+const (
+	MaxMessageBytes = 1 << 20
+	MaxRecordBytes  = 128 << 10
+	// ResponseBudgetBytes bounds the records and pending snapshot of one
+	// response and leaves room for the envelope.
+	ResponseBudgetBytes = 896 << 10
+	// PendingBudgetBytes bounds the pending snapshot. The rest of the response
+	// budget, always at least MaxRecordBytes, carries records.
+	PendingBudgetBytes = 448 << 10
+	// RequestRecordsBudgetBytes bounds the resolution records of one request.
+	RequestRecordsBudgetBytes = 768 << 10
+	// MaxReasonBytes bounds a resolution reason; longer reasons are cut.
+	MaxReasonBytes = 4096
+)
+
+// EncodedSize returns the size of v as sent on the wire (HTML-escaped JSON).
+func EncodedSize(v any) int {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return MaxMessageBytes + 1
+	}
+	return len(encoded)
+}
+
+// BudgetRecords returns the longest prefix of records whose encoded size fits
+// in budget. The first record is always kept so the stream makes progress.
+func BudgetRecords(records []Record, budget int) []Record {
+	total := 0
+	for index, record := range records {
+		total += EncodedSize(record) + 1
+		if index > 0 && total > budget {
+			return records[:index]
+		}
+	}
+	return records
+}
+
+// BudgetPending keeps the pending requests, in order, whose encoded sizes fit
+// in budget together. It returns the kept requests and their encoded size.
+func BudgetPending(pending []approvals.Request, budget int) ([]approvals.Request, int) {
+	out := make([]approvals.Request, 0, len(pending))
+	total := 0
+	for _, request := range pending {
+		size := EncodedSize(request) + 1
+		if total+size > budget {
+			continue
+		}
+		total += size
+		out = append(out, request)
+	}
+	return out, total
+}
 
 type Kind string
 
@@ -78,6 +136,14 @@ func NewApprovalResolution(
 	approvalID string,
 	resolution approvals.Resolution,
 ) (Record, error) {
+	if len(resolution.Reason) > MaxReasonBytes {
+		// A long reason must not make the resolution undeliverable.
+		cut := MaxReasonBytes - len("...")
+		for cut > 0 && !utf8.RuneStart(resolution.Reason[cut]) {
+			cut--
+		}
+		resolution.Reason = resolution.Reason[:cut] + "..."
+	}
 	record := Record{
 		Version:    Version,
 		ID:         approvalID,
@@ -106,6 +172,13 @@ func (r *Record) seal() error {
 	}
 	sum := sha256.Sum256(encoded)
 	r.Digest = "sha256:" + hex.EncodeToString(sum[:])
+	if size := EncodedSize(r); size > MaxRecordBytes {
+		return fmt.Errorf(
+			"detached transport record is %d bytes, more than the %d byte limit",
+			size,
+			MaxRecordBytes,
+		)
+	}
 	return nil
 }
 

@@ -6,11 +6,13 @@ package netmonitor
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -197,7 +199,26 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 		OriginalPort:     fmt.Sprintf("%d", dstPort),
 		Redirect:         redirectResult,
 	})
-	up, err := net.DialTimeout(dialTarget.Network, dialTarget.Address, 20*time.Second)
+	up, err := t.dialUpstream(dialTarget.Network, dialTarget.Address)
+	if errors.Is(err, ErrSupervisorListenerTarget) {
+		denied := dec
+		denied.EffectiveDecision = types.DecisionDeny
+		denied.Rule = supervisorListenerRule
+		denied.Message = ErrSupervisorListenerTarget.Error()
+		eventFields["proxy_error"] = err.Error()
+		deniedEv := t.netEvent(
+			"net_connect",
+			commandID,
+			domain,
+			remote,
+			dstPort,
+			denied,
+			eventFields,
+		)
+		_ = t.emit.AppendEvent(context.Background(), deniedEv)
+		t.emit.Publish(deniedEv)
+		return nil
+	}
 	if err != nil {
 		return nil
 	}
@@ -230,6 +251,18 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 	_ = t.emit.AppendEvent(context.Background(), closeEv)
 	t.emit.Publish(closeEv)
 	return nil
+}
+
+// dialUpstream connects to the original or redirected destination. Like the
+// explicit proxy, it refuses listeners owned by the supervisor process.
+func (t *TransparentTCP) dialUpstream(network, address string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout: 20 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			return refuseSupervisorListenerDialFor(t.sess, network, address, c)
+		},
+	}
+	return dialer.Dial(network, address)
 }
 
 func (t *TransparentTCP) policyDecision(domain string, ip net.IP, port int) policy.Decision {
