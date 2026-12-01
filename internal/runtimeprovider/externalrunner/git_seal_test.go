@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"reflect"
@@ -88,9 +89,11 @@ func TestSealGitDraftPersistsExactResultAndIsIdempotent(t *testing.T) {
 	) error {
 		return nil
 	}
+	previousRecordWrite := writeGitSealResultRecord
 	defer func() {
 		newGitSealControl = previousControl
 		verifyGitSealMultiResult = previousVerify
+		writeGitSealResultRecord = previousRecordWrite
 	}()
 
 	// The delivery copy is guest-visible and therefore untrusted. Corrupting it
@@ -104,6 +107,74 @@ func TestSealGitDraftPersistsExactResultAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	store, err := artifact.NewStore(
+		stateDir,
+		request.SessionID,
+		guestcontrol.MaxArtifactTransferBytes,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyGitSealMultiResult = func(
+		context.Context, *os.File, *os.File, guestcontrol.ArtifactTransfer,
+	) error {
+		return errors.New("injected post-store verification failure")
+	}
+	if _, err := SealGitDraft(context.Background(), request.SessionID, stateDir); err == nil {
+		t.Fatal("post-store verification failure was not reported")
+	}
+	verifyGitSealMultiResult = func(
+		context.Context, *os.File, *os.File, guestcontrol.ArtifactTransfer,
+	) error {
+		return nil
+	}
+	artifacts, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, descriptor := range artifacts {
+		if descriptor.Kind == artifact.KindGitResultBundle {
+			t.Fatal("post-store verification failure left an orphan result")
+		}
+	}
+	writeGitSealResultRecord = func(string, HostMonitorRequest, GitResultRecord) error {
+		return errors.New("injected pre-publication failure")
+	}
+	if _, err := SealGitDraft(context.Background(), request.SessionID, stateDir); err == nil {
+		t.Fatal("result-record publication failure was not reported")
+	}
+	artifacts, err = store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, descriptor := range artifacts {
+		if descriptor.Kind == artifact.KindGitResultBundle {
+			t.Fatal("unpublished result artifact was not cleaned up")
+		}
+	}
+	writeGitSealResultRecord = func(
+		stateDir string, request HostMonitorRequest, record GitResultRecord,
+	) error {
+		if err := previousRecordWrite(stateDir, request, record); err != nil {
+			return err
+		}
+		return errors.New("injected error after record publication")
+	}
+	if _, err := SealGitDraft(context.Background(), request.SessionID, stateDir); err == nil {
+		t.Fatal("ambiguous record publication failure was not reported")
+	}
+	published, err := ReadGitResultRecord(stateDir, request)
+	if err != nil {
+		t.Fatalf("valid published result was lost after ambiguous error: %v", err)
+	}
+	publishedFile, _, err := store.Open(
+		context.Background(), published.ResultArtifact.ArtifactID, artifact.KindGitResultBundle,
+	)
+	if err != nil {
+		t.Fatalf("published result artifact was deleted: %v", err)
+	}
+	_ = publishedFile.Close()
+	writeGitSealResultRecord = previousRecordWrite
 	first, err := SealGitDraft(context.Background(), request.SessionID, stateDir)
 	if err != nil {
 		t.Fatal(err)
@@ -120,10 +191,10 @@ func TestSealGitDraftPersistsExactResultAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(second, first) || control.calls != 1 {
+	if !reflect.DeepEqual(second, first) || control.calls != 3 {
 		t.Fatalf("idempotent seal = %+v calls=%d", second, control.calls)
 	}
-	store, err := artifact.NewStore(
+	store, err = artifact.NewStore(
 		stateDir,
 		request.SessionID,
 		guestcontrol.MaxArtifactTransferBytes,

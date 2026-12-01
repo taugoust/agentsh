@@ -2,6 +2,7 @@ package guestcontrol
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -41,6 +42,91 @@ type RepositoryArtifactIdentity struct {
 	ResultSHA256   string `json:"result_sha256"`
 	ResultSize     int64  `json:"result_size"`
 	Changed        bool   `json:"changed"`
+}
+
+func (identity *RepositoryArtifactIdentity) UnmarshalJSON(data []byte) error {
+	if err := rejectArtifactDuplicateJSONKeys(data); err != nil {
+		return err
+	}
+	type fields struct {
+		Name           *string `json:"name"`
+		BaselineCommit *string `json:"baseline_commit"`
+		AssignedBranch *string `json:"assigned_branch"`
+		ResultCommit   *string `json:"result_commit"`
+		ResultSHA256   *string `json:"result_sha256"`
+		ResultSize     *int64  `json:"result_size"`
+		Changed        *bool   `json:"changed"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var decoded fields
+	if err := decoder.Decode(&decoded); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return fmt.Errorf("Git Draft repository artifact identity is malformed")
+	}
+	if decoded.Name == nil || decoded.BaselineCommit == nil ||
+		decoded.AssignedBranch == nil || decoded.ResultCommit == nil ||
+		decoded.ResultSHA256 == nil || decoded.ResultSize == nil || decoded.Changed == nil {
+		return fmt.Errorf("Git Draft repository artifact identity omits required fields")
+	}
+	*identity = RepositoryArtifactIdentity{
+		Name: *decoded.Name, BaselineCommit: *decoded.BaselineCommit,
+		AssignedBranch: *decoded.AssignedBranch, ResultCommit: *decoded.ResultCommit,
+		ResultSHA256: *decoded.ResultSHA256, ResultSize: *decoded.ResultSize,
+		Changed: *decoded.Changed,
+	}
+	return nil
+}
+
+func rejectArtifactDuplicateJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := scanArtifactJSONValue(decoder); err != nil {
+		return fmt.Errorf("Git Draft artifact identity JSON is invalid: %w", err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("Git Draft artifact identity has trailing JSON")
+	}
+	return nil
+}
+
+func scanArtifactJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		seen := make(map[string]bool)
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok || seen[key] {
+				return fmt.Errorf("Git Draft artifact identity has duplicate keys")
+			}
+			seen[key] = true
+			if err := scanArtifactJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := scanArtifactJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	default:
+		return fmt.Errorf("Git Draft artifact identity JSON delimiter is invalid")
+	}
 }
 
 func (a ArtifactTransfer) Validate() error {

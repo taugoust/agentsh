@@ -6,7 +6,11 @@ import (
 )
 
 func TestDecodeInputEnvelopeRejectsDuplicateKeysAndInvalidMapping(t *testing.T) {
-	valid := `{"schema_version":2,"repositories":[{"name":"api","repository":"/repos/api","branch":"develop","baseline_commit":"1111111111111111111111111111111111111111","bundle_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bundle_size":12}]}`
+	valid := `{"schema_version":2,"repositories":[{"name":"api",` +
+		`"repository":"/repos/api","branch":"develop",` +
+		`"baseline_commit":"1111111111111111111111111111111111111111",` +
+		`"bundle_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+		`"bundle_size":12}]}`
 	tests := []struct {
 		name string
 		json string
@@ -33,6 +37,38 @@ func TestDecodeInputEnvelopeRejectsDuplicateKeysAndInvalidMapping(t *testing.T) 
 		t.Run(test.name, func(t *testing.T) {
 			if _, err := DecodeInputEnvelope(strings.NewReader(test.json)); err == nil {
 				t.Fatal("invalid envelope accepted")
+			}
+		})
+	}
+}
+
+func TestDecodeResultEnvelopeRequiresExplicitTypedUnchangedFields(t *testing.T) {
+	valid := `{"schema_version":2,"repositories":[{"name":"api",` +
+		`"baseline_commit":"1111111111111111111111111111111111111111",` +
+		`"assigned_branch":"main",` +
+		`"result_commit":"1111111111111111111111111111111111111111",` +
+		`"result_sha256":"","result_size":0,"changed":false}]}`
+	if _, err := DecodeResultEnvelope(strings.NewReader(valid)); err != nil {
+		t.Fatalf("valid unchanged result rejected: %v", err)
+	}
+	tests := []struct {
+		name string
+		json string
+	}{
+		{"missing changed", strings.Replace(valid, `,"changed":false`, "", 1)},
+		{"null changed", strings.Replace(valid, `"changed":false`, `"changed":null`, 1)},
+		{"missing result sha", strings.Replace(valid, `,"result_sha256":""`, "", 1)},
+		{
+			"null result sha",
+			strings.Replace(valid, `"result_sha256":""`, `"result_sha256":null`, 1),
+		},
+		{"missing result size", strings.Replace(valid, `,"result_size":0`, "", 1)},
+		{"null result size", strings.Replace(valid, `"result_size":0`, `"result_size":null`, 1)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := DecodeResultEnvelope(strings.NewReader(test.json)); err == nil {
+				t.Fatal("result manifest with missing or null field was accepted")
 			}
 		})
 	}

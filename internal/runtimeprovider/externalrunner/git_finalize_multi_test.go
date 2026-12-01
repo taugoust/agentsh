@@ -67,6 +67,19 @@ func TestFinalizeGitDraftRepositorySupportsPartialMixedIntents(t *testing.T) {
 
 func TestFinalizeGitDraftNoSelectorAppliesOnlyRemainingRepositories(t *testing.T) {
 	stateDir, request := prepareMultiGitFinalizeFixture(t, false)
+	store, err := artifact.NewStore(
+		stateDir,
+		request.SessionID,
+		guestcontrol.MaxArtifactTransferBytes,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(
+		context.Background(), artifact.KindGitResultBundle, strings.NewReader("orphan result"),
+	); err != nil {
+		t.Fatal(err)
+	}
 	previousDelete := deleteGitDraftVolume
 	deleteGitDraftVolume = func(context.Context, WorkspaceVolumeRequest, string) error { return nil }
 	defer func() { deleteGitDraftVolume = previousDelete }()
@@ -79,13 +92,20 @@ func TestFinalizeGitDraftNoSelectorAppliesOnlyRemainingRepositories(t *testing.T
 		context.Background(), request.SessionID, stateDir, "", "discarded",
 	)
 	if err != nil || !terminal.Complete || terminal.Repositories[0].Intent != "discarded" ||
-		terminal.Repositories[1].Intent != "discarded" {
+		terminal.Repositories[1].Intent != "discarded" || !terminal.ArtifactsDeleted {
 		t.Fatalf("all remaining finalization = %+v, %v", terminal, err)
+	}
+	remaining, err := store.List()
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("discard left orphaned session artifacts: %+v, %v", remaining, err)
 	}
 }
 
 func TestFinalizeGitDraftRetriesAfterArtifactDeletionAndJournalFailure(t *testing.T) {
-	for _, failurePoint := range []string{"result-delete", "input-delete", "artifact-journal", "volume-journal"} {
+	failurePoints := []string{
+		"result-delete", "input-delete", "artifact-journal", "volume-journal",
+	}
+	for _, failurePoint := range failurePoints {
 		t.Run(failurePoint, func(t *testing.T) {
 			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 			previousVolumeDelete := deleteGitDraftVolume

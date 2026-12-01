@@ -25,6 +25,16 @@ var newGitSealControl = func(manifest guestcontrol.Manifest) (gitSealControl, er
 	return guestcontrol.NewVSockClient(manifest)
 }
 
+var putGitSealResultArtifact = func(
+	ctx context.Context,
+	store *artifact.Store,
+	reader io.Reader,
+) (artifact.Descriptor, error) {
+	return store.Put(ctx, artifact.KindGitResultBundle, reader)
+}
+
+var writeGitSealResultRecord = WriteGitResultRecord
+
 var verifyGitSealMultiResult = func(
 	ctx context.Context,
 	input, result *os.File,
@@ -134,9 +144,39 @@ func ExportGitDraftRepositoryResult(
 	return report, err
 }
 
-func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRecord, error) {
-	var result GitResultRecord
-	err := runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
+func SealGitDraft(
+	ctx context.Context,
+	sessionID, stateDir string,
+) (result GitResultRecord, resultErr error) {
+	var request HostMonitorRequest
+	var resultStore *artifact.Store
+	var resultDescriptor artifact.Descriptor
+	var resultArtifactOwned bool
+	defer func() {
+		if !resultArtifactOwned || resultStore == nil {
+			return
+		}
+		retained, recordErr := ReadGitResultRecord(stateDir, request)
+		if recordErr == nil && retained.ResultArtifact == resultDescriptor {
+			return
+		}
+		if recordErr != nil && !errors.Is(recordErr, os.ErrNotExist) {
+			resultErr = errors.Join(
+				resultErr,
+				fmt.Errorf(
+					"Git result publication state is ambiguous; retained artifact %s: %w",
+					resultDescriptor.ArtifactID,
+					recordErr,
+				),
+			)
+			return
+		}
+		resultErr = errors.Join(
+			resultErr,
+			resultStore.Delete(resultDescriptor.ArtifactID, artifact.KindGitResultBundle),
+		)
+	}()
+	resultErr = runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
 			return err
@@ -150,7 +190,7 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 				(!manifest.CleanupComplete || manifest.CleanupPending)) {
 			return fmt.Errorf("external Git Draft runtime is not reviewable")
 		}
-		request, err := ReadHostMonitorRequest(stateDir)
+		request, err = ReadHostMonitorRequest(stateDir)
 		if err != nil {
 			return err
 		}
@@ -163,6 +203,7 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 		if err != nil {
 			return err
 		}
+		resultStore = store
 		if existing, readErr := ReadGitResultRecord(stateDir, request); readErr == nil {
 			if manifest.State == runtimeprovider.StateStopped {
 				status, statusErr := ReadHostMonitorStatus(stateDir)
@@ -244,7 +285,11 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 			_ = writer.CloseWithError(exportErr)
 			exported <- exportResult{transfer: transfer, err: exportErr}
 		}()
-		descriptor, putErr := store.Put(ctx, artifact.KindGitResultBundle, reader)
+		descriptor, putErr := putGitSealResultArtifact(ctx, store, reader)
+		if descriptor.ArtifactID != "" {
+			resultDescriptor = descriptor
+			resultArtifactOwned = true
+		}
 		_ = reader.CloseWithError(putErr)
 		export := <-exported
 		if err := errors.Join(putErr, export.err); err != nil {
@@ -308,10 +353,11 @@ func SealGitDraft(ctx context.Context, sessionID, stateDir string) (GitResultRec
 			Repositories:    repositoryResults,
 			CreatedAt:       time.Now().UTC(),
 		}
-		if err := WriteGitResultRecord(stateDir, request, result); err != nil {
+		if err := writeGitSealResultRecord(stateDir, request, result); err != nil {
 			return err
 		}
+		resultArtifactOwned = false
 		return nil
 	})
-	return result, err
+	return result, resultErr
 }

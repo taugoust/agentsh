@@ -2,6 +2,7 @@ package gitdraft
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -48,6 +49,37 @@ type RepositoryResult struct {
 type ResultEnvelope struct {
 	SchemaVersion int                `json:"schema_version"`
 	Repositories  []RepositoryResult `json:"repositories"`
+}
+
+func (result *RepositoryResult) UnmarshalJSON(data []byte) error {
+	if err := rejectDuplicateJSONKeys(data); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	expected := []string{
+		"name", "baseline_commit", "assigned_branch", "result_commit",
+		"result_sha256", "result_size", "changed",
+	}
+	if len(fields) != len(expected) {
+		return fmt.Errorf("Git Draft result entry omits or adds fields")
+	}
+	values := []any{
+		&result.Name, &result.BaselineCommit, &result.AssignedBranch,
+		&result.ResultCommit, &result.ResultSHA256, &result.ResultSize, &result.Changed,
+	}
+	for index, name := range expected {
+		raw, exists := fields[name]
+		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return fmt.Errorf("Git Draft result entry field %q is required", name)
+		}
+		if err := json.Unmarshal(raw, values[index]); err != nil {
+			return fmt.Errorf("Git Draft result entry field %q has the wrong type", name)
+		}
+	}
+	return nil
 }
 
 func ValidRepositoryResult(result RepositoryResult) bool {

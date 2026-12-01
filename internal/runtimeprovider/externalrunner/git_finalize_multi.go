@@ -198,20 +198,7 @@ func FinalizeGitDraftRepositoryStorage(
 			}
 		}
 		if !terminal.ArtifactsDeleted {
-			if resultErr == nil {
-				if err := deleteGitDraftMultiArtifact(
-					store,
-					result.ResultArtifact.ArtifactID,
-					artifact.KindGitResultBundle,
-				); err != nil {
-					return err
-				}
-			}
-			if err := deleteGitDraftMultiArtifact(
-				store,
-				request.InputArtifact.ArtifactID,
-				artifact.KindGitInputBundle,
-			); err != nil {
+			if err := deleteAllGitDraftArtifacts(store, sessionID); err != nil {
 				return err
 			}
 			terminal.ArtifactsDeleted = true
@@ -225,6 +212,37 @@ func FinalizeGitDraftRepositoryStorage(
 		return writeGitDraftMultiTerminalRecord(terminalPath, terminal, false)
 	})
 	return terminal, err
+}
+
+func deleteAllGitDraftArtifacts(store *artifact.Store, sessionID string) error {
+	artifacts, err := store.List()
+	if err != nil {
+		return err
+	}
+	for _, descriptor := range artifacts {
+		if descriptor.SessionID != sessionID {
+			return fmt.Errorf("Git Draft artifact escaped its session")
+		}
+		if descriptor.Kind != artifact.KindGitInputBundle &&
+			descriptor.Kind != artifact.KindGitResultBundle {
+			return fmt.Errorf("Git Draft artifact kind is not owned by this finalizer")
+		}
+		if err := deleteGitDraftMultiArtifact(
+			store,
+			descriptor.ArtifactID,
+			descriptor.Kind,
+		); err != nil {
+			return err
+		}
+	}
+	remaining, err := store.List()
+	if err != nil {
+		return err
+	}
+	if len(remaining) != 0 {
+		return fmt.Errorf("Git Draft artifacts remain after cleanup")
+	}
+	return nil
 }
 
 func validTerminalMapping(record GitTerminalRecord) bool {
