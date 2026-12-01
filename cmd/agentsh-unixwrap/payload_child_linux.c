@@ -233,6 +233,25 @@ static void payload_child(const struct agentsh_payload_spec *spec) {
     }
     (void)syscall(SYS_close, spec->sync_child_fd);
 
+    // The fork inherited the parent's signal relay handler, which ignores
+    // signals in any process but the parent. Restore the default for the
+    // relayed signals so one pending now acts as it would right after exec.
+    // Ignored signals stay ignored, as they would across exec.
+    static const int relayed[] = {
+        SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
+    };
+    for (size_t i = 0; i < sizeof(relayed) / sizeof(relayed[0]); i++) {
+        struct sigaction current;
+        if (sigaction(relayed[i], NULL, &current) == 0 &&
+            ((current.sa_flags & SA_SIGINFO) != 0 || current.sa_handler != SIG_IGN)) {
+            struct sigaction reset;
+            memset(&reset, 0, sizeof(reset));
+            reset.sa_handler = SIG_DFL;
+            sigemptyset(&reset.sa_mask);
+            (void)sigaction(relayed[i], &reset, NULL);
+        }
+    }
+
     sigemptyset(&blocked);
     sigaddset(&blocked, SIGURG);
     (void)sigprocmask(SIG_SETMASK, &blocked, NULL);
