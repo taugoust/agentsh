@@ -3,6 +3,8 @@ package api
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,7 +40,14 @@ var (
 	commandJailRunUserDir = filepath.Join(string(filepath.Separator), "run", "user")
 	// commandJailRuntimeDirEnv reads the supervisor's XDG_RUNTIME_DIR.
 	commandJailRuntimeDirEnv = func() string { return os.Getenv("XDG_RUNTIME_DIR") }
+	// commandJailShmDir is the POSIX shared memory directory every process
+	// of the user can write.
+	commandJailShmDir = filepath.Join(string(filepath.Separator), "dev", "shm")
 )
+
+// commandJailTmpfsSize bounds a per-command /tmp or /dev/shm like a default
+// tmpfs. Its pages count against the command's memory cgroup.
+const commandJailTmpfsSize = "50%"
 
 // existingJailDirectory returns path with symlinks resolved when it names a
 // directory, and "" otherwise.
@@ -74,31 +83,41 @@ func sessionPrivateTmp(s *session.Session) (string, []string) {
 	return existingJailDirectory(tmp), targets
 }
 
-// commandJailPrivateDirectories gives a strict jail its own /tmp, /var/tmp
-// and /run/user. /tmp and /var/tmp are the session's temporary directory, so
-// files persist from one command to the next and the agentsh file tools see
-// them (see privateTmpToolPath). /run/user is an empty read-only tmpfs and
-// the jail's own XDG_RUNTIME_DIR an empty writable one, so the systemd user
-// manager, the user bus, tmux servers and ssh control sockets are gone, not
-// merely denied by the racy unix socket policy. The sockets the session
-// policy lets a command connect to are bound back at their paths, and so
-// are the paths its file rules name for reading and this session's
-// directories that lie below a replaced directory.
+// commandJailPrivateDirectories gives a strict jail its own /tmp, /var/tmp,
+// /dev/shm and /run/user. /tmp and /var/tmp are the session's temporary
+// directory, so files persist from one command to the next and the agentsh
+// file tools see them (see privateTmpToolPath). /dev/shm is an empty tmpfs
+// per command. /run/user is an empty read-only tmpfs and the jail's own
+// XDG_RUNTIME_DIR an empty writable one, so the systemd user manager, the
+// user bus, tmux servers and ssh control sockets are gone, not merely
+// denied by the racy unix socket policy. The sockets the session policy
+// lets a command connect to are bound back at their paths, and so are the
+// paths its file rules let a command read and this session's directories
+// that lie below a replaced directory. A session that works in one of the
+// replaced directories itself cannot get a strict jail: binding it back
+// would expose the shared directory, so this fails closed.
 func (a *App) commandJailPrivateDirectories(
 	jail *commandJailConfig,
 	s *session.Session,
 	detachedStateDir string,
-) []commandJailPrivateDirectory {
+) ([]commandJailPrivateDirectory, error) {
 	if jail == nil {
-		return nil
+		return nil, nil
 	}
 	source, tmpTargets := sessionPrivateTmp(s)
 	var dirs []commandJailPrivateDirectory
 	for _, target := range tmpTargets {
+		dir := commandJailPrivateDirectory{Path: target, Source: source}
+		if source == "" {
+			// Without a session directory each command gets a fresh /tmp
+			// sized like a default tmpfs.
+			dir.Writable, dir.Mode, dir.Size = true, "1777", commandJailTmpfsSize
+		}
+		dirs = append(dirs, dir)
+	}
+	if shm := existingJailDirectory(commandJailShmDir); shm != "" {
 		dirs = append(dirs, commandJailPrivateDirectory{
-			Path:     target,
-			Source:   source,
-			Writable: source == "",
+			Path: shm, Writable: true, Mode: "1777", Size: commandJailTmpfsSize,
 		})
 	}
 	if runUser := existingJailDirectory(commandJailRunUserDir); runUser != "" {
@@ -121,25 +140,21 @@ func (a *App) commandJailPrivateDirectories(
 		cfgPreserve = commandJailStatePreserve(
 			a.cfg, s, strings.TrimSpace(detachedStateDir) != "")
 	}
-	// A private directory cannot replace a directory the session works in,
-	// or one inside it. A directory the session works in below a private
-	// directory is bound back instead.
-	kept := dirs[:0]
+	// A directory the session works in below a replaced directory is bound
+	// back. A replaced directory inside one stays replaced. A session that
+	// works in a replaced directory itself is refused.
 	for _, dir := range dirs {
-		conflict := false
 		for _, preserved := range cfgPreserve {
-			if dir.Path == preserved || pathWithinRoot(dir.Path, preserved) {
-				conflict = true
-				break
+			if dir.Path == preserved {
+				return nil, fmt.Errorf(
+					"strict command jail refused: the session works in %s, which the "+
+						"jail replaces with a private directory; use a workspace and home "+
+						"outside %s", preserved, preserved)
 			}
 		}
-		if !conflict {
-			kept = append(kept, dir)
-		}
 	}
-	dirs = kept
 	if len(dirs) == 0 {
-		return nil
+		return nil, nil
 	}
 	targets := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
@@ -182,7 +197,7 @@ func (a *App) commandJailPrivateDirectories(
 	for index := range dirs {
 		sort.Strings(dirs[index].Preserve)
 	}
-	return dirs
+	return dirs, nil
 }
 
 func privateDirCoversExactly(dirs []commandJailPrivateDirectory, path string) bool {
@@ -358,6 +373,19 @@ func commandJailAllowedFiles(engine *policy.Engine, roots []string) []string {
 		if resolveJailPath(prefix) != prefix {
 			continue
 		}
+		// The prefix itself must be readable without approval, so an earlier
+		// deny or approve rule for it keeps it hidden.
+		decision := engine.CheckFile(prefix, "read")
+		if !policy.DecisionAllowsWithoutApproval(string(decision.PolicyDecision)) ||
+			decision.EffectiveDecision == types.DecisionDeny ||
+			decision.EffectiveDecision == types.DecisionApprove {
+			continue
+		}
+		if info.IsDir() && !directoryHoldsOnlyAllowedSockets(engine, prefix) {
+			slog.Warn("command jail: not binding back a directory that holds sockets "+
+				"the policy does not allow", "path", prefix)
+			continue
+		}
 		paths = append(paths, prefix)
 	}
 	paths = cleanUniqueAbsolutePaths(paths)
@@ -366,6 +394,43 @@ func commandJailAllowedFiles(engine *policy.Engine, roots []string) []string {
 		paths = paths[:maxCommandJailSockets]
 	}
 	return paths
+}
+
+// directoryHoldsOnlyAllowedSockets reports whether every socket below dir is
+// one the policy lets a command connect to without approval. Binding the
+// directory back would otherwise bring back sockets the socket rules keep
+// hidden. A directory too large to scan counts as holding one.
+func directoryHoldsOnlyAllowedSockets(engine *policy.Engine, dir string) bool {
+	budget := maxCommandJailSocketScan
+	allowed := true
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			allowed = false
+			return fs.SkipAll
+		}
+		budget--
+		if budget < 0 {
+			allowed = false
+			return fs.SkipAll
+		}
+		if entry.Type()&fs.ModeSocket == 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			allowed = false
+			return fs.SkipAll
+		}
+		decision := engine.CheckUnixSocketTarget(path, info, nil, "connect")
+		if !policy.DecisionAllowsWithoutApproval(string(decision.PolicyDecision)) ||
+			decision.EffectiveDecision == types.DecisionDeny ||
+			decision.EffectiveDecision == types.DecisionApprove {
+			allowed = false
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return err == nil && allowed
 }
 
 // consumeGlobParts matches the leading pattern components against names

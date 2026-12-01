@@ -662,11 +662,17 @@ func (a *App) wrapInitCore(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
-		seccompCfg.CommandJail.PrivateDirectories = a.commandJailPrivateDirectories(
+		privateDirs, privateErr := a.commandJailPrivateDirectories(
 			seccompCfg.CommandJail,
 			s,
 			a.detachedCommandJailStateDir(),
 		)
+		if privateErr != nil {
+			_ = listener.Close()
+			os.RemoveAll(notifyDir)
+			return types.WrapInitResponse{}, http.StatusServiceUnavailable, privateErr
+		}
+		seccompCfg.CommandJail.PrivateDirectories = privateDirs
 		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 

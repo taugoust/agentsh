@@ -293,11 +293,21 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
-		seccompCfg.CommandJail.PrivateDirectories = a.commandJailPrivateDirectories(
+		privateDirs, privateErr := a.commandJailPrivateDirectories(
 			seccompCfg.CommandJail,
 			s,
 			a.detachedCommandJailStateDir(),
 		)
+		if privateErr != nil {
+			_ = sp.parent.Close()
+			_ = sp.child.Close()
+			if sigSP != nil {
+				_ = sigSP.parent.Close()
+				_ = sigSP.child.Close()
+			}
+			return &wrapperSetupResult{wrappedReq: req, setupErr: privateErr}
+		}
+		seccompCfg.CommandJail.PrivateDirectories = privateDirs
 		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 	cfgJSON, marshalErr := json.Marshal(seccompCfg)

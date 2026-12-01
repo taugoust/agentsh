@@ -19,8 +19,9 @@ import (
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
-// privateJailTestRoots replaces /tmp, /var/tmp and /run/user with
-// directories below a fresh test directory and returns them.
+// privateJailTestRoots replaces /tmp, /var/tmp, /dev/shm and /run/user with
+// directories below a fresh test directory and returns them. The /dev/shm
+// stand-in is base/dev/shm.
 func privateJailTestRoots(t *testing.T) (base, tmp, varTmp, runUser, own string) {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -32,16 +33,18 @@ func privateJailTestRoots(t *testing.T) (base, tmp, varTmp, runUser, own string)
 	varTmp = filepath.Join(base, "var", "tmp")
 	runUser = filepath.Join(base, "run", "user")
 	own = filepath.Join(runUser, strconv.Itoa(os.Getuid()))
-	jailTestMkdirs(t, tmp, varTmp, own, filepath.Join(runUser, "4242"))
+	shm := filepath.Join(base, "dev", "shm")
+	jailTestMkdirs(t, tmp, varTmp, own, filepath.Join(runUser, "4242"), shm)
 
-	oldTmp, oldRunUser, oldEnv := commandJailTmpDirs, commandJailRunUserDir,
-		commandJailRuntimeDirEnv
+	oldTmp, oldRunUser, oldEnv, oldShm := commandJailTmpDirs, commandJailRunUserDir,
+		commandJailRuntimeDirEnv, commandJailShmDir
 	commandJailTmpDirs = []string{tmp, varTmp}
 	commandJailRunUserDir = runUser
 	commandJailRuntimeDirEnv = func() string { return "" }
+	commandJailShmDir = shm
 	t.Cleanup(func() {
-		commandJailTmpDirs, commandJailRunUserDir, commandJailRuntimeDirEnv =
-			oldTmp, oldRunUser, oldEnv
+		commandJailTmpDirs, commandJailRunUserDir, commandJailRuntimeDirEnv,
+			commandJailShmDir = oldTmp, oldRunUser, oldEnv, oldShm
 	})
 	return base, tmp, varTmp, runUser, own
 }
@@ -138,10 +141,14 @@ func TestJailPrivateDirs(t *testing.T) {
 	sess.SetPolicyEngine(engine)
 	app := &App{cfg: &config.Config{}}
 
-	got := app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, sess, "")
+	got, err := app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, sess, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []commandJailPrivateDirectory{
 		{Path: tmp, Source: sessionTmp, Preserve: []string{agent}},
 		{Path: varTmp, Source: sessionTmp},
+		privateJailTestShm(base),
 		{Path: runUser},
 		{Path: own, Writable: true, Preserve: []string{allowed}},
 	}
@@ -150,8 +157,17 @@ func TestJailPrivateDirs(t *testing.T) {
 	}
 }
 
+func privateJailTestShm(base string) commandJailPrivateDirectory {
+	return commandJailPrivateDirectory{
+		Path:     filepath.Join(base, "dev", "shm"),
+		Writable: true,
+		Mode:     "1777",
+		Size:     commandJailTmpfsSize,
+	}
+}
+
 func TestJailPrivateKeepsSessionDirs(t *testing.T) {
-	_, tmp, varTmp, runUser, own := privateJailTestRoots(t)
+	base, tmp, varTmp, runUser, own := privateJailTestRoots(t)
 	// The workspace lies below /tmp and the session has no temporary
 	// directory, so each jail gets an empty writable /tmp with the
 	// workspace bound back.
@@ -172,10 +188,20 @@ func TestJailPrivateKeepsSessionDirs(t *testing.T) {
 		HideDirectories: []string{filepath.Dir(masked)},
 	}
 
-	got := app.commandJailPrivateDirectories(jail, sess, "")
+	got, err := app.commandJailPrivateDirectories(jail, sess, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := func(path string, preserve ...string) commandJailPrivateDirectory {
+		return commandJailPrivateDirectory{
+			Path: path, Writable: true, Mode: "1777", Size: commandJailTmpfsSize,
+			Preserve: preserve,
+		}
+	}
 	want := []commandJailPrivateDirectory{
-		{Path: tmp, Writable: true, Preserve: []string{workspace}},
-		{Path: varTmp, Writable: true},
+		fresh(tmp, workspace),
+		fresh(varTmp),
+		privateJailTestShm(base),
 		{Path: runUser},
 		{Path: own, Writable: true},
 	}
@@ -183,14 +209,29 @@ func TestJailPrivateKeepsSessionDirs(t *testing.T) {
 		t.Fatalf("private directories =\n%+v\nwant\n%+v", got, want)
 	}
 
-	// A workspace that is a shared directory itself keeps it shared.
-	sess = &session.Session{Workspace: varTmp, WorkspaceMount: varTmp}
-	sess.SetPolicyEngine(engine)
-	got = app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, sess, "")
-	for _, dir := range got {
-		if dir.Path == varTmp {
-			t.Fatalf("workspace %s was replaced: %+v", varTmp, got)
+	// A workspace or home that is a shared directory itself refuses the
+	// jail instead of quietly sharing it.
+	for _, shared := range []*session.Session{
+		{Workspace: varTmp, WorkspaceMount: varTmp},
+		{Workspace: filepath.Join(base, "ws")},
+	} {
+		if shared.Workspace != varTmp {
+			jailTestMkdirs(t, shared.Workspace)
+			shared.SetRuntimePathsWithProcessHome("", "", tmp, "real", nil)
 		}
+		shared.SetPolicyEngine(engine)
+		got, err := app.commandJailPrivateDirectories(
+			&commandJailConfig{Required: true}, shared, "")
+		if err == nil || !strings.Contains(err.Error(), "strict command jail refused") {
+			t.Fatalf("session in a shared directory = %+v, %v", got, err)
+		}
+	}
+	// A replaced directory inside the workspace stays replaced.
+	root := &session.Session{Workspace: base, WorkspaceMount: base}
+	root.SetPolicyEngine(engine)
+	got, err = app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, root, "")
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("workspace above the shared directories = %+v, %v", got, err)
 	}
 }
 
@@ -219,12 +260,19 @@ func TestJailSocketGlobs(t *testing.T) {
 // TestCommandJailAllowedFilesBindBackNamedPaths covers pi-supervised's
 // agent dir in XDG_RUNTIME_DIR. Its skills and ssh config are named by the
 // file policy and must stay readable while the rest of it is hidden.
-func TestCommandJailAllowedFilesBindBackNamedPaths(t *testing.T) {
+// A directory is not bound back when a rule denies or asks for the directory
+// itself, or when it holds a socket the socket rules keep hidden. The short
+// name keeps the socket path short.
+func TestJailAllowedFiles(t *testing.T) {
 	_, tmp, _, runUser, own := privateJailTestRoots(t)
 	agentDir := filepath.Join(own, "agentsh-pi-supervised.X")
 	skills := filepath.Join(agentDir, "skills")
 	sshConfig := filepath.Join(agentDir, "ssh-config")
-	jailTestMkdirs(t, skills)
+	denied := filepath.Join(agentDir, "denied")
+	asked := filepath.Join(agentDir, "asked")
+	sockets := filepath.Join(own, "s")
+	jailTestMkdirs(t, skills, denied, asked)
+	privateJailTestSocket(t, filepath.Join(sockets, "a.sock"))
 	jailTestTouch(t, sshConfig, filepath.Join(agentDir, "auth.json"))
 	if err := os.Symlink(skills, filepath.Join(agentDir, "link")); err != nil {
 		t.Fatal(err)
@@ -239,12 +287,16 @@ func TestCommandJailAllowedFilesBindBackNamedPaths(t *testing.T) {
 				Operations: []string{"*"},
 				Decision:   "deny",
 			},
+			{Name: "deny-dir", Paths: []string{denied}, Decision: "deny"},
+			{Name: "ask-dir", Paths: []string{asked}, Decision: "approve"},
 			{
 				Name: "skills",
 				Paths: []string{
 					skills, filepath.Join(skills, "**"), sshConfig,
 					filepath.Join(agentDir, "link", "**"),
 					filepath.Join(agentDir, "missing", "**"),
+					filepath.Join(denied, "**"), filepath.Join(asked, "**"),
+					sockets, filepath.Join(sockets, "**"),
 				},
 				Operations: []string{"read", "open", "stat"},
 				Decision:   "allow",

@@ -113,6 +113,8 @@ type commandJailPrivateDirectory struct {
 	Path     string   `json:"path"`
 	Source   string   `json:"source,omitempty"`
 	Writable bool     `json:"writable,omitempty"`
+	Mode     string   `json:"mode,omitempty"`
+	Size     string   `json:"size,omitempty"`
 	Preserve []string `json:"preserve,omitempty"`
 }
 
