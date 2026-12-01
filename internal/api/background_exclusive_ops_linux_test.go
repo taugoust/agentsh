@@ -1124,6 +1124,51 @@ func TestBackgroundExclusiveOps_PersistentHelperPinsAreNotDeferred(t *testing.T)
 	}
 }
 
+// A jail that could not hide future ephemeral leases (no runtime base to mount
+// over) leaves the next lease's credential readable by that command, so the
+// session refuses rebinds while it exists. A jail hiding the base does not.
+func TestBackgroundExclusiveOps_RebindRefusedWhenJailExposesFutureLeases(t *testing.T) {
+	exposed := &commandJailConfig{
+		Required:        true,
+		HideDirectories: []string{filepath.Join(t.TempDir(), "persistent")},
+	}
+	hidden := &commandJailConfig{
+		Required: true,
+		HideDirectoryTrees: []commandJailDirectoryTree{
+			{Path: nethelper.EphemeralRuntimeBase},
+		},
+	}
+	if commandJailHidesFutureNethelperLeases(exposed) ||
+		!commandJailHidesFutureNethelperLeases(hidden) {
+		t.Fatal("future lease visibility of the test jails is misjudged")
+	}
+
+	h := newExclusiveOpsHarness(t)
+	h.app.nethelperRecoveryTokenFile = filepath.Join(t.TempDir(), "recovery", "token")
+	h.app.noteCommandJailLeaseExposure(h.sess, hidden)
+	h.app.noteCommandJailLeaseExposure(h.sess, exposed)
+	rr := h.rebind()
+	if rr.Code != http.StatusConflict ||
+		!strings.Contains(rr.Body.String(), "could not hide future nethelper leases") {
+		t.Fatalf("rebind after an exposing jail: status = %d body = %s",
+			rr.Code, rr.Body.String())
+	}
+	if binding := h.app.nethelperBindingSnapshot(); binding.LeaseID != h.oldBinding.LeaseID {
+		t.Fatalf("binding after the refused rebind = %+v", binding)
+	}
+	if readiness, _ := h.sess.NetworkReadiness(); readiness == nil ||
+		readiness.Readiness != types.NetworkEnforcementStatusReady {
+		t.Fatalf("readiness after the refused rebind = %+v", readiness)
+	}
+
+	h = newExclusiveOpsHarness(t)
+	h.app.nethelperRecoveryTokenFile = filepath.Join(t.TempDir(), "recovery", "token")
+	h.app.noteCommandJailLeaseExposure(h.sess, hidden)
+	if rr := h.rebind(); rr.Code != http.StatusOK {
+		t.Fatalf("rebind after hiding jails: status = %d body = %s", rr.Code, rr.Body.String())
+	}
+}
+
 // A readiness refusal is not sticky on its own, but command-jail finalization
 // may join wrapper reap, handler or cleanup failures onto it; those must
 // still be recorded.

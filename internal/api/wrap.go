@@ -657,6 +657,7 @@ func (a *App) wrapInitCore(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
+		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 
 	// Ensure the parent directory of the about-to-be-execed command is

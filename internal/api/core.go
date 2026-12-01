@@ -288,6 +288,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
+		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 	cfgJSON, marshalErr := json.Marshal(seccompCfg)
 	if marshalErr != nil {
@@ -641,7 +642,8 @@ func nethelperRuntimeRootTree(
 			root = nethelper.EphemeralRuntimeBase
 		default:
 			// Nothing to mount over; a later bootstrap creates the base
-			// directory itself, which no jail can hide in advance.
+			// directory itself, which no jail can hide in advance. The
+			// session then refuses rebinds (noteCommandJailLeaseExposure).
 			return commandJailDirectoryTree{}, false
 		}
 	}
@@ -660,6 +662,62 @@ func nethelperRuntimeRootTree(
 		Path:                root,
 		PreserveDirectories: cleanPreservedDirectories(root, preserve),
 	}, true
+}
+
+// commandJailHidesFutureNethelperLeases reports whether jail hides every
+// ephemeral nethelper lease a later bootstrap could create for this UID.
+func commandJailHidesFutureNethelperLeases(jail *commandJailConfig) bool {
+	if jail == nil {
+		return false
+	}
+	probe := filepath.Join(
+		nethelper.EphemeralUIDRuntimeRoot(uint32(os.Getuid())),
+		"lease-future",
+		"instance-credential",
+	)
+	for _, dir := range jail.HideDirectories {
+		if pathWithinRoot(probe, dir) {
+			return true
+		}
+	}
+	return len(filterPathsOutsideHiddenTrees([]string{probe}, jail.HideDirectoryTrees)) == 0
+}
+
+// noteCommandJailLeaseExposure records that sess started a command whose jail
+// cannot hide future ephemeral leases while a rebind is possible. Hiding all
+// of /run/agentsh instead is not an option: session files and per-session
+// sockets that commands use live there.
+func (a *App) noteCommandJailLeaseExposure(sess *session.Session, jail *commandJailConfig) {
+	if a == nil || sess == nil || strings.TrimSpace(a.nethelperRecoveryTokenFile) == "" ||
+		commandJailHidesFutureNethelperLeases(jail) {
+		return
+	}
+	a.nethelperLeaseExposedMu.Lock()
+	defer a.nethelperLeaseExposedMu.Unlock()
+	if a.nethelperLeaseExposed == nil {
+		a.nethelperLeaseExposed = make(map[string]struct{})
+	}
+	if a.sessions != nil {
+		for id := range a.nethelperLeaseExposed {
+			if _, ok := a.sessions.Get(id); !ok {
+				delete(a.nethelperLeaseExposed, id)
+			}
+		}
+	}
+	a.nethelperLeaseExposed[sess.ID] = struct{}{}
+}
+
+// nethelperLeasesExposedTo reports whether sessionID started a command whose
+// jail cannot hide future ephemeral leases. It stays set for the session's
+// lifetime, since a command or its descendants may still be running.
+func (a *App) nethelperLeasesExposedTo(sessionID string) bool {
+	if a == nil {
+		return false
+	}
+	a.nethelperLeaseExposedMu.Lock()
+	defer a.nethelperLeaseExposedMu.Unlock()
+	_, exposed := a.nethelperLeaseExposed[sessionID]
+	return exposed
 }
 
 func existingPlainDirectory(path string) bool {

@@ -82,6 +82,12 @@ type App struct {
 	// exclusively only to invalidate or commit readiness and to replace the
 	// binding, never across the disposable probe run.
 	nethelperSwapMu sync.RWMutex
+	// nethelperLeaseExposed names sessions that built a command jail which
+	// could not hide future ephemeral nethelper leases (no runtime base to
+	// mount over). A later bootstrap would create the next lease's credential
+	// where such a command can read it, so those sessions refuse rebinds.
+	nethelperLeaseExposedMu sync.Mutex
+	nethelperLeaseExposed   map[string]struct{}
 	// Deterministic lifecycle seams used only by package tests. Production leaves
 	// these nil and always performs protected-path validation, authenticated RPC,
 	// and the full disposable strict preflight.

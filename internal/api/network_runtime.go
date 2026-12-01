@@ -2060,6 +2060,15 @@ func (a *App) rebindSessionNethelper(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
+	// Jails are recorded before their setup passes the readiness gate, so any
+	// command that got past it before the invalidation above is seen here.
+	if a.nethelperLeasesExposedTo(sessionID) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "a command jail in this session could not hide future nethelper " +
+				"leases; rebinding would expose the new lease's credential",
+		})
+		return
+	}
 	if refusal := a.checkOldHelperRegistrations(r.Context(), oldBinding, tracked); refusal != "" {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": refusal})
 		return
