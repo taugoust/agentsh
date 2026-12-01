@@ -185,6 +185,10 @@ type Decision struct {
 	// for approve decisions whose rule configures a positive timeout. Zero
 	// means the approval manager default applies.
 	ApprovalTimeout time.Duration
+	// FileRuleIndex identifies the matched file rule, since rule names need
+	// not be unique: it is the rule's position in the policy plus one, or 0
+	// when no file rule matched.
+	FileRuleIndex int
 }
 
 func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine, error) {
@@ -214,15 +218,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 		}
 		e.compiledFileRules = append(e.compiledFileRules, cr)
 	}
-	// Aliases are judged against the written patterns alone, so compute
-	// them all before adding any.
-	aliases := make([][]glob.Glob, len(e.compiledFileRules))
-	for i, cr := range e.compiledFileRules {
-		aliases[i] = e.fileRuleAliasGlobs(cr.rule)
-	}
-	for i := range e.compiledFileRules {
-		e.compiledFileRules[i].globs = append(e.compiledFileRules[i].globs, aliases[i]...)
-	}
+	e.addFileRuleAliases()
 
 	for _, r := range p.NetworkRules {
 		cr := compiledNetworkRule{
@@ -1179,7 +1175,7 @@ func (e *Engine) HasSoftDeleteFileRule() bool {
 
 func (e *Engine) CheckFile(p string, operation string) Decision {
 	operation = strings.ToLower(operation)
-	for _, r := range e.compiledFileRules {
+	for i, r := range e.compiledFileRules {
 		if !matchOp(r.ops, operation) {
 			continue
 		}
@@ -1191,6 +1187,7 @@ func (e *Engine) CheckFile(p string, operation string) Decision {
 				)
 				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 				dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
+				dec.FileRuleIndex = i + 1
 
 				// Handle file redirect if configured
 				if r.redirectTo != "" && dec.PolicyDecision == types.DecisionRedirect {
