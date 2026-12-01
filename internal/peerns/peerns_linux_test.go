@@ -184,10 +184,26 @@ func TestClassifyRefusesNestedPIDNamespaces(t *testing.T) {
 			pid: 555, pidfd: -1, pidErr: unix.ENOPROTOOPT,
 		},
 		{
-			name:  "kernel without NSpid or readable namespaces",
+			name:  "kernel without NSpid, own namespace unreadable",
 			own:   "",
-			setup: func(*fakeProc) {},
+			setup: func(f *fakeProc) { f.pidNS(555, "pid:[2]") },
 			pid:   555, pidfd: -1, pidErr: unix.ENOPROTOOPT,
+		},
+		{
+			name:  "kernel without NSpid, peer gone",
+			own:   "",
+			setup: func(f *fakeProc) { f.pidNS(self, "pid:[1]") },
+			pid:   555, pidfd: -1, pidErr: unix.ENOPROTOOPT, refused: true,
+			reason: "read peer pid namespace",
+		},
+		{
+			name: "kernel without NSpid, other namespace with the opt-out",
+			own:  "",
+			setup: func(f *fakeProc) {
+				f.pidNS(self, "pid:[1]")
+				f.pidNS(555, "pid:[2]")
+			},
+			pid: 555, pidfd: -1, pidErr: unix.ENOPROTOOPT, opts: Options{AllowNested: true},
 		},
 	}
 	for _, tc := range cases {

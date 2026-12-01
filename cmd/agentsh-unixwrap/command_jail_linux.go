@@ -350,33 +350,113 @@ func captureCommandJailWorkingDir() (commandJailWorkingDir, error) {
 // every session's state. Entering it again goes through the new topology.
 // The directory must be the same one as before, otherwise setup fails.
 //
+// The path is opened without following any symlink or procfs magic link.
+// Another command of the session may rename part of a writable shadow
+// workspace path and put a link to /proc/self/cwd in its place. A plain
+// chdir would follow it back into the unmasked mount, and the device and
+// inode would still match.
+//
 // The other references taken before the masks cannot reach a masked tree.
 // The root is never masked, the command is executed by path after the
 // masks, and the command inherits only stdio, checked here not to be a
 // directory. Every other descriptor is close-on-exec.
 func restoreCommandJailWorkingDir(saved commandJailWorkingDir) error {
-	if err := unix.Chdir(saved.path); err != nil {
+	fd, err := openDirectoryNoFollow(saved.path)
+	if err != nil {
 		return fmt.Errorf(
 			"stage=working_directory: re-enter %s after masking: %w", saved.path, err)
 	}
+	defer unix.Close(fd)
 	var st unix.Stat_t
-	if err := unix.Stat(".", &st); err != nil {
+	if err := unix.Fstat(fd, &st); err != nil {
 		return fmt.Errorf("stage=working_directory: stat %s after masking: %w", saved.path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("stage=working_directory: %s is not a directory", saved.path)
 	}
 	if st.Dev != saved.dev || st.Ino != saved.ino {
 		return fmt.Errorf(
 			"stage=working_directory: %s names another directory after masking", saved.path)
 	}
-	for fd := 0; fd <= 2; fd++ {
+	if err := unix.Fchdir(fd); err != nil {
+		return fmt.Errorf(
+			"stage=working_directory: re-enter %s after masking: %w", saved.path, err)
+	}
+	for stdio := 0; stdio <= 2; stdio++ {
 		var fdStat unix.Stat_t
-		if err := unix.Fstat(fd, &fdStat); err != nil {
+		if err := unix.Fstat(stdio, &fdStat); err != nil {
 			continue
 		}
 		if fdStat.Mode&unix.S_IFMT == unix.S_IFDIR {
-			return fmt.Errorf("stage=working_directory: stdio descriptor %d is a directory", fd)
+			return fmt.Errorf(
+				"stage=working_directory: stdio descriptor %d is a directory", stdio)
 		}
 	}
 	return nil
+}
+
+// openDirectoryNoFollow opens the absolute directory path as an O_PATH
+// descriptor without following symlinks or procfs magic links in any
+// component. It uses openat2 and walks one component at a time with
+// O_NOFOLLOW on kernels without it.
+func openDirectoryNoFollow(path string) (int, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return -1, fmt.Errorf("%q is not a clean absolute path", path)
+	}
+	root, err := unix.Open(
+		string(filepath.Separator), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(root)
+	relative := strings.TrimPrefix(path, string(filepath.Separator))
+	if relative == "" {
+		relative = "."
+	}
+	fd, err := unix.Openat2(root, relative, &unix.OpenHow{
+		Flags: uint64(unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
+			unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if errors.Is(err, unix.ENOSYS) {
+		return openDirectoryByComponents(root, relative)
+	}
+	return fd, err
+}
+
+// openDirectoryByComponents is the openat2 fallback. Each component is
+// opened with O_NOFOLLOW and must be a directory, so a symlink in any
+// position fails.
+func openDirectoryByComponents(root int, relative string) (int, error) {
+	current, err := unix.Dup(root)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		if part == "." && relative == "." {
+			break
+		}
+		if part == "" || part == "." || part == ".." {
+			_ = unix.Close(current)
+			return -1, fmt.Errorf("unexpected path component %q", part)
+		}
+		next, err := unix.Openat(
+			current, part, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(current)
+		if err != nil {
+			return -1, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(next, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(next)
+			if err == nil {
+				err = unix.ENOTDIR
+			}
+			return -1, err
+		}
+		current = next
+	}
+	return current, nil
 }
 
 func validateCommandJailHideTarget(target string, wantDirectory bool) error {
@@ -529,11 +609,7 @@ func installCommandJailRemainingMounts(
 		hiddenRoots = append(hiddenRoots, mount.Path)
 	}
 
-	hideTrees := append([]HiddenDirectoryTree(nil), cfg.HideDirectoryTrees...)
-	sort.Slice(
-		hideTrees,
-		func(i, j int) bool { return len(hideTrees[i].Path) < len(hideTrees[j].Path) },
-	)
+	hideTrees := commandJailTreesToMask(cfg.HideDirectoryTrees)
 	for _, tree := range hideTrees {
 		if pathCoveredByRoot(tree.Path, hiddenRoots) {
 			continue
@@ -566,6 +642,26 @@ func installCommandJailRemainingMounts(
 		}
 	}
 	return installCommandJailPrivateDirectories(privateDirs)
+}
+
+// commandJailTreesToMask orders hidden trees shallow first and drops a tree
+// that an earlier tree already hides: once the outer tree is masked the inner
+// path is gone, so pinning it would fail every strict command. A tree below a
+// directory the outer tree preserves is still visible and is kept.
+func commandJailTreesToMask(trees []HiddenDirectoryTree) []HiddenDirectoryTree {
+	sorted := append([]HiddenDirectoryTree(nil), trees...)
+	sort.SliceStable(
+		sorted,
+		func(i, j int) bool { return len(sorted[i].Path) < len(sorted[j].Path) },
+	)
+	result := sorted[:0]
+	for _, tree := range sorted {
+		if pathHiddenByDirectoryTrees(tree.Path, result) {
+			continue
+		}
+		result = append(result, tree)
+	}
+	return result
 }
 
 func pathHiddenByDirectoryTrees(path string, trees []HiddenDirectoryTree) bool {

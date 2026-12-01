@@ -162,8 +162,13 @@ type NetworkAttachmentEvidence struct {
 	TransparentRedirect       bool                     `json:"transparent_redirect"`
 	Pinned                    bool                     `json:"pinned"`
 	Reloaded                  bool                     `json:"reloaded"`
-	CheckedAt                 time.Time                `json:"checked_at"`
-	Detail                    string                   `json:"detail,omitempty"`
+	// HelperBindingGeneration and HelperLeaseID identify the nethelper
+	// binding the gate was registered on, so a rebind can account for
+	// commands still attached to the previous helper.
+	HelperBindingGeneration uint64    `json:"helper_binding_generation,omitempty"`
+	HelperLeaseID           string    `json:"helper_lease_id,omitempty"`
+	CheckedAt               time.Time `json:"checked_at"`
+	Detail                  string    `json:"detail,omitempty"`
 }
 
 func exactLoopbackEndpointID(endpoint string) bool {

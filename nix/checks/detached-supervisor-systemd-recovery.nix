@@ -98,6 +98,7 @@ pkgs.testers.runNixOSTest {
     in
     ''
       import json
+      import os
       import shlex
 
       machine.start()
@@ -138,6 +139,24 @@ pkgs.testers.runNixOSTest {
       machine.succeed(alice("systemctl --user is-active " + shlex.quote(unit)))
       assert machine.succeed(alice("systemctl --user show -p Restart --value " + shlex.quote(unit))).strip() == "on-failure"
       assert machine.succeed(alice("systemctl --user show -p OOMPolicy --value " + shlex.quote(unit))).strip() == "continue"
+
+      def assert_no_tcp_listeners(owner_pid):
+          # The supervisor runs without API auth, so its only transport is the
+          # owner-only Unix socket. No TCP listener may expose it to other
+          # local users or sandboxed commands.
+          marker = "pid=" + str(owner_pid) + ","
+          # Positive control: ss must attribute the supervisor's own Unix
+          # socket to this PID, or an empty TCP result proves nothing.
+          unix_listeners = machine.succeed("ss -Hlxp")
+          owned_unix = [line for line in unix_listeners.splitlines() if marker in line]
+          assert any("supervisor.sock" in line for line in owned_unix), unix_listeners
+          listeners = machine.succeed("ss -Hltnp")
+          owned = [line for line in listeners.splitlines() if marker in line]
+          assert owned == [], owned
+
+      assert_no_tcp_listeners(int(machine.succeed(
+          "jq -r .owner_pid " + shlex.quote(state_dir + "/metadata.json")
+      ).strip()))
 
       def api(method, path, body=None):
           command = (
@@ -213,6 +232,7 @@ pkgs.testers.runNixOSTest {
       assert recovered["incarnation_id"] != first_incarnation, recovered
       assert int(recovered["owner_pid"]) != first_owner_pid, recovered
       assert recovered["created_at"] == first_created_at, recovered
+      assert_no_tcp_listeners(int(recovered["owner_pid"]))
       machine.wait_until_succeeds(
           "jq -e --arg iid " + shlex.quote(recovered["incarnation_id"]) +
           " '.identity.incarnation_id == $iid and .state == \"ready\"' " +
@@ -322,5 +342,20 @@ pkgs.testers.runNixOSTest {
       assert json.loads(machine.succeed("cat " + shlex.quote(direct_state_dir + "/recovery.json")))["session_id"] == direct_session_id
       machine.succeed("test -f " + shlex.quote(direct_worktree + "/explicit-recovery.txt"))
       machine.succeed("test ! -e /home/alice/direct-work/explicit-recovery.txt")
+
+      # Another local user cannot use the owner-only socket, even with every
+      # parent directory made traversable so only the socket mode decides.
+      owner_mode = machine.succeed("stat -c '%a %U' " + shlex.quote(socket_path)).strip()
+      assert owner_mode == "600 alice", owner_mode
+      parent = os.path.dirname(socket_path)
+      while parent not in ("/", "/home"):
+          machine.succeed("chmod o+x " + shlex.quote(parent))
+          parent = os.path.dirname(parent)
+      machine.succeed("runuser -u nobody -- test -S " + shlex.quote(socket_path))
+      machine.fail(
+          "runuser -u nobody -- ${curlExe} --fail --silent --show-error --unix-socket " +
+          shlex.quote(socket_path) + " http://localhost/api/v1/detached/status"
+      )
+      api("GET", "/api/v1/detached/status")
     '';
 }

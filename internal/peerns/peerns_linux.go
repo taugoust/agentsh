@@ -131,13 +131,20 @@ func classify(root string, pid, pidfd int, pidfdErr error, opts Options) Verdict
 }
 
 // classifyWithoutNSpid handles kernels whose status files have no NSpid
-// line. It compares the pid namespace links instead. When those cannot be
-// read either there is nothing left to detect a nested namespace with, and
-// the peer is allowed.
+// line. It compares the pid namespace links instead. Only when this
+// process's own link cannot be read is there nothing to compare with, and
+// the peer is allowed. A peer whose link cannot be read is refused, which
+// includes a peer that has exited.
 func classifyWithoutNSpid(root string, pid int, opts Options) Verdict {
-	own, ownErr := os.Readlink(filepath.Join(root, "self", "ns", "pid"))
-	peer, peerErr := os.Readlink(filepath.Join(root, strconv.Itoa(pid), "ns", "pid"))
-	if ownErr == nil && peerErr == nil && own != peer && !opts.AllowNested {
+	own, err := os.Readlink(filepath.Join(root, "self", "ns", "pid"))
+	if err != nil {
+		return Verdict{}
+	}
+	peer, err := os.Readlink(filepath.Join(root, strconv.Itoa(pid), "ns", "pid"))
+	if err != nil {
+		return refused("read peer pid namespace: " + err.Error())
+	}
+	if own != peer && !opts.AllowNested {
 		return refused("peer runs in another pid namespace such as a command jail")
 	}
 	return Verdict{}

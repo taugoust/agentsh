@@ -19,6 +19,7 @@ import (
 	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/limits"
 	"github.com/agentsh/agentsh/internal/nethelper"
+	"github.com/agentsh/agentsh/internal/netmonitor"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/pkg/types"
 )
@@ -119,6 +120,8 @@ func TestChildExecutionLanes_StrictCommandProxiesKeepImmutableAttribution(t *tes
 		t.Fatal(err)
 	}
 	defer upstream.Close()
+	// The upstream stands in for an external server, not a supervisor listener.
+	defer netmonitor.ExemptListenerForTesting(upstream.Addr())()
 	upstreamDone := make(chan struct{})
 	go func() {
 		defer close(upstreamDone)
