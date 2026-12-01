@@ -630,6 +630,12 @@ func shouldRecordNetworkEnforcementFailure(err error) bool {
 	if errors.As(err, &refusal) && refusal.cleanupComplete.Load() {
 		return false
 	}
+	var commandLocal *commandLocalSetupError
+	if errors.As(err, &commandLocal) {
+		// A per-command release step failed after enforcement succeeded and the
+		// attempt was torn down; the session preflight is still valid.
+		return false
+	}
 	if failure := commandJailFailureFrom(err); failure != nil && failure.boundaryCleanupComplete() {
 		// Dispatch may remain ambiguous after an attempted GO and must not be
 		// retried. It is nevertheless command-local once every process, handler,
