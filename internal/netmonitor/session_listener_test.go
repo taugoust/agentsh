@@ -299,6 +299,49 @@ func TestSessionListenerGuardRechecksAcceptedSocket(t *testing.T) {
 	}
 }
 
+// TestSessionListenerGuardEnforcement checks that the ownership check runs
+// only where the proxy is the commands' only path to the network. Elsewhere
+// the guard keeps the supervisor-listener check alone.
+func TestSessionListenerGuardEnforcement(t *testing.T) {
+	stubInterfaceAddrs(t, nil, nil)
+	stubSessionListeners(t, []listenSocket{lsock("127.0.0.1", 3001, foreignCgroup)}, nil)
+
+	off := listenerGuard{sess: sessionWithCgroups(t, ownedCgroup)}
+	if err := off.control("tcp4", "127.0.0.1:3001", nil); err != nil {
+		t.Fatalf("guard without a proxy boundary refused a foreign listener: %v", err)
+	}
+	on := listenerGuard{sess: sessionWithCgroups(t, ownedCgroup), enforce: true}
+	if err := on.control(
+		"tcp4",
+		"127.0.0.1:3001",
+		nil,
+	); !errors.Is(err, ErrSessionListenerTarget) {
+		t.Fatalf("enforcing guard control = %v, want refusal", err)
+	}
+	// A boundary without any command cgroup fails closed.
+	noCgroups := listenerGuard{sess: sessionWithCgroups(t), enforce: true}
+	if err := noCgroups.control(
+		"tcp4",
+		"127.0.0.1:3001",
+		nil,
+	); !errors.Is(err, ErrSessionListenerTarget) {
+		t.Fatalf("boundary without command cgroups control = %v, want refusal", err)
+	}
+
+	envOnly := sessionWithCgroups(t, ownedCgroup)
+	if (&Proxy{sess: envOnly}).listenerGuard().enforce {
+		t.Fatal("session proxy enforces without a proxy boundary")
+	}
+	if !(&Proxy{sess: envOnly, fixedCommandID: "cmd-1"}).listenerGuard().enforce {
+		t.Fatal("command-bound proxy does not enforce")
+	}
+	boundary := sessionWithCgroups(t, ownedCgroup)
+	boundary.SetProxyNetworkBoundary(true)
+	if !(&Proxy{sess: boundary}).listenerGuard().enforce {
+		t.Fatal("session proxy does not enforce at a proxy boundary")
+	}
+}
+
 func TestListenerGuardRefusalRules(t *testing.T) {
 	rule, msg, ok := listenerGuardRefusal(sessionListenerRefusal("x"))
 	if !ok || rule != sessionListenerRule || msg != ErrSessionListenerTarget.Error() {

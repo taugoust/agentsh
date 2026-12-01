@@ -477,12 +477,19 @@ func (p *Proxy) dial(ctx context.Context, network string, address string) (net.C
 	return guard.dial(ctx, &net.Dialer{Timeout: 20 * time.Second}, network, address)
 }
 
-// listenerGuard returns the guard for upstream dials; see listenerGuard.
+// listenerGuard returns the guard for upstream dials; see listenerGuard. A
+// command-bound proxy serves a cgroup whose eBPF gate permits only this
+// proxy, so it always enforces listener ownership. The session proxy does
+// when the session marks it as its commands' only path to the network.
 func (p *Proxy) listenerGuard() listenerGuard {
 	if p == nil {
 		return listenerGuard{}
 	}
-	return listenerGuard{sess: p.sess, engine: p.policyEngine()}
+	return listenerGuard{
+		sess:    p.sess,
+		engine:  p.policyEngine(),
+		enforce: p.fixedCommandID != "" || p.sess.ProxyNetworkBoundary(),
+	}
 }
 
 // refuseSupervisorListener reports a dial refused by the supervisor or

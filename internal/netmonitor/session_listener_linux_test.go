@@ -154,6 +154,7 @@ func TestSessionListenerChildProcess(t *testing.T) {
 func TestSessionListenerGuardReachesOwnCommandListener(t *testing.T) {
 	dev := startSessionListenerChild(t)
 	sess := sessionWithCgroups(t, testCgroupID(t))
+	sess.SetProxyNetworkBoundary(true)
 	_, proxyAddr, _ := startLoopbackAllowingSessionProxy(t, sess)
 
 	status := proxyRoundTrip(t, proxyAddr, "GET http://"+dev+"/ HTTP/1.1\r\nHost: "+dev+"\r\n\r\n")
@@ -178,6 +179,7 @@ func TestSessionListenerGuardRefusesListenerOfAnotherSession(t *testing.T) {
 	// The dev server runs in the test's cgroup, which this session never
 	// registered. To the session it is another session's or the host's.
 	other := sessionWithCgroups(t, testCgroupID(t)+1)
+	other.SetProxyNetworkBoundary(true)
 	_, proxyAddr, emitter := startLoopbackAllowingSessionProxy(t, other)
 
 	for _, request := range []string{
@@ -197,6 +199,26 @@ func TestSessionListenerGuardRefusesListenerOfAnotherSession(t *testing.T) {
 			_ = conn.Close()
 		}
 		t.Fatalf("transparent dial to foreign listener err=%v, want refusal", err)
+	}
+}
+
+// TestSessionListenerGuardOffWithoutProxyBoundary covers sessions whose
+// commands only get proxy environment variables. They reach loopback
+// directly, so the proxy keeps reaching listeners of other processes and
+// still refuses only the supervisor's own.
+func TestSessionListenerGuardOffWithoutProxyBoundary(t *testing.T) {
+	dev := startSessionListenerChild(t)
+	envOnly := sessionWithCgroups(t, testCgroupID(t)+1)
+	p, proxyAddr, _ := startLoopbackAllowingSessionProxy(t, envOnly)
+
+	status := proxyRoundTrip(t, proxyAddr, "CONNECT "+dev+" HTTP/1.1\r\nHost: "+dev+"\r\n\r\n")
+	if !strings.Contains(status, " 200 ") {
+		t.Fatalf("CONNECT to another process's listener status=%q, want 200", status)
+	}
+	self := p.ln.Addr().String()
+	status = proxyRoundTrip(t, proxyAddr, "CONNECT "+self+" HTTP/1.1\r\nHost: "+self+"\r\n\r\n")
+	if !strings.Contains(status, " 403 ") {
+		t.Fatalf("CONNECT to the proxy itself status=%q, want 403", status)
 	}
 }
 

@@ -87,6 +87,9 @@ func TestDetachedControlJailedCommandCannotReachSupervisorThroughProxy(t *testin
 	if err := app.startExplicitProxy(context.Background(), sess); err != nil {
 		t.Fatal(err)
 	}
+	// A strict jail makes the proxy the command's only path to the network,
+	// which turns on the session listener guard.
+	sess.SetProxyNetworkBoundary(true)
 	t.Cleanup(func() { _ = sess.CloseProxy() })
 	sessionProxy, err := url.Parse(sess.ProxyURL())
 	if err != nil || sessionProxy.Host == "" {

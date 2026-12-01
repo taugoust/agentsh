@@ -48,7 +48,7 @@ var (
 	sessionPeerCgroupProbe = sockDiagPeerCgroup
 	// sessionPeerWait bounds how long the guard waits for the far end of a
 	// new connection to become a full socket it can attribute.
-	sessionPeerWait = 250 * time.Millisecond
+	sessionPeerWait = 2 * time.Second
 )
 
 func loadSessionListenerProbes() (
@@ -62,12 +62,18 @@ func loadSessionListenerProbes() (
 }
 
 // listenerGuard decides which TCP destinations a session proxy may dial.
-// It refuses the supervisor's own listeners and every local listener that
-// was not created inside one of the session's command cgroups, unless a
-// host_service policy rule opts that address and port in.
+// It always refuses the supervisor's own listeners. When enforce is set,
+// because the proxy is the only way the session's commands reach the
+// network, it also refuses every local listener that was not created inside
+// one of the session's command cgroups, unless a host_service policy rule
+// opts that address and port in. Without enforce, commands reach loopback
+// directly, so refusing it in the proxy would protect nothing.
 type listenerGuard struct {
-	sess   *session.Session
-	engine *policy.Engine
+	sess    *session.Session
+	engine  *policy.Engine
+	enforce bool
+	// ifaces caches the local interface addresses for one dial.
+	ifaces *interfaceAddrCache
 }
 
 // listenerGuardError is a refusal by one of the listener guards.
@@ -114,15 +120,23 @@ func (g listenerGuard) dial(
 	network string,
 	address string,
 ) (net.Conn, error) {
+	if g.ifaces == nil {
+		g.ifaces = &interfaceAddrCache{}
+	}
 	d.Control = g.control
 	conn, err := d.DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(network, "tcp") {
+	if !g.enforce || !strings.HasPrefix(network, "tcp") {
 		return conn, nil
 	}
 	if err := g.verifyConn(conn); err != nil {
+		// Reset the connection rather than close it gracefully, so the
+		// refused listener sees an abort and not an empty request.
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
 		_ = conn.Close()
 		return nil, err
 	}
@@ -132,11 +146,11 @@ func (g listenerGuard) dial(
 // control is the net.Dialer Control hook. It runs for every connection
 // attempt with the resolved address, so hostnames, redirects and every proxy
 // code path go through it.
-func (g listenerGuard) control(network, address string, c syscall.RawConn) error {
-	if err := refuseSupervisorListenerDialFor(g.sess, network, address, c); err != nil {
+func (g listenerGuard) control(network, address string, _ syscall.RawConn) error {
+	if err := refuseSupervisorListenerDial(g.sess, g.ifaces, network, address); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(network, "tcp") {
+	if !g.enforce || !strings.HasPrefix(network, "tcp") {
 		return nil
 	}
 	target, err := netip.ParseAddrPort(address)
@@ -149,7 +163,7 @@ func (g listenerGuard) control(network, address string, c syscall.RawConn) error
 // checkTarget refuses a local destination unless every listener that could
 // accept the connection belongs to one of the session's command cgroups.
 func (g listenerGuard) checkTarget(target netip.AddrPort) error {
-	norm, local := localDialTarget(target)
+	norm, local := localDialTarget(target, g.ifaces)
 	if !local || g.exempt(norm) {
 		return nil
 	}
@@ -188,7 +202,7 @@ func (g listenerGuard) verifyConn(conn net.Conn) error {
 	}
 	local := localAddr.AddrPort()
 	remote := remoteAddr.AddrPort()
-	norm, isLocal := localDialTarget(remote)
+	norm, isLocal := localDialTarget(remote, g.ifaces)
 	if !isLocal || g.exempt(norm) || isExemptTestListener(norm.Addr(), norm.Port()) ||
 		isExemptTestListener(netip.IPv4Unspecified(), norm.Port()) ||
 		isExemptTestListener(netip.IPv6Unspecified(), norm.Port()) {
@@ -236,7 +250,7 @@ func (g listenerGuard) notOwned(target netip.AddrPort) error {
 // host service that the policy opts in.
 func (g listenerGuard) exempt(target netip.AddrPort) bool {
 	if llm, ok := sessionLLMProxyEndpoint(g.sess); ok {
-		llmAddr, _ := localDialTarget(llm)
+		llmAddr, _ := localDialTarget(llm, g.ifaces)
 		if llmAddr == target {
 			return true
 		}
@@ -252,7 +266,7 @@ func (g listenerGuard) exempt(target netip.AddrPort) bool {
 // reaches and whether that address is on this host. Linux connects 0.0.0.0
 // and :: to the loopback address. If the local interfaces cannot be listed
 // the destination may be local, so the guard treats it as local.
-func localDialTarget(target netip.AddrPort) (netip.AddrPort, bool) {
+func localDialTarget(target netip.AddrPort, ifaces *interfaceAddrCache) (netip.AddrPort, bool) {
 	ip := target.Addr().Unmap().WithZone("")
 	switch ip {
 	case netip.IPv4Unspecified():
@@ -264,7 +278,7 @@ func localDialTarget(target netip.AddrPort) (netip.AddrPort, bool) {
 	if ip.IsLoopback() {
 		return norm, true
 	}
-	isLocal, err := isLocalInterfaceAddr(ip)
+	isLocal, err := ifaces.isLocal(ip)
 	if err != nil {
 		return norm, true
 	}

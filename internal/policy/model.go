@@ -125,12 +125,14 @@ type NetworkRule struct {
 	Message     string   `yaml:"message"`
 	Timeout     duration `yaml:"timeout"`
 
-	// HostService marks the local services this rule allows as reachable
-	// through the session proxy even though no command of the session owns
-	// their listener. Without it the proxy connects to a loopback or other
+	// HostService lifts the session proxy's listener ownership check for the
+	// addresses and ports this rule lists. Where the proxy is the commands'
+	// only path to the network, it otherwise connects to a loopback or other
 	// local address only when the listener belongs to the session's own
-	// commands. It requires an allow decision, CIDRs, ports and no domains,
-	// and is valid only on top-level rules of a trusted policy.
+	// commands. The flag does not allow anything by itself: the ordinary
+	// first-match network decision still has to allow the connection. It
+	// requires an allow decision, CIDRs, ports and no domains, and is valid
+	// only on top-level rules of a trusted policy.
 	HostService bool `yaml:"host_service,omitempty"`
 
 	// ProjectOverlayBoundary inserts validated project-local network rules
@@ -802,7 +804,6 @@ func validateProjectOverlayBoundaries(p Policy) error {
 	return nil
 }
 
-// Validate performs minimal semantic validation of a policy.
 // validateHostServiceRules checks host_service network rules. A host service
 // opt-in names exact addresses and ports, so it must not rely on domain
 // names that DNS could point at another local service.
@@ -846,6 +847,7 @@ func validateHostServiceRules(p Policy) error {
 	return nil
 }
 
+// Validate performs minimal semantic validation of a policy.
 func (p Policy) Validate() error {
 	if p.Version <= 0 {
 		return fmt.Errorf("version must be > 0")

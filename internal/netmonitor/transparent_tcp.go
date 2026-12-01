@@ -252,10 +252,12 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 }
 
 // dialUpstream connects to the original or redirected destination. Like the
-// explicit proxy, it refuses listeners owned by the supervisor process and
-// local listeners that the session does not own.
+// explicit proxy, it refuses listeners owned by the supervisor process. The
+// transparent proxy is the redirect target of the session's network
+// namespace, its commands' only path off it, so it always refuses local
+// listeners that the session does not own.
 func (t *TransparentTCP) dialUpstream(network, address string) (net.Conn, error) {
-	guard := listenerGuard{sess: t.sess, engine: t.policyEngine()}
+	guard := listenerGuard{sess: t.sess, engine: t.policyEngine(), enforce: true}
 	return guard.dial(
 		context.Background(),
 		&net.Dialer{Timeout: 20 * time.Second},

@@ -117,12 +117,19 @@ func currentSupervisorListeners() ([]tcpListenEndpoint, error) {
 // process. Other loopback ports, such as dev servers run inside the sandbox,
 // stay reachable under the session's network policy.
 func checkSupervisorListenerTarget(target netip.AddrPort) error {
+	return checkSupervisorListenerTargetWith(target, nil)
+}
+
+// checkSupervisorListenerTargetWith is checkSupervisorListenerTarget with
+// the local interface addresses listed through ifaces, which a dial shares
+// between its checks.
+func checkSupervisorListenerTargetWith(target netip.AddrPort, ifaces *interfaceAddrCache) error {
 	ip := target.Addr().Unmap().WithZone("")
 	local := ip.IsLoopback() || ip.IsUnspecified()
 	if !local {
 		// If the interfaces cannot be listed, the destination may be local:
 		// fail closed and check it against the supervisor's listeners.
-		if isLocal, err := isLocalInterfaceAddr(ip); err == nil && !isLocal {
+		if isLocal, err := ifaces.isLocal(ip); err == nil && !isLocal {
 			return nil
 		}
 	}
@@ -162,6 +169,15 @@ func refuseSupervisorListenerDialFor(
 	address string,
 	_ syscall.RawConn,
 ) error {
+	return refuseSupervisorListenerDial(sess, nil, network, address)
+}
+
+func refuseSupervisorListenerDial(
+	sess *session.Session,
+	ifaces *interfaceAddrCache,
+	network string,
+	address string,
+) error {
 	if !strings.HasPrefix(network, "tcp") {
 		return nil
 	}
@@ -173,7 +189,7 @@ func refuseSupervisorListenerDialFor(
 		target.Addr().Unmap() == llm.Addr().Unmap() && target.Port() == llm.Port() {
 		return nil
 	}
-	return checkSupervisorListenerTarget(target)
+	return checkSupervisorListenerTargetWith(target, ifaces)
 }
 
 func sessionLLMProxyEndpoint(sess *session.Session) (netip.AddrPort, bool) {
@@ -195,21 +211,49 @@ func sessionLLMProxyEndpoint(sess *session.Session) (netip.AddrPort, bool) {
 	return ap, true
 }
 
-func isLocalInterfaceAddr(ip netip.Addr) (bool, error) {
-	addrs, err := interfaceAddrs()
+// interfaceAddrCache lists the local interface addresses at most once, so
+// the checks of one dial share a single listing. A nil cache lists them on
+// every call.
+type interfaceAddrCache struct {
+	once  sync.Once
+	addrs []netip.Addr
+	err   error
+}
+
+func (c *interfaceAddrCache) isLocal(ip netip.Addr) (bool, error) {
+	var addrs []netip.Addr
+	var err error
+	if c == nil {
+		addrs, err = listInterfaceAddrs()
+	} else {
+		c.once.Do(func() { c.addrs, c.err = listInterfaceAddrs() })
+		addrs, err = c.addrs, c.err
+	}
 	if err != nil {
 		return false, err
 	}
+	for _, a := range addrs {
+		if a == ip {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func listInterfaceAddrs() ([]netip.Addr, error) {
+	addrs, err := interfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		prefix, perr := netip.ParsePrefix(a.String())
 		if perr != nil {
 			continue
 		}
-		if prefix.Addr().Unmap().WithZone("") == ip {
-			return true, nil
-		}
+		out = append(out, prefix.Addr().Unmap().WithZone(""))
 	}
-	return false, nil
+	return out, nil
 }
 
 // procSelfTCPListeners lists TCP sockets in LISTEN state whose file

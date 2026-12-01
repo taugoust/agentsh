@@ -184,6 +184,11 @@ type Session struct {
 	// commands in. The network proxy uses them to tell the session's own
 	// loopback listeners from other local services.
 	commandCgroups map[uint64]int
+
+	// proxyNetworkBoundary records that the session's commands reach the
+	// network only through its proxy, so the proxy must also refuse local
+	// listeners the session does not own.
+	proxyNetworkBoundary bool
 }
 
 // SetNetworkEnforcement updates session readiness evidence or atomically upserts
