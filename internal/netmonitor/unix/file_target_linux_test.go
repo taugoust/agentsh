@@ -386,23 +386,33 @@ func TestFileSymlinkTarget_ThreadWithOwnWorkingDirectory(t *testing.T) {
 	tids := make(chan int)
 	release := make(chan struct{})
 	defer close(release)
-	go func() {
+	worker := func() {
 		runtime.LockOSThread()
-		// The thread exits with the goroutine because it stays locked.
-		if err := unix.Unshare(unix.CLONE_FS); err != nil {
-			close(tids)
+		if unix.Gettid() == os.Getpid() {
+			// Never change the thread group leader, whose working
+			// directory is the process's. Keep it busy so the next worker
+			// gets another thread, and give it back afterwards.
+			tids <- -1
+			<-release
+			runtime.UnlockOSThread()
 			return
 		}
-		if err := unix.Chdir(f.keys); err != nil {
-			close(tids)
+		// The thread exits with the goroutine because it stays locked.
+		if unix.Unshare(unix.CLONE_FS) != nil || unix.Chdir(f.keys) != nil {
+			tids <- 0
 			return
 		}
 		tids <- unix.Gettid()
 		<-release
-	}()
-	tid, ok := <-tids
-	if !ok {
-		t.Skip("cannot unshare CLONE_FS")
+	}
+	go worker()
+	tid := <-tids
+	if tid == -1 {
+		go worker()
+		tid = <-tids
+	}
+	if tid <= 0 {
+		t.Skip("cannot unshare CLONE_FS on a thread")
 	}
 	thread := strconv.Itoa(tid)
 	pid := strconv.Itoa(os.Getpid())
