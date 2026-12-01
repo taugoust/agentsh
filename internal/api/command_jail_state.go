@@ -33,6 +33,14 @@ var jailHostRelayDir = func() string { return guestcontrol.HostRelayDir(os.Getui
 // happens when a root chosen by its agentsh name resolves to a directory
 // with another name, so a stray link cannot turn the mask into one over
 // unrelated files, such as the whole home.
+//
+// The root under the command's home is the exception. A command can write
+// there and could point it at a directory with another name, which would
+// break every later strict command of its session. A symlink there means
+// the root has moved, so its target is masked whatever its name. It is
+// skipped only when nothing exists to hide: the path is missing or the link
+// dangles. Every other failure still fails closed. The supervisor's roots
+// and the detached root are masked on their own and keep the name rule.
 func commandJailStateRoots(detachedStateDir string, sess *session.Session) []string {
 	type candidate struct {
 		path  string
@@ -40,6 +48,8 @@ func commandJailStateRoots(detachedStateDir string, sess *session.Session) []str
 		// required candidates are kept even when missing. The wrapper then
 		// refuses to mask them and the command fails closed.
 		required bool
+		// commandWritable candidates follow a moved root to any name.
+		commandWritable bool
 	}
 	var candidates []candidate
 	if stateDir := strings.TrimSpace(detachedStateDir); stateDir != "" &&
@@ -53,17 +63,29 @@ func commandJailStateRoots(detachedStateDir string, sess *session.Session) []str
 	}
 	// The other candidates are fixed agentsh state roots. A name check keeps
 	// a broken HOME from turning them into a mask over unrelated files.
-	fixed := []string{config.GetUserStateDir()}
+	fixed := []candidate{{path: config.GetUserStateDir(), named: true}}
+	// The supervisor user's real ~/.local/state/agentsh is masked even when
+	// XDG_STATE_HOME points elsewhere. Callers such as tunnel sockets may use
+	// it without following XDG.
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		fixed = append(fixed, candidate{
+			path:  filepath.Join(home, ".local", "state", agentshStateDirName),
+			named: true,
+		})
+	}
 	if sess != nil {
 		if home := strings.TrimSpace(sess.ProcessHomePath()); home != "" {
-			fixed = append(fixed,
-				filepath.Join(home, ".local", "state", agentshStateDirName))
+			fixed = append(fixed, candidate{
+				path:            filepath.Join(home, ".local", "state", agentshStateDirName),
+				named:           true,
+				commandWritable: true,
+			})
 		}
 	}
-	for _, root := range fixed {
-		root = filepath.Clean(root)
-		if filepath.IsAbs(root) && filepath.Base(root) == agentshStateDirName {
-			candidates = append(candidates, candidate{path: root, named: true})
+	for _, c := range fixed {
+		c.path = filepath.Clean(c.path)
+		if filepath.IsAbs(c.path) && filepath.Base(c.path) == agentshStateDirName {
+			candidates = append(candidates, c)
 		}
 	}
 	var roots []string
@@ -72,6 +94,23 @@ func commandJailStateRoots(detachedStateDir string, sess *session.Session) []str
 			continue
 		}
 		root := resolveJailPath(c.path)
+		if c.commandWritable {
+			resolved, err := filepath.EvalSymlinks(c.path)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				continue // a dangling link, nothing to hide
+			case err != nil:
+				root = c.path
+			default:
+				root = filepath.Clean(resolved)
+				if info, err := os.Stat(root); err != nil || !info.IsDir() ||
+					root == string(filepath.Separator) {
+					root = c.path
+				}
+			}
+			roots = append(roots, root)
+			continue
+		}
 		if c.named && filepath.Base(root) != agentshStateDirName {
 			root = c.path
 		}

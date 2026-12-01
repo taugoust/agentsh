@@ -395,10 +395,16 @@ func restoreCommandJailWorkingDir(saved commandJailWorkingDir) error {
 	return nil
 }
 
+// openat2 is unix.Openat2. Tests replace it to stand in for kernels and
+// seccomp profiles that refuse it.
+var openat2 = unix.Openat2
+
 // openDirectoryNoFollow opens the absolute directory path as an O_PATH
 // descriptor without following symlinks or procfs magic links in any
-// component. It uses openat2 and walks one component at a time with
-// O_NOFOLLOW on kernels without it.
+// component. It uses openat2. Where openat2 is missing (ENOSYS) or refused
+// by a container seccomp profile (EPERM), it walks one component at a time
+// with O_NOFOLLOW instead, which keeps the same guarantee. It never falls
+// back to a plain path lookup.
 func openDirectoryNoFollow(path string) (int, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return -1, fmt.Errorf("%q is not a clean absolute path", path)
@@ -413,12 +419,12 @@ func openDirectoryNoFollow(path string) (int, error) {
 	if relative == "" {
 		relative = "."
 	}
-	fd, err := unix.Openat2(root, relative, &unix.OpenHow{
+	fd, err := openat2(root, relative, &unix.OpenHow{
 		Flags: uint64(unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC),
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
 			unix.RESOLVE_NO_MAGICLINKS,
 	})
-	if errors.Is(err, unix.ENOSYS) {
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
 		return openDirectoryByComponents(root, relative)
 	}
 	return fd, err

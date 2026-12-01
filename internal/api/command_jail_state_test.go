@@ -82,6 +82,7 @@ func TestCommandJailHidesEverySessionStateDir(t *testing.T) {
 func TestCommandJailHidesStateRootsWithoutDetachedSession(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("HOME", t.TempDir())
 	supervisorRoot := filepath.Join(stateHome, "agentsh")
 	home := t.TempDir()
 	homeRoot := filepath.Join(home, ".local", "state", "agentsh")
@@ -99,6 +100,113 @@ func TestCommandJailHidesStateRootsWithoutDetachedSession(t *testing.T) {
 	}
 	if len(got) != 2 || !got[supervisorRoot] || !got[homeRoot] {
 		t.Fatalf("state roots not hidden: %+v", jail.HideDirectoryTrees)
+	}
+}
+
+// TestCommandJailHidesRealHomeStateRootBesideXDG covers XDG_STATE_HOME
+// pointing elsewhere in a private-home session. The supervisor user's real
+// ~/.local/state/agentsh, where nix-config keeps its tunnel sockets, is
+// hidden anyway.
+func TestCommandJailHidesRealHomeStateRootBesideXDG(t *testing.T) {
+	base := resolvedTempDir(t)
+	stateHome := filepath.Join(base, "xdg-state")
+	realHome := filepath.Join(base, "home", "alice")
+	privateHome := filepath.Join(base, "private-home")
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("HOME", realHome)
+	xdgRoot := filepath.Join(stateHome, "agentsh")
+	realRoot := filepath.Join(realHome, ".local", "state", "agentsh")
+	jailTestTouch(t,
+		filepath.Join(xdgRoot, "sessions", "session-1", "supervisor.sock"),
+		filepath.Join(realRoot, "tunnels", "abc", "supervisor.sock"),
+	)
+	jailTestMkdirs(t, privateHome)
+	sess := &session.Session{}
+	sess.SetRuntimePaths(privateHome, "", func() error { return nil })
+
+	roots := commandJailStateRoots("", sess)
+	if len(roots) != 2 || !containsString(roots, xdgRoot) || !containsString(roots, realRoot) {
+		t.Fatalf("roots = %v, want %s and %s", roots, xdgRoot, realRoot)
+	}
+	// The real home root follows the same rules: a link to a foreign name
+	// fails closed.
+	if err := os.RemoveAll(realRoot); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(base, "foreign")
+	jailTestMkdirs(t, foreign)
+	if err := os.Symlink(foreign, realRoot); err != nil {
+		t.Fatal(err)
+	}
+	if roots := commandJailStateRoots("", sess); !containsString(roots, realRoot) {
+		t.Fatalf("real home root link to a foreign name did not fail closed: %v", roots)
+	}
+}
+
+// TestCommandJailFollowsMovedPrivateHomeStateRoot covers a command that
+// changes <private home>/.local/state/agentsh. A moved root is masked at its
+// new location whatever its name. Only a root that no longer exists is
+// skipped, and anything else fails closed.
+func TestCommandJailFollowsMovedPrivateHomeStateRoot(t *testing.T) {
+	base := resolvedTempDir(t)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "missing-xdg"))
+	t.Setenv("HOME", filepath.Join(base, "missing-home"))
+	home := filepath.Join(base, "private-home")
+	root := filepath.Join(home, ".local", "state", "agentsh")
+	jailTestMkdirs(t, filepath.Dir(root))
+	sess := &session.Session{}
+	sess.SetRuntimePaths(home, "", func() error { return nil })
+	roots := func() []string { return commandJailStateRoots("", sess) }
+
+	// Missing: nothing to hide.
+	if got := roots(); len(got) != 0 {
+		t.Fatalf("missing root: %v", got)
+	}
+	// A real directory is masked.
+	jailTestMkdirs(t, root)
+	if got := roots(); len(got) != 1 || got[0] != root {
+		t.Fatalf("real root: %v", got)
+	}
+	// Moved to a directory with another name: the new location is masked.
+	moved := filepath.Join(base, "moved-state")
+	if err := os.Rename(root, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, root); err != nil {
+		t.Fatal(err)
+	}
+	if got := roots(); len(got) != 1 || got[0] != moved {
+		t.Fatalf("moved root: %v, want %s", got, moved)
+	}
+	// A dangling link leaves nothing to hide.
+	if err := os.Remove(moved); err != nil {
+		t.Fatal(err)
+	}
+	if got := roots(); len(got) != 0 {
+		t.Fatalf("dangling root link: %v", got)
+	}
+	// A link to a file or to / fails closed: the raw path is kept for the
+	// wrapper to refuse.
+	file := filepath.Join(base, "file")
+	jailTestTouch(t, file)
+	for _, target := range []string{file, string(filepath.Separator)} {
+		if err := os.Remove(root); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, root); err != nil {
+			t.Fatal(err)
+		}
+		if got := roots(); len(got) != 1 || got[0] != root {
+			t.Fatalf("root link to %s: %v, want fail closed", target, got)
+		}
+	}
+	// So does a regular file in its place.
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	jailTestTouch(t, root)
+	if got := roots(); len(got) != 1 || got[0] != root {
+		t.Fatalf("file root: %v, want fail closed", got)
 	}
 }
 
