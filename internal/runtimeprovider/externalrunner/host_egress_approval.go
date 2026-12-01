@@ -96,7 +96,7 @@ func newHostEgressApprovalManager(
 	emit approvals.Emitter,
 ) (*approvals.Manager, error) {
 	if binding == nil {
-		return nil, nil
+		return approvals.New("remote", hostEgressApprovalTimeout, emit), nil
 	}
 	if err := binding.Validate(); err != nil {
 		return nil, err
