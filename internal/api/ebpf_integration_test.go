@@ -64,7 +64,7 @@ func TestEBPFConnectEventFlow(t *testing.T) {
 	)
 
 	// Create command cgroup and attach ebpf via hook.
-	hook := app.cgroupHook(sess.ID, "cmd-test", policy.Limits{})
+	hook := app.cgroupHook(sess.ID, "cmd-test", policy.Limits{}, nil)
 	detach, err := hook(os.Getpid())
 	if err != nil {
 		t.Skipf("ebpf attach failed (likely missing object): %v", err)

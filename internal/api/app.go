@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -75,6 +76,18 @@ type App struct {
 	nethelperRecoveryTokenFile string
 	sessionAbsoluteTimeout     time.Duration
 	sessionTopologyMu          sync.RWMutex
+	// nethelperSwapMu orders strict command network setup against readiness
+	// swaps. Setup holds it shared from the readiness check through helper
+	// registration and attachment recording; preflight and rebind hold it
+	// exclusively only to invalidate or commit readiness and to replace the
+	// binding, never across the disposable probe run.
+	nethelperSwapMu sync.RWMutex
+	// nethelperLeaseExposed names sessions that built a command jail which
+	// could not hide future ephemeral nethelper leases (no runtime base to
+	// mount over). A later bootstrap would create the next lease's credential
+	// where such a command can read it, so those sessions refuse rebinds.
+	nethelperLeaseExposedMu sync.Mutex
+	nethelperLeaseExposed   map[string]struct{}
 	// Deterministic lifecycle seams used only by package tests. Production leaves
 	// these nil and always performs protected-path validation, authenticated RPC,
 	// and the full disposable strict preflight.
@@ -97,7 +110,16 @@ type App struct {
 		types.NethelperRebindRequest,
 		uint64,
 	) (nethelperBinding, error)
-	nethelperRebindPreflightForTest  func(context.Context, string) *types.NetworkEnforcement
+	nethelperRebindPreflightForTest    func(context.Context, string) *types.NetworkEnforcement
+	networkPreflightInvalidatedForTest func(sessionID string)
+	// networkPreflightProbeForTest replaces the platform-dependent disposable
+	// probe after readiness was invalidated; the real finish/commit runs.
+	networkPreflightProbeForTest func(
+		context.Context,
+		string,
+	) (*types.NetworkPreflightEvidence, string, bool)
+	// networkHookEnteredForTest runs when a strict network hook starts.
+	networkHookEnteredForTest        func(sessionID, commandID string)
 	commandBoundarySetupErrorForTest error
 
 	apiKeyAuth *auth.APIKeyAuth
@@ -1648,15 +1670,81 @@ func (a *App) execInSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, resp)
 }
 
-func (a *App) cgroupHook(sessionID string, cmdID string, limits policy.Limits) postStartHook {
-	return a.cgroupHookWithProxyEndpoints(sessionID, cmdID, limits, nil)
+func (a *App) cgroupHook(
+	sessionID string,
+	cmdID string,
+	limits policy.Limits,
+	extra *extraProcConfig,
+) postStartHook {
+	return a.cgroupHookWithProxyEndpoints(sessionID, cmdID, limits, nil, extra)
 }
 
+// errNetworkNotReadyForCommand marks a strict command refused by the network
+// readiness gate before any cgroup or helper resource was created. Such a
+// refusal leaves nothing behind, so it is never recorded as a sticky failure:
+// a preflight or rebind that invalidated readiness meanwhile must not leave
+// the session reporting failed after it succeeds.
+var errNetworkNotReadyForCommand = errors.New("strict network enforcement is not ready")
+
+func networkNotReadyRefusal(detail string) error {
+	return markPreExecEnforcementError(
+		"E_NETWORK_ENFORCEMENT_NOT_READY",
+		fmt.Errorf("%w: %s", errNetworkNotReadyForCommand, detail),
+	)
+}
+
+// enterStrictNetworkSetup is the gate every strict command passes before it
+// registers with the nethelper. It holds the swap lock shared until release
+// is called, across the readiness check, helper registration and attachment
+// recording: a preflight or rebind that invalidates readiness waits for setups
+// already past the gate to finish and be tracked on their binding, and setups
+// arriving later see the invalidated readiness and fail closed.
+//
+// jail is the binding instance the command jail was built for. The jail hides
+// that binding's helper control paths; a rebind since then (for example from a
+// persistent to an ephemeral helper) would leave the new lease's credential
+// visible to the command, so it must not register on the new binding. A nil
+// jail means no jail identity was recorded and is refused.
+func (a *App) enterStrictNetworkSetup(
+	sessionID string,
+	jail *nethelperBindingIdentity,
+) (func(), error) {
+	a.nethelperSwapMu.RLock()
+	release := a.nethelperSwapMu.RUnlock
+	var sess *session.Session
+	ok := false
+	if a.sessions != nil {
+		sess, ok = a.sessions.Get(sessionID)
+	}
+	if !ok {
+		release()
+		return nil, networkNotReadyRefusal(
+			"the strict session is unavailable during pre-exec enforcement",
+		)
+	}
+	if jail == nil || *jail != a.nethelperBinding.identity() {
+		release()
+		return nil, networkNotReadyRefusal(
+			"the command jail was built for a different nethelper binding",
+		)
+	}
+	if !networkEnforcementReadyForCommand(sess.NetworkEnforcement()) {
+		release()
+		return nil, networkNotReadyRefusal("session readiness is not proven")
+	}
+	return release, nil
+}
+
+// cgroupHookWithProxyEndpoints returns the post-start hook that places a
+// command in its cgroup and attaches network enforcement. extra is the
+// command's process configuration; for strict commands it carries the helper
+// binding generation the command jail was built for.
 func (a *App) cgroupHookWithProxyEndpoints(
 	sessionID string,
 	cmdID string,
 	limits policy.Limits,
 	proxyEndpoints *networkProxyEndpoints,
+	extra *extraProcConfig,
 ) postStartHook {
 	if proxyEndpoints != nil {
 		snapshot := *proxyEndpoints
@@ -1677,21 +1765,21 @@ func (a *App) cgroupHookWithProxyEndpoints(
 		return nil
 	}
 	return func(pid int) (func() error, error) {
-		if commandJailRequired(a.cfg) && !strings.HasPrefix(cmdID, "cmd-network-preflight-") {
-			sess, ok := a.sessions.Get(sessionID)
-			if !ok {
-				return nil, markPreExecEnforcementError(
-					"E_NETWORK_ENFORCEMENT_NOT_READY",
-					fmt.Errorf("strict session is unavailable during pre-exec enforcement"),
-				)
+		if a.networkHookEnteredForTest != nil {
+			a.networkHookEnteredForTest(sessionID, cmdID)
+		}
+		if commandJailRequired(a.cfg) && !isNetworkPreflightProbeCommand(cmdID) {
+			// The disposable preflight probe skips the gate because the
+			// preflight runs it itself.
+			var jail *nethelperBindingIdentity
+			if extra != nil && extra.jailBindingKnown {
+				jail = &extra.jailBinding
 			}
-			report := sess.NetworkEnforcement()
-			if !networkEnforcementReadyForCommand(report) {
-				return nil, markPreExecEnforcementError(
-					"E_NETWORK_ENFORCEMENT_NOT_READY",
-					fmt.Errorf("strict network enforcement is not ready"),
-				)
+			release, err := a.enterStrictNetworkSetup(sessionID, jail)
+			if err != nil {
+				return nil, err
 			}
+			defer release()
 		}
 		em := storeEmitter{store: a.store, broker: a.broker}
 		cleanup, err := applyCgroupV2WithProxyEndpoints(
