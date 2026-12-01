@@ -558,25 +558,69 @@ func expandSocketGlobDepth(
 // session temporary directory, so `git worktree add /tmp/x` in one command
 // and a working directory of /tmp/x in the next find the same directory.
 // The command starts in its real path there, which the jail keeps visible.
-// Policy still judges the working directory as /tmp/x, see resolveWorkingDir.
+// Policy judges it by policyWorkingDir.
 func resolveCommandWorkingDir(
 	cfg *config.Config,
 	s *session.Session,
 	reqWorkingDir string,
 ) (string, error) {
-	if s != nil {
-		if rp, ok := privateTmpPath(cfg, s, workingDirVirtual(s, reqWorkingDir)); ok {
-			target, err := resolveToolTarget(rp.Real)
-			if err != nil {
-				return "", fmt.Errorf("resolve working_dir: %w", err)
-			}
-			if err := requireUnderSessionTmp(rp.tmpRoot, target); err != nil {
-				return "", fmt.Errorf("working_dir: %w", err)
-			}
-			return filepath.ToSlash(target), nil
-		}
+	real, _, mapped, err := mapCommandWorkingDir(cfg, s, reqWorkingDir)
+	if mapped || err != nil {
+		return real, err
 	}
 	return resolveWorkingDir(s, reqWorkingDir)
+}
+
+// policyWorkingDir is the working directory command policy and approval
+// origins judge. A mapped /tmp working directory is resolved in the session
+// temporary directory, where the command runs, and named as the jail names
+// it, below /tmp. resolveWorkingDir would follow symlinks in the
+// supervisor's own /tmp instead.
+func policyWorkingDir(
+	cfg *config.Config,
+	s *session.Session,
+	reqWorkingDir string,
+) (string, error) {
+	_, view, mapped, err := mapCommandWorkingDir(cfg, s, reqWorkingDir)
+	if mapped || err != nil {
+		return view, err
+	}
+	return resolveWorkingDir(s, reqWorkingDir)
+}
+
+// mapCommandWorkingDir maps a working directory below /tmp or /var/tmp of a
+// strict jail into the session temporary directory. It returns the real
+// resolved path, the same path below the jail's /tmp, and whether the
+// directory was mapped.
+func mapCommandWorkingDir(
+	cfg *config.Config,
+	s *session.Session,
+	reqWorkingDir string,
+) (string, string, bool, error) {
+	if s == nil {
+		return "", "", false, nil
+	}
+	rp, ok := privateTmpPath(cfg, s, workingDirVirtual(s, reqWorkingDir))
+	if !ok {
+		return "", "", false, nil
+	}
+	target, err := resolveToolTarget(rp.Real)
+	if err != nil {
+		return "", "", true, fmt.Errorf("resolve working_dir: %w", err)
+	}
+	if err := requireUnderSessionTmp(rp.tmpRoot, target); err != nil {
+		return "", "", true, fmt.Errorf("working_dir: %w", err)
+	}
+	root, err := resolveToolTarget(rp.tmpRoot)
+	if err != nil {
+		return "", "", true, fmt.Errorf("resolve session temporary directory: %w", err)
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", "", true, fmt.Errorf("working_dir: %w", err)
+	}
+	view := filepath.Join(rp.tmpView, rel)
+	return filepath.ToSlash(target), filepath.ToSlash(view), true, nil
 }
 
 // requireUnderSessionTmp refuses a resolved path that a symlink led out of

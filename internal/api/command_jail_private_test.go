@@ -616,6 +616,28 @@ func TestCommandWorkingDirUnderTmp(t *testing.T) {
 	if err != nil || got != workspace {
 		t.Fatalf("workspace working dir = %q, %v", got, err)
 	}
+
+	// Policy judges the directory the command runs in, named below /tmp.
+	// A symlink of the same name in the supervisor's own /tmp is ignored.
+	jailTestMkdirs(t, filepath.Join(sessionTmp, "real"), filepath.Join(base, "elsewhere"))
+	if err := os.Symlink("real", filepath.Join(sessionTmp, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "elsewhere"), filepath.Join(tmp, "link")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = policyWorkingDir(cfg, sess, filepath.Join(tmp, "link"))
+	if err != nil || got != filepath.Join(tmp, "real") {
+		t.Fatalf("policy working dir = %q, %v", got, err)
+	}
+	got, err = resolveCommandWorkingDir(cfg, sess, filepath.Join(tmp, "link"))
+	if err != nil || got != filepath.Join(sessionTmp, "real") {
+		t.Fatalf("command working dir through a session tmp link = %q, %v", got, err)
+	}
+	got, err = policyWorkingDir(cfg, sess, workspace)
+	if err != nil || got != workspace {
+		t.Fatalf("policy workspace working dir = %q, %v", got, err)
+	}
 	if err := os.Symlink(base, filepath.Join(sessionTmp, "out")); err != nil {
 		t.Fatal(err)
 	}

@@ -2603,7 +2603,8 @@ func (a *App) execInSessionCoreWithOptions(
 		includeEvents = "all"
 	}
 
-	normalizedPolicyWorkingDir, normalizedPolicyWorkingDirErr := resolveWorkingDir(
+	normalizedPolicyWorkingDir, normalizedPolicyWorkingDirErr := policyWorkingDir(
+		a.cfg,
 		s,
 		req.WorkingDir,
 	)
