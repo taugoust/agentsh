@@ -291,6 +291,10 @@ func configureSupervisorMVP(cfg *config.Config, stateDir, sockPath string) error
 	// the source config requires eBPF enforcement. Required/enforced eBPF is now
 	// preserved so command setup fails closed instead of silently allowing direct
 	// network access.
+	//
+	// DetachedControlOnly below makes server.New skip the TCP listener: auth is
+	// off, so the owner-only Unix socket is the only API transport. The loopback
+	// address is kept only so no inherited wildcard address survives.
 	cfg.Server.HTTP.Addr = "127.0.0.1:0"
 	cfg.Server.GRPC.Enabled = false
 	cfg.Server.UnixSocket.Enabled = true
