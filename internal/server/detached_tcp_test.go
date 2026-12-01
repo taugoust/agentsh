@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -134,6 +135,61 @@ func TestDetachedControlOnlyServerRejectsGRPC(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "grpc") {
 		t.Fatalf("New() error = %v, want grpc rejection", err)
+	}
+}
+
+func TestDetachedControlOnlyServerRejectsPProf(t *testing.T) {
+	cfg, _ := detachedControlOnlyTestConfig(t)
+	cfg.Development.PProf.Enabled = true
+	cfg.Development.PProf.Addr = "127.0.0.1:0"
+	s, err := New(cfg)
+	if err == nil {
+		_ = s.Close()
+		t.Fatal("New() succeeded for a detached server with pprof enabled")
+	}
+	if !strings.Contains(err.Error(), "pprof") {
+		t.Fatalf("New() error = %v, want pprof rejection", err)
+	}
+}
+
+func TestDetachedControlOnlyServerOpensNoTCPListeners(t *testing.T) {
+	cfg, _ := detachedControlOnlyTestConfig(t)
+	s := newDetachedControlOnlyTestServer(t, cfg)
+	if s.httpLn != nil || s.grpcLn != nil || s.pprofLn != nil {
+		t.Fatalf(
+			"detached server has TCP listeners: http=%v grpc=%q pprof=%q",
+			s.httpLn != nil,
+			s.GRPCAddr(),
+			s.PProfAddr(),
+		)
+	}
+	if s.unixLn == nil {
+		t.Fatal("detached server has no unix socket listener")
+	}
+}
+
+// Another uid cannot connect because the socket is owner-only. Changing uid
+// needs privileges the test environment lacks; the VM check
+// detached-supervisor-systemd-recovery connects as another user.
+func TestDetachedControlOnlyServerSocketIsOwnerOnly(t *testing.T) {
+	cfg, _ := detachedControlOnlyTestConfig(t)
+	newDetachedControlOnlyTestServer(t, cfg)
+	info, err := os.Stat(cfg.Server.UnixSocket.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("%s is not a socket: %v", cfg.Server.UnixSocket.Path, info.Mode())
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("socket permissions = %#o, want 0600", perm)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("socket stat has no owner: %T", info.Sys())
+	}
+	if int(st.Uid) != os.Geteuid() {
+		t.Fatalf("socket owner uid = %d, want %d", st.Uid, os.Geteuid())
 	}
 }
 

@@ -923,6 +923,10 @@ func New(cfg *config.Config) (*Server, error) {
 			_ = store.Close()
 			return nil, fmt.Errorf("detached control-only supervisor must not enable grpc")
 		}
+		if cfg.Development.PProf.Enabled {
+			_ = store.Close()
+			return nil, fmt.Errorf("detached control-only supervisor must not enable pprof")
+		}
 		srv.unixOnly = true
 	} else {
 		ln, err := listenHTTP(cfg)
