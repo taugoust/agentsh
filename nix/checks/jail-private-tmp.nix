@@ -407,10 +407,15 @@ pkgs.testers.runNixOSTest {
                      f"{PY} ${probe} /run/user/1000/bus /run/user/1000/systemd/private")
         assert rc == 0 and "CONNECTED" not in out and "VISIBLE" not in out, out
         assert out.count("REFUSED") == 2 and out.count("HIDDEN") == 2, out
-        rc, out = sx("ls -A /run/user; echo ---; ls -A /run/user/1000")
+        rc, out = sx("ls -A /run/user 2>&1; echo ---; ls -A /run/user/1000")
         assert rc == 0, out
         listing = out.split("---")
-        assert listing[0].split() == ["1000"], out
+        if LANDLOCK:
+            # No file rule lets a command list /run/user itself.
+            assert (listing[0].split() == ["1000"] or
+                    "Permission denied" in listing[0]), out
+        else:
+            assert listing[0].split() == ["1000"], out
         assert sorted(listing[1].split()) == ["agentsh-pi-supervised.test", "allowed"], out
 
     with subtest("/run/user is read-only and the jail's runtime dir writable"):
