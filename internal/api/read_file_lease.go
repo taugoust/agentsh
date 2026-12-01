@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -19,13 +21,16 @@ import (
 )
 
 // A read lease lets a byte-range read_file poller, such as a log watch, skip
-// the approval step for one file after an approved read. It never skips file
-// policy or the file identity check.
+// the approval step for one file after an approval that said so. It never
+// skips file policy, a stored deny or the file identity check.
 const (
 	// readLeaseMaxTTL bounds every lease. Longer requests are shortened.
 	readLeaseMaxTTL = 24 * time.Hour
-	// readLeaseMaxPerSession bounds the live leases of one session.
+	// readLeaseMaxPerSession, readLeaseMaxPerLane and readLeaseMaxGlobal bound
+	// the leases held, counting expired leases that are still retained.
 	readLeaseMaxPerSession = 256
+	readLeaseMaxPerLane    = 64
+	readLeaseMaxGlobal     = 4096
 	// readLeaseTombstone keeps an expired lease known for a while so that its
 	// holder is told it expired rather than that it is unknown.
 	readLeaseTombstone = 10 * time.Minute
@@ -34,9 +39,10 @@ const (
 	readLeaseFallbackFail     = "fail"
 	readLeaseFallbackApproval = "approval"
 
-	toolErrorReadLeaseInvalid  = "read_lease_invalid"
-	toolErrorReadLeaseExpired  = "read_lease_expired"
-	toolErrorReadLeaseMismatch = "read_lease_mismatch"
+	toolErrorReadLeaseInvalid       = "read_lease_invalid"
+	toolErrorReadLeaseExpired       = "read_lease_expired"
+	toolErrorReadLeaseMismatch      = "read_lease_mismatch"
+	toolErrorReadLeasePolicyChanged = "read_lease_policy_changed"
 )
 
 // readLeaseRequest is the read_file "lease" field. TTLMS asks for a new
@@ -77,11 +83,14 @@ type readLease struct {
 	sessionID  string
 	sessionRef *session.Session
 	lane       readLeaseLane
-	// path is the resolved request path and target the same path with every
-	// symlink resolved.
-	path      string
-	target    string
-	identity  fileIdentity
+	// path is the resolved request path and target the file opened at grant,
+	// with every symlink resolved.
+	path     string
+	target   string
+	identity fileIdentity
+	// rules maps each path whose approval the lease replaces to the policy
+	// rule that asked for it.
+	rules     map[string]string
 	expiresAt time.Time
 	// stop cancels the child revocation hook; guarded by readLeaseStore.mu.
 	stop func() bool
@@ -104,6 +113,10 @@ var (
 		code:    toolErrorReadLeaseExpired,
 		message: "read lease expired",
 	}
+	errReadLeasePolicyChanged = &readLeaseRefusal{
+		code:    toolErrorReadLeasePolicyChanged,
+		message: "file policy changed since the read lease was granted",
+	}
 )
 
 func readLeaseMismatch(what string) *readLeaseRefusal {
@@ -114,15 +127,20 @@ func readLeaseMismatch(what string) *readLeaseRefusal {
 }
 
 // readLeaseStore holds leases by the SHA-256 digest of their token; the token
-// itself is never stored or logged.
+// itself is never stored or logged. bySession indexes the same leases.
 type readLeaseStore struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	leases map[[32]byte]*readLease
+	mu        sync.Mutex
+	now       func() time.Time
+	leases    map[[32]byte]*readLease
+	bySession map[string]map[[32]byte]*readLease
 }
 
 func newReadLeaseStore() *readLeaseStore {
-	return &readLeaseStore{now: time.Now, leases: make(map[[32]byte]*readLease)}
+	return &readLeaseStore{
+		now:       time.Now,
+		leases:    make(map[[32]byte]*readLease),
+		bySession: make(map[string]map[[32]byte]*readLease),
+	}
 }
 
 func (a *App) readLeaseStore() *readLeaseStore {
@@ -185,6 +203,12 @@ func (s *readLeaseStore) removeLocked(lease *readLease) {
 		return
 	}
 	delete(s.leases, lease.digest)
+	if session := s.bySession[lease.sessionID]; session != nil {
+		delete(session, lease.digest)
+		if len(session) == 0 {
+			delete(s.bySession, lease.sessionID)
+		}
+	}
 	if lease.stop != nil {
 		lease.stop()
 		lease.stop = nil
@@ -203,12 +227,16 @@ func (s *readLeaseStore) end(lease *readLease) bool {
 	return stored
 }
 
-func (s *readLeaseStore) endMatching(match func(*readLease) bool) []*readLease {
+// endSession removes the leases of one session that match.
+func (s *readLeaseStore) endSession(
+	sessionID string,
+	match func(*readLease) bool,
+) []*readLease {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ended []*readLease
-	for _, lease := range s.leases {
-		if match(lease) {
+	for _, lease := range s.bySession[sessionID] {
+		if match == nil || match(lease) {
 			s.removeLocked(lease)
 			ended = append(ended, lease)
 		}
@@ -216,12 +244,26 @@ func (s *readLeaseStore) endMatching(match func(*readLease) bool) []*readLease {
 	return ended
 }
 
-// grant stores a new lease and returns it with its token. It returns an
-// empty token when the session already holds the maximum number of leases.
-func (s *readLeaseStore) grant(lease *readLease, ttl time.Duration) (*readLease, string, error) {
+// sweepLocked drops leases that expired longer than readLeaseTombstone ago.
+func (s *readLeaseStore) sweepLocked(leases map[[32]byte]*readLease, now time.Time) {
+	for _, lease := range leases {
+		if now.Sub(lease.expiresAt) > readLeaseTombstone {
+			s.removeLocked(lease)
+		}
+	}
+}
+
+// grant stores a new lease and returns it with its token. It returns a nil
+// lease and the exceeded limit when the store, the session or the lane
+// already holds the maximum number of leases, expired ones included until
+// they are swept.
+func (s *readLeaseStore) grant(
+	lease *readLease,
+	ttl time.Duration,
+) (*readLease, string, string, error) {
 	var secret [readLeaseTokenSize]byte
 	if _, err := io.ReadFull(rand.Reader, secret[:]); err != nil {
-		return nil, "", fmt.Errorf("generate read lease: %w", err)
+		return nil, "", "", fmt.Errorf("generate read lease: %w", err)
 	}
 	token := base64.RawURLEncoding.EncodeToString(secret[:])
 	lease.digest = sha256.Sum256([]byte(token))
@@ -230,27 +272,40 @@ func (s *readLeaseStore) grant(lease *readLease, ttl time.Duration) (*readLease,
 	defer s.mu.Unlock()
 	now := s.now()
 	lease.expiresAt = now.Add(ttl)
-	live := 0
-	for _, existing := range s.leases {
-		if now.Sub(existing.expiresAt) > readLeaseTombstone {
-			s.removeLocked(existing)
-			continue
-		}
-		if existing.sessionID == lease.sessionID && now.Before(existing.expiresAt) {
-			live++
+	s.sweepLocked(s.bySession[lease.sessionID], now)
+	if len(s.leases) >= readLeaseMaxGlobal {
+		s.sweepLocked(s.leases, now)
+	}
+	if len(s.leases) >= readLeaseMaxGlobal {
+		return nil, "", "global", nil
+	}
+	session := s.bySession[lease.sessionID]
+	if len(session) >= readLeaseMaxPerSession {
+		return nil, "", "session", nil
+	}
+	lane := 0
+	for _, existing := range session {
+		if existing.lane == lease.lane {
+			lane++
 		}
 	}
-	if live >= readLeaseMaxPerSession {
-		return nil, "", nil
+	if lane >= readLeaseMaxPerLane {
+		return nil, "", "lane", nil
 	}
 	if _, exists := s.leases[lease.digest]; exists {
-		return nil, "", errors.New("read lease collision")
+		return nil, "", "", errors.New("read lease collision")
+	}
+	if session == nil {
+		session = make(map[[32]byte]*readLease)
+		s.bySession[lease.sessionID] = session
 	}
 	s.leases[lease.digest] = lease
-	return lease, token, nil
+	session[lease.digest] = lease
+	return lease, token, "", nil
 }
 
-// watchRevocation ends lease when its child capability's lifecycle ends.
+// watchReadLeaseRevocation ends lease when its child capability's lifecycle
+// ends.
 func (a *App) watchReadLeaseRevocation(lease *readLease, lifecycle context.Context) {
 	if lifecycle == nil {
 		return
@@ -273,14 +328,12 @@ func (a *App) endReadLeasesForSession(sessionID string) {
 	if a == nil || sessionID == "" {
 		return
 	}
-	a.readLeaseStore().endMatching(func(lease *readLease) bool {
-		return lease.sessionID == sessionID
-	})
+	a.readLeaseStore().endSession(sessionID, nil)
 }
 
 func (a *App) endReadLeasesForCapability(sessionID string, capability [32]byte) {
-	ended := a.readLeaseStore().endMatching(func(lease *readLease) bool {
-		return lease.sessionID == sessionID && lease.lane.capability == capability
+	ended := a.readLeaseStore().endSession(sessionID, func(lease *readLease) bool {
+		return lease.lane.capability == capability
 	})
 	for _, lease := range ended {
 		a.auditReadLeaseEnd(context.Background(), lease, "child_revoked", nil)
@@ -301,13 +354,29 @@ func (a *App) auditReadLeaseEnd(
 		})
 }
 
-// readLeaseGate travels in the read_file request context so file policy can
-// skip the approval step for a leased read and record approvals that may back
-// a new lease.
+// readLeaseApproval is one approval, fresh or stored, that covered a path of
+// a read. offered says the approval request told the approver about the
+// lease.
+type readLeaseApproval struct {
+	id      string
+	path    string
+	rule    string
+	offered bool
+}
+
+// readLeaseGate travels in the read_file request context. File policy asks it
+// whether a presented lease replaces an approval, and records approvals that
+// may back a new lease.
 type readLeaseGate struct {
-	skipApproval bool
-	mu           sync.Mutex
-	approvals    []string
+	mu sync.Mutex
+	// lease is the presented lease, until policy ends it.
+	lease            *readLease
+	fallbackApproval bool
+	// ended is why policy ended the lease during this read.
+	ended string
+	// offerTTL is the lease an approval request offers, or zero.
+	offerTTL  time.Duration
+	approvals []readLeaseApproval
 }
 
 type readLeaseGateKey struct{}
@@ -320,27 +389,70 @@ func readLeaseGateFrom(ctx context.Context) *readLeaseGate {
 	return gate
 }
 
-// readLeaseSkipsApproval reports whether a valid lease for this exact read
-// replaces the approval step. Policy deny is decided before this.
-func readLeaseSkipsApproval(ctx context.Context, operation string) bool {
+// readLeaseCoversApproval reports whether the presented lease replaces the
+// approval that rule asks for on path. It does only when the lease was
+// granted after approving that path under that same rule. Otherwise the lease
+// ends; with fallback "approval" the caller asks for approval as usual, else
+// the read is refused with read_lease_policy_changed.
+func readLeaseCoversApproval(ctx context.Context, operation, path, rule string) (bool, error) {
 	gate := readLeaseGateFrom(ctx)
-	return gate != nil && gate.skipApproval && operation == "read"
+	if gate == nil || operation != "read" {
+		return false, nil
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if gate.lease == nil {
+		return false, nil
+	}
+	if approved, ok := gate.lease.rules[path]; ok && approved == rule {
+		return true, nil
+	}
+	gate.ended = "policy_changed"
+	gate.lease = nil
+	if gate.fallbackApproval {
+		return false, nil
+	}
+	return false, errReadLeasePolicyChanged
 }
 
-// noteReadLeaseApproval records an approval, fresh or stored, that covered
-// this read and can back a new lease.
-func noteReadLeaseApproval(ctx context.Context, approval string) {
+// readLeaseStoredDeny ends the presented lease after a stored decision denied
+// the read.
+func readLeaseStoredDeny(ctx context.Context) {
+	if gate := readLeaseGateFrom(ctx); gate != nil {
+		gate.mu.Lock()
+		if gate.lease != nil {
+			gate.ended = "stored_deny"
+			gate.lease = nil
+		}
+		gate.mu.Unlock()
+	}
+}
+
+// readLeaseApprovalOffer returns the lease fields for an approval request and
+// a note for its message, or nil when the read does not ask for a lease.
+func readLeaseApprovalOffer(ctx context.Context) (map[string]any, string) {
+	gate := readLeaseGateFrom(ctx)
+	if gate == nil || gate.offerTTL <= 0 {
+		return nil, ""
+	}
+	note := fmt.Sprintf(
+		"Approving also lets the same caller repeat reads of this exact file "+
+			"without asking again for up to %s.",
+		gate.offerTTL,
+	)
+	return map[string]any{
+		"lease_ttl_ms": gate.offerTTL.Milliseconds(),
+		"lease_note":   note,
+	}, note
+}
+
+// noteReadLeaseApproval records an approval that covered this read.
+func noteReadLeaseApproval(ctx context.Context, approval readLeaseApproval) {
 	if gate := readLeaseGateFrom(ctx); gate != nil {
 		gate.mu.Lock()
 		gate.approvals = append(gate.approvals, approval)
 		gate.mu.Unlock()
 	}
-}
-
-func (g *readLeaseGate) approvalIDs() []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return append([]string(nil), g.approvals...)
 }
 
 // readLeaseCall is the lease state of one read_file request. A nil call is a
@@ -354,6 +466,11 @@ type readLeaseCall struct {
 	lane      readLeaseLane
 	lifecycle context.Context
 	gate      *readLeaseGate
+	// path and target are the request path and its symlink target resolved
+	// before file policy was checked.
+	path     string
+	target   string
+	targetOK bool
 	// lease is the presented lease this read uses, if it was accepted.
 	lease *readLease
 	// refused is why a presented lease was refused under fallback "approval".
@@ -366,6 +483,13 @@ func resolvedLeaseTarget(path string) (string, bool) {
 		return path, false
 	}
 	return filepath.Clean(target), true
+}
+
+func readLeaseTTL(ttlMS int64) time.Duration {
+	if ttlMS >= readLeaseMaxTTL.Milliseconds() {
+		return readLeaseMaxTTL
+	}
+	return time.Duration(ttlMS) * time.Millisecond
 }
 
 // beginReadLease validates the lease field of a byte-range read and checks a
@@ -408,10 +532,18 @@ func (a *App) beginReadLease(
 	}
 	call := &readLeaseCall{
 		app: a, req: lr, actor: req.Actor, sessionID: sessionID, session: sess,
-		lane: readLeaseLaneFor(claim), gate: &readLeaseGate{},
+		lane: readLeaseLaneFor(claim),
+		gate: &readLeaseGate{
+			fallbackApproval: lr.Fallback == readLeaseFallbackApproval,
+			offerTTL:         readLeaseTTL(lr.TTLMS),
+		},
 	}
 	if claim != nil {
 		call.lifecycle = claim.lifecycle
+	}
+	if rp, err := resolveToolPath(sess, req.Path, req.Cwd); err == nil {
+		call.path = rp.Real
+		call.target, call.targetOK = resolvedLeaseTarget(rp.Real)
 	}
 	if lr.Token == "" {
 		return call, true
@@ -424,7 +556,7 @@ func (a *App) beginReadLease(
 		refusal = call.matchRequest(lease, req)
 		if refusal == nil {
 			call.lease = lease
-			call.gate.skipApproval = true
+			call.gate.lease = lease
 			return call, true
 		}
 	}
@@ -438,11 +570,10 @@ func (a *App) beginReadLease(
 
 // matchRequest checks that the request names the leased file.
 func (c *readLeaseCall) matchRequest(lease *readLease, req fileToolRequest) *readLeaseRefusal {
-	rp, err := resolveToolPath(c.session, req.Path, req.Cwd)
-	if err != nil || rp.Real != lease.path {
+	if c.path == "" || c.path != lease.path {
 		return readLeaseMismatch("path")
 	}
-	if target, ok := resolvedLeaseTarget(rp.Real); ok && target != lease.target {
+	if c.targetOK && c.target != lease.target {
 		return readLeaseMismatch("path")
 	}
 	if req.ExpectDevice != nil &&
@@ -459,10 +590,46 @@ func (c *readLeaseCall) context(ctx context.Context) context.Context {
 	return context.WithValue(ctx, readLeaseGateKey{}, c.gate)
 }
 
+// policyEnded ends the presented lease if file policy ended it during this
+// read, and returns the refusal to report when the read itself failed for
+// that reason.
+func (c *readLeaseCall) policyEnded(ctx context.Context, err error) *readLeaseRefusal {
+	if c == nil || c.lease == nil {
+		return nil
+	}
+	c.gate.mu.Lock()
+	ended := c.gate.ended
+	c.gate.mu.Unlock()
+	if ended == "" {
+		return nil
+	}
+	lease := c.lease
+	c.lease = nil
+	if c.app.readLeaseStore().end(lease) {
+		c.app.auditReadLeaseEnd(ctx, lease, ended, c.actor)
+	}
+	var refusal *readLeaseRefusal
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	if ended == "policy_changed" {
+		c.refused = errReadLeasePolicyChanged
+	}
+	return nil
+}
+
 // checkResolved confirms that the path file policy was checked for is the
 // leased one. It writes the refusal and returns false otherwise.
-func (c *readLeaseCall) checkResolved(w http.ResponseWriter, rp resolvedToolPath) bool {
-	if c == nil || c.lease == nil || rp.Real == c.lease.path {
+func (c *readLeaseCall) checkResolved(
+	ctx context.Context,
+	w http.ResponseWriter,
+	rp resolvedToolPath,
+) bool {
+	if c == nil {
+		return true
+	}
+	c.policyEnded(ctx, nil)
+	if c.lease == nil || rp.Real == c.lease.path {
 		return true
 	}
 	writeReadLeaseRefusal(w, readLeaseMismatch("path"), rp.Virtual)
@@ -490,7 +657,12 @@ func (c *readLeaseCall) identityChanged(ctx context.Context) {
 
 // finish records the use of a lease, or grants one after an approved read,
 // and reports it in result["lease"].
-func (c *readLeaseCall) finish(ctx context.Context, rp resolvedToolPath, result map[string]any) {
+func (c *readLeaseCall) finish(
+	ctx context.Context,
+	rp resolvedToolPath,
+	f *os.File,
+	result map[string]any,
+) {
 	if c == nil {
 		return
 	}
@@ -509,7 +681,7 @@ func (c *readLeaseCall) finish(ctx context.Context, rp resolvedToolPath, result 
 		info["code"] = c.refused.code
 	}
 	if c.req.TTLMS > 0 {
-		info = c.grant(ctx, rp, result)
+		info = c.grant(ctx, rp, f, result)
 		if c.refused != nil {
 			info["refused_code"] = c.refused.code
 		}
@@ -517,34 +689,62 @@ func (c *readLeaseCall) finish(ctx context.Context, rp resolvedToolPath, result 
 	result["lease"] = info
 }
 
+func notGranted(reason string) map[string]any {
+	return map[string]any{"status": "not_granted", "reason": reason}
+}
+
+// openedTarget is the path of the file f, as the kernel names it.
+func openedTarget(f *os.File) (string, error) {
+	return os.Readlink(filepath.Join("/proc/self/fd", strconv.Itoa(int(f.Fd()))))
+}
+
 func (c *readLeaseCall) grant(
 	ctx context.Context,
 	rp resolvedToolPath,
+	f *os.File,
 	result map[string]any,
 ) map[string]any {
-	approvalIDs := c.gate.approvalIDs()
-	if len(approvalIDs) == 0 {
-		return map[string]any{"status": "not_granted", "reason": "approval_not_required"}
+	c.gate.mu.Lock()
+	approvals := append([]readLeaseApproval(nil), c.gate.approvals...)
+	c.gate.mu.Unlock()
+	if len(approvals) == 0 {
+		return notGranted("approval_not_required")
+	}
+	// Only an approver who was told about the lease grants one. A stored
+	// decision already answers repeated reads without asking.
+	rules := make(map[string]string, len(approvals))
+	approvalIDs := make([]string, 0, len(approvals))
+	for _, approval := range approvals {
+		if !approval.offered {
+			return notGranted("stored_approval")
+		}
+		rules[approval.path] = approval.rule
+		approvalIDs = append(approvalIDs, approval.id)
 	}
 	device, deviceOK := result["device"].(uint64)
 	inode, inodeOK := result["inode"].(uint64)
 	if !deviceOK || !inodeOK || rp.OutputArtifact {
-		return map[string]any{"status": "not_granted", "reason": "unsupported_file"}
+		return notGranted("unsupported_file")
 	}
-	ttl := readLeaseMaxTTL
-	if c.req.TTLMS < readLeaseMaxTTL.Milliseconds() {
-		ttl = time.Duration(c.req.TTLMS) * time.Millisecond
+	// The opened file must be the one the path resolved to when policy was
+	// checked; a symlink swapped in between gets no lease.
+	target, err := openedTarget(f)
+	if err != nil || rp.Real != c.path || target != c.target {
+		return notGranted("target_changed")
 	}
-	target, _ := resolvedLeaseTarget(rp.Real)
-	lease, token, err := c.app.readLeaseStore().grant(&readLease{
+	ttl := readLeaseTTL(c.req.TTLMS)
+	lease, token, limit, err := c.app.readLeaseStore().grant(&readLease{
 		sessionID: c.sessionID, sessionRef: c.session, lane: c.lane,
 		path: rp.Real, target: target, identity: fileIdentity{device: device, inode: inode},
+		rules: rules,
 	}, ttl)
 	if err != nil {
-		return map[string]any{"status": "not_granted", "reason": "internal_error"}
+		return notGranted("internal_error")
 	}
 	if lease == nil {
-		return map[string]any{"status": "not_granted", "reason": "lease_limit"}
+		info := notGranted("lease_limit")
+		info["limit"] = limit
+		return info
 	}
 	c.app.watchReadLeaseRevocation(lease, c.lifecycle)
 	expiresAt := lease.expiresAt.UTC().Format(time.RFC3339Nano)
@@ -553,6 +753,7 @@ func (c *readLeaseCall) grant(
 			"lease_id":   lease.id,
 			"lane":       lease.lane.name(),
 			"real_path":  lease.path,
+			"target":     lease.target,
 			"device":     device,
 			"inode":      inode,
 			"ttl_ms":     ttl.Milliseconds(),

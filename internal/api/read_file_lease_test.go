@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,10 @@ type readLeaseFixture struct {
 	approve atomic.Bool
 	// clock is added to the lease store's clock.
 	clock atomic.Int64
+	// pending lists the approval requests answered, in order.
+	pending []approvals.Request
+	// beforeAnswer runs before each approval is answered.
+	beforeAnswer func()
 }
 
 func newReadLeaseFixture(t *testing.T) *readLeaseFixture {
@@ -66,12 +71,18 @@ func newReadLeaseFixture(t *testing.T) *readLeaseFixture {
 // setPolicy makes reads of watched.log need the given decision.
 func (f *readLeaseFixture) setPolicy(t *testing.T, decision string) {
 	t.Helper()
+	f.setPolicyRule(t, "watched-"+decision, decision)
+}
+
+// setPolicyRule makes reads of watched.log need decision under rule.
+func (f *readLeaseFixture) setPolicyRule(t *testing.T, rule, decision string) {
+	t.Helper()
 	engine, err := policy.NewEngine(&policy.Policy{
 		Version: 1,
 		Name:    "read-lease",
 		FileRules: []policy.FileRule{
 			{
-				Name:       "watched-" + decision,
+				Name:       rule,
 				Paths:      []string{"/**/watched.log"},
 				Operations: []string{"read"},
 				Decision:   decision,
@@ -99,24 +110,7 @@ func (f *readLeaseFixture) call(
 ) (*httptest.ResponseRecorder, int) {
 	t.Helper()
 	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		ctx := context.WithValue(
-			context.Background(),
-			ctxKeyUnixPeer,
-			unixHTTPPeer{PID: os.Getpid(), Supported: true},
-		)
-		req := httptest.NewRequest(
-			http.MethodPost,
-			"/api/v1/sessions/"+sessionID+"/tools/"+tool,
-			strings.NewReader(body),
-		).WithContext(ctx)
-		for key, value := range header {
-			req.Header.Set(key, value)
-		}
-		rec := httptest.NewRecorder()
-		f.handler.ServeHTTP(rec, req)
-		done <- rec
-	}()
+	go func() { done <- f.serve(sessionID, tool, body, header) }()
 	raised := 0
 	deadline := time.After(5 * time.Second)
 	for {
@@ -127,12 +121,39 @@ func (f *readLeaseFixture) call(
 			t.Fatal("request did not finish")
 		case <-time.After(2 * time.Millisecond):
 			for _, pending := range f.app.approvals.ListPendingForSession(sessionID) {
+				if f.beforeAnswer != nil {
+					f.beforeAnswer()
+				}
+				f.pending = append(f.pending, pending)
 				if f.app.approvals.Resolve(pending.ID, f.approve.Load(), "test") {
 					raised++
 				}
 			}
 		}
 	}
+}
+
+// serve serves one request without answering approvals.
+func (f *readLeaseFixture) serve(
+	sessionID, tool, body string,
+	header map[string]string,
+) *httptest.ResponseRecorder {
+	ctx := context.WithValue(
+		context.Background(),
+		ctxKeyUnixPeer,
+		unixHTTPPeer{PID: os.Getpid(), Supported: true},
+	)
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/sessions/"+sessionID+"/tools/"+tool,
+		strings.NewReader(body),
+	).WithContext(ctx)
+	for key, value := range header {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	return rec
 }
 
 func (f *readLeaseFixture) read(
@@ -238,18 +259,54 @@ func TestReadFileLease_GrantAndReuseSkipsApproval(t *testing.T) {
 	}
 }
 
-func TestReadFileLease_ScopedApprovalGrants(t *testing.T) {
-	f := newReadLeaseFixture(t)
+func (f *readLeaseFixture) storeScoped(t *testing.T, approved bool) {
+	t.Helper()
 	scope, ok := fileApprovalScope("read", f.path, "watched-approve")
 	if !ok {
 		t.Fatal("no approval scope")
 	}
-	if !f.app.approvals.SetScoped(context.Background(), f.sess.ID, "", scope, true, "", "") {
+	if !f.app.approvals.SetScoped(
+		context.Background(), f.sess.ID, "", scope, approved, "", "",
+	) {
 		t.Fatal("SetScoped failed")
 	}
+}
+
+// A stored decision was never shown the lease, so it grants none; it already
+// answers repeated reads without asking.
+func TestReadFileLease_StoredApprovalDoesNotGrant(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	f.storeScoped(t, true)
 	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":1000}`), nil)
-	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "granted" {
-		t.Fatalf("scoped grant raised %d, lease = %#v", raised, info)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "not_granted" ||
+		info["reason"] != "stored_approval" || info["token"] != nil {
+		t.Fatalf("stored approval raised %d, lease = %#v", raised, info)
+	}
+	if f.leaseCount() != 0 {
+		t.Fatal("stored approval granted a lease")
+	}
+}
+
+// The approval request tells the approver how long the lease lasts.
+func TestReadFileLease_ApprovalShowsLease(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	f.grant(t, nil)
+	if len(f.pending) != 1 {
+		t.Fatalf("pending = %#v", f.pending)
+	}
+	request := f.pending[0]
+	note, _ := request.Fields["lease_note"].(string)
+	if request.Fields["lease_ttl_ms"] != int64(60000) ||
+		!strings.Contains(note, "repeat reads of this exact file") ||
+		!strings.Contains(note, "1m0s") || !strings.Contains(request.Message, note) {
+		t.Fatalf("approval request = %#v", request)
+	}
+
+	// A read that asks for no lease offers none.
+	f.read(t, `{"path":"watched.log","byte_offset":0}`, nil)
+	if len(f.pending) != 2 || f.pending[1].Fields["lease_ttl_ms"] != nil ||
+		strings.Contains(f.pending[1].Message, "repeat reads") {
+		t.Fatalf("plain approval request = %#v", f.pending[1])
 	}
 }
 
@@ -517,5 +574,271 @@ func TestReadFileLease_RejectsInvalidRequests(t *testing.T) {
 			raised != 0 {
 			t.Fatalf("%s: status = %d body = %s", body, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// A stored deny made after the grant refuses the read and ends the lease.
+func TestReadFileLease_StoredDenyEndsLease(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	f.storeScoped(t, false)
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	response := decodeToolResponse(t, rec.Body.Bytes())
+	if rec.Code != http.StatusForbidden || response.Code != toolErrorApprovalDenied ||
+		response.Result != nil || raised != 0 {
+		t.Fatalf("stored deny = %d raised %d body %s", rec.Code, raised, rec.Body.String())
+	}
+	if f.leaseCount() != 0 {
+		t.Fatal("stored deny kept the lease")
+	}
+	if ended := f.events(t, "read_file_lease_ended"); len(ended) != 1 ||
+		ended[0].Fields["reason"] != "stored_deny" {
+		t.Fatalf("ended events = %#v", ended)
+	}
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseInvalid)
+}
+
+// A lease replaces only an approval asked for by the rule it was granted
+// under; after a policy swap a new rule asks again.
+func TestReadFileLease_PolicySwapEndsLease(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+
+	// Reloading the same rule keeps the lease.
+	f.setPolicy(t, "approve")
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
+		t.Fatalf("same rule raised %d, lease = %#v", raised, info)
+	}
+
+	f.setPolicyRule(t, "narrower-approve", "approve")
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeasePolicyChanged)
+	if f.leaseCount() != 0 {
+		t.Fatal("policy swap kept the lease")
+	}
+
+	// With fallback "approval" the read asks again and can get a new lease.
+	f.setPolicy(t, "approve")
+	token = f.grant(t, nil)
+	f.setPolicyRule(t, "narrower-approve", "approve")
+	rec, raised = f.read(t, leaseBody("watched.log", fmt.Sprintf(
+		`{"token":%q,"fallback":"approval","ttl_ms":1000}`, token,
+	)), nil)
+	info := leaseInfo(t, rec)
+	if raised != 1 || info["status"] != "granted" ||
+		info["refused_code"] != toolErrorReadLeasePolicyChanged {
+		t.Fatalf("fallback raised %d, lease = %#v", raised, info)
+	}
+	if f.leaseCount() != 1 {
+		t.Fatalf("leases = %d, want only the new one", f.leaseCount())
+	}
+}
+
+// A symlink swapped between the policy check and the open gets no lease, and
+// a lease ends being usable once its symlink points elsewhere.
+func TestReadFileLease_SymlinkSwap(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	first := filepath.Join(f.workspace, "first.txt")
+	second := filepath.Join(f.workspace, "second.txt")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pointAt := func(target string) {
+		t.Helper()
+		tmp := f.path + ".tmp"
+		if err := os.Symlink(target, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, f.path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pointAt(first)
+	f.beforeAnswer = func() { pointAt(second) }
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":1000}`), nil)
+	if info := leaseInfo(t, rec); raised != 1 || info["status"] != "not_granted" ||
+		info["reason"] != "target_changed" {
+		t.Fatalf("swapped grant raised %d, lease = %#v", raised, info)
+	}
+	if f.leaseCount() != 0 {
+		t.Fatal("swapped grant stored a lease")
+	}
+
+	f.beforeAnswer = nil
+	pointAt(first)
+	token := f.grant(t, nil)
+	store := f.app.readLeaseStore()
+	store.mu.Lock()
+	for _, lease := range store.leases {
+		if want, _ := filepath.EvalSymlinks(first); lease.target != want {
+			t.Errorf("lease target = %q, want %q", lease.target, want)
+		}
+	}
+	store.mu.Unlock()
+	pointAt(second)
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseMismatch)
+}
+
+func limitTestLease(sessionID, lane string) *readLease {
+	return &readLease{sessionID: sessionID, lane: readLeaseLane{id: lane}}
+}
+
+func grantLimitTestLease(
+	t *testing.T,
+	store *readLeaseStore,
+	sessionID, lane string,
+	ttl time.Duration,
+) string {
+	t.Helper()
+	lease, _, limit, err := store.grant(limitTestLease(sessionID, lane), ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease == nil {
+		return limit
+	}
+	return ""
+}
+
+func TestReadFileLease_Limits(t *testing.T) {
+	store := newReadLeaseStore()
+	lanes := readLeaseMaxPerSession / readLeaseMaxPerLane
+	for lane := 0; lane < lanes; lane++ {
+		name := fmt.Sprintf("lane-%d", lane)
+		for i := 0; i < readLeaseMaxPerLane; i++ {
+			if limit := grantLimitTestLease(t, store, "s0", name, time.Hour); limit != "" {
+				t.Fatalf("lane %d lease %d refused by %s limit", lane, i, limit)
+			}
+		}
+		// The last lane fills the session, whose limit applies first.
+		want := "lane"
+		if lane == lanes-1 {
+			want = "session"
+		}
+		if limit := grantLimitTestLease(t, store, "s0", name, time.Hour); limit != want {
+			t.Fatalf("lane %d over its limit: %q, want %q", lane, limit, want)
+		}
+	}
+	if limit := grantLimitTestLease(t, store, "s0", "another", time.Hour); limit != "session" {
+		t.Fatalf("session over its limit: %q", limit)
+	}
+	if len(store.leases) != readLeaseMaxPerSession ||
+		len(store.bySession["s0"]) != readLeaseMaxPerSession {
+		t.Fatalf("leases = %d", len(store.leases))
+	}
+
+	for session := 1; len(store.leases) < readLeaseMaxGlobal; session++ {
+		id := fmt.Sprintf("s%d", session)
+		for i := 0; i < readLeaseMaxPerLane && len(store.leases) < readLeaseMaxGlobal; i++ {
+			if limit := grantLimitTestLease(t, store, id, "", time.Hour); limit != "" {
+				t.Fatalf("session %s refused by %s limit", id, limit)
+			}
+		}
+	}
+	if limit := grantLimitTestLease(t, store, "fresh", "", time.Hour); limit != "global" {
+		t.Fatalf("store over its limit: %q", limit)
+	}
+	store.endSession("s0", nil)
+	if limit := grantLimitTestLease(t, store, "fresh", "", time.Hour); limit != "" ||
+		len(store.bySession["s0"]) != 0 {
+		t.Fatalf("grant after ending a session: %q", limit)
+	}
+}
+
+// Expired leases count toward the limits until they are swept, so repeated
+// short leases cannot grow the store.
+func TestReadFileLease_ExpiredLeasesCountUntilSwept(t *testing.T) {
+	store := newReadLeaseStore()
+	var offset atomic.Int64
+	store.now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	for i := 0; i < readLeaseMaxPerLane; i++ {
+		if limit := grantLimitTestLease(t, store, "s", "", time.Second); limit != "" {
+			t.Fatalf("lease %d refused by %s limit", i, limit)
+		}
+	}
+	offset.Store(int64(time.Minute))
+	if limit := grantLimitTestLease(t, store, "s", "", time.Second); limit != "lane" {
+		t.Fatalf("expired leases not counted: %q", limit)
+	}
+	offset.Store(int64(readLeaseTombstone + 2*time.Minute))
+	if limit := grantLimitTestLease(t, store, "s", "", time.Second); limit != "" {
+		t.Fatalf("swept leases still counted: %q", limit)
+	}
+	if len(store.leases) != 1 || len(store.bySession["s"]) != 1 {
+		t.Fatalf("leases = %d, session = %d", len(store.leases), len(store.bySession["s"]))
+	}
+}
+
+// The limit is reported to the caller.
+func TestReadFileLease_LimitReported(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	store := f.app.readLeaseStore()
+	for i := 0; i < readLeaseMaxPerLane; i++ {
+		if limit := grantLimitTestLease(t, store, f.sess.ID, "", time.Hour); limit != "" {
+			t.Fatalf("lease %d refused by %s limit", i, limit)
+		}
+	}
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":1000}`), nil)
+	if info := leaseInfo(t, rec); raised != 1 || info["status"] != "not_granted" ||
+		info["reason"] != "lease_limit" || info["limit"] != "lane" {
+		t.Fatalf("limited grant raised %d, lease = %#v", raised, info)
+	}
+}
+
+// Reads racing a rotation never return the new file under the lease.
+func TestReadFileLease_ConcurrentIdentityChange(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	body := leaseBody("watched.log", tokenLease(token, ""))
+	const readers = 8
+	results := make(chan *httptest.ResponseRecorder, readers*40)
+	var wg sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				results <- f.serve(f.sess.ID, "read_file", body, nil)
+			}
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := os.Rename(f.path, f.path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.path, []byte("NEWNEWNEW"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	close(results)
+	for rec := range results {
+		response := decodeToolResponse(t, rec.Body.Bytes())
+		switch {
+		case rec.Code == http.StatusOK:
+			if got := byteRangeContent(t, resultMap(t, response)); got != "0123456789" {
+				t.Fatalf("leased read returned %q", got)
+			}
+		case rec.Code == http.StatusConflict &&
+			response.Code == toolErrorFileIdentityChanged,
+			rec.Code == http.StatusNotFound && response.Code == toolErrorFileNotFound,
+			rec.Code == http.StatusForbidden && response.Code == toolErrorReadLeaseInvalid:
+		default:
+			t.Fatalf("unexpected response %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec := f.serve(f.sess.ID, "read_file", body, nil)
+	if response := decodeToolResponse(t, rec.Body.Bytes()); rec.Code == http.StatusOK ||
+		(response.Code != toolErrorReadLeaseInvalid &&
+			response.Code != toolErrorFileIdentityChanged) {
+		t.Fatalf("read after rotation = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := f.serve(f.sess.ID, "read_file", body, nil); rec.Code != http.StatusForbidden ||
+		f.leaseCount() != 0 {
+		t.Fatalf("lease survived rotation: %d %s", rec.Code, rec.Body.String())
 	}
 }

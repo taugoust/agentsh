@@ -699,10 +699,14 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		true,
 	)
 	if err != nil {
+		if refusal := lease.policyEnded(r.Context(), err); refusal != nil {
+			writeReadLeaseRefusal(w, refusal, req.Path)
+			return
+		}
 		writeToolErrorWithPath(w, code, err.Error(), req.Path)
 		return
 	}
-	if !lease.checkResolved(w, rp) {
+	if !lease.checkResolved(r.Context(), w, rp) {
 		return
 	}
 	maxBytes := req.MaxBytes
@@ -756,7 +760,7 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 			writeToolDomainError(w, status, "", err.Error(), rp.Virtual, err)
 			return
 		}
-		lease.finish(r.Context(), rp, result)
+		lease.finish(r.Context(), rp, f, result)
 		writeJSON(w, http.StatusOK, toolResponse{OK: true, Result: result})
 		return
 	}
@@ -1329,9 +1333,6 @@ func (a *App) enforceToolFilePolicy(
 	})
 	if dec.PolicyDecision == types.DecisionApprove &&
 		dec.EffectiveDecision == types.DecisionApprove {
-		if readLeaseSkipsApproval(ctx, operation) {
-			return http.StatusOK, nil
-		}
 		if a.approvals == nil {
 			return http.StatusForbidden, errors.New(
 				"operation requires approval but approvals are not enabled",
@@ -1345,15 +1346,35 @@ func (a *App) enforceToolFilePolicy(
 		}
 		if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok {
 			if cached.Approved {
-				noteReadLeaseApproval(ctx, "scoped:"+scope.Key)
+				noteReadLeaseApproval(ctx, readLeaseApproval{
+					id: "scoped:" + scope.Key, path: virtualPath, rule: dec.Rule,
+				})
 				return http.StatusOK, nil
 			}
+			readLeaseStoredDeny(ctx)
 			return http.StatusForbidden, errors.New("operation denied by scoped approval")
+		}
+		// A stored decision is checked first so that a later deny ends a lease.
+		if covered, err := readLeaseCoversApproval(
+			ctx, operation, virtualPath, dec.Rule,
+		); covered || err != nil {
+			if err != nil {
+				return http.StatusForbidden, err
+			}
+			return http.StatusOK, nil
 		}
 		for k, v := range approvals.ScopeFields(scope) {
 			fields[k] = v
 		}
 		fields["scope_options"] = scopeOptions
+		message := dec.Message
+		leaseOffer, leaseNote := readLeaseApprovalOffer(ctx)
+		if leaseOffer != nil {
+			for k, v := range leaseOffer {
+				fields[k] = v
+			}
+			message = strings.TrimSpace(message + "\n" + leaseNote)
+		}
 		approvalID := "approval-" + uuid.NewString()
 		res, err := a.approvals.RequestApproval(ctx, approvals.Request{
 			ID:        approvalID,
@@ -1361,7 +1382,7 @@ func (a *App) enforceToolFilePolicy(
 			Kind:      "file",
 			Target:    virtualPath,
 			Rule:      dec.Rule,
-			Message:   dec.Message,
+			Message:   message,
 			Fields:    fields,
 			Timeout:   dec.ApprovalTimeout,
 		})
@@ -1371,7 +1392,9 @@ func (a *App) enforceToolFilePolicy(
 		if !res.Approved {
 			return http.StatusForbidden, errors.New("operation denied by approval")
 		}
-		noteReadLeaseApproval(ctx, approvalID)
+		noteReadLeaseApproval(ctx, readLeaseApproval{
+			id: approvalID, path: virtualPath, rule: dec.Rule, offered: leaseOffer != nil,
+		})
 		return http.StatusOK, nil
 	}
 	if dec.EffectiveDecision == types.DecisionDeny {
