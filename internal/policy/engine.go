@@ -212,6 +212,7 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 			}
 			cr.globs = append(cr.globs, g)
 		}
+		cr.globs = append(cr.globs, fileRuleAliasGlobs(r.Paths)...)
 		e.compiledFileRules = append(e.compiledFileRules, cr)
 	}
 

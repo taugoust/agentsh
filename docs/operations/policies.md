@@ -83,6 +83,23 @@ file_rules:
     decision: deny
 ```
 
+### Symlinks in Rule Paths
+
+File policy is checked on the path a command uses and on the symlink target
+it reaches. A rule path written through a symlinked directory therefore also
+matches under its resolved name. When the literal part of a pattern (after
+variable expansion and up to the first glob character) contains a symlink,
+the pattern with that part resolved is added to the same rule. For example,
+with `/scratch -> /zroot/scratch-real` and `HOME=/scratch/theo`, the rule
+`${HOME}/.ssh/**` also matches `/zroot/scratch-real/theo/.ssh/**`. This
+holds for every decision, so a deny cannot be bypassed through the resolved
+name. A match through the resolved name reports the same rule and uses the
+same approval scope. Directories below the deepest existing one are kept as
+written. If the links cannot be resolved, for example because of a
+permission error, the rule keeps only its written paths. Links are resolved
+when the policy is loaded or reloaded and when a session compiles its
+policy, as the server sees them.
+
 ## Server Configuration
 
 ### Project Root Detection Settings
