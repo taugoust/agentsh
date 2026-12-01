@@ -112,6 +112,18 @@ func TestSignalCommand_WrapperIgnoringSignalLeavesItToTheGroup(t *testing.T) {
 		t,
 		`trap '' HUP; env --default-signal=HUP sleep 30 & echo $! > "$1"; wait; exec sleep 30`,
 	)
+	// env starts with SIGHUP ignored and resets it just before its exec.
+	hup := uint64(1) << (uint(syscall.SIGHUP) - 1)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, ignored, ok := processStatus(group.member); ok && ignored&hup == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("member kept SIGHUP ignored")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if err := SignalCommandPID(group.leader.Process.Pid, syscall.SIGHUP, true); err != nil {
 		t.Fatal(err)
 	}
