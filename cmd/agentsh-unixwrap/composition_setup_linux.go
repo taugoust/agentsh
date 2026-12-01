@@ -402,8 +402,9 @@ func prepareCompositionSetup(
 // such as /tmp in the jail, where it is the session tmp or a fresh tmpfs.
 // The rule for the shared /tmp names another inode, and the rule for the
 // session tmp names another path, so without this object composition would
-// see only the read rights of / and clone the jail's /tmp read-only. A
-// private directory no rule names, such as the read-only /run/user, is not
+// see only the read rights of / and clone the jail's /tmp read-only. The
+// rights stay within the root classes the supervisor admitted the path to.
+// A private directory no rule names, such as the read-only /run/user, is not
 // published. It must run after the private mounts and before the setup is
 // published.
 func addCompositionPrivateDirectories(
@@ -426,6 +427,7 @@ func addCompositionPrivateDirectories(
 			return fmt.Errorf("retain private directory %s for composition", dir.Path)
 		}
 		rights, err := landlockRightsOnObject(file, prepared.objects)
+		rights &= compositionAdmittedRights(dir.Composition)
 		if err != nil || rights == 0 {
 			_ = file.Close()
 			if err != nil {
@@ -444,6 +446,32 @@ func addCompositionPrivateDirectories(
 			"composition setup requires %d descriptors, maximum 240", len(state.files))
 	}
 	return nil
+}
+
+// compositionAdmittedRights returns the rights the broker accepts on an
+// object under roots of the given classes. A write or execute root also
+// makes an object readable. A directory the supervisor admitted to no class
+// gets none, so a rights mismatch lowers its rights instead of failing the
+// whole setup.
+func compositionAdmittedRights(classes []string) uint64 {
+	const read = uint64(landlock.LANDLOCK_ACCESS_FS_READ_FILE |
+		landlock.LANDLOCK_ACCESS_FS_READ_DIR)
+	const notWrite = read | landlock.LANDLOCK_ACCESS_FS_EXECUTE |
+		landlock.LANDLOCK_ACCESS_FS_IOCTL_DEV
+	var rights uint64
+	for _, class := range classes {
+		switch class {
+		case "read":
+			rights |= read
+		case "write":
+			rights |= ^notWrite | read
+		case "execute":
+			rights |= landlock.LANDLOCK_ACCESS_FS_EXECUTE | read
+		case "list":
+			rights |= landlock.LANDLOCK_ACCESS_FS_READ_DIR
+		}
+	}
+	return rights
 }
 
 // landlockRightsOnObject returns the union of the rights of the rules whose

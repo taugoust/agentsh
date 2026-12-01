@@ -120,8 +120,9 @@ func TestAddCompositionPrivateDirectoriesUsesRulesOnTheMountedObject(t *testing.
 	state := &compositionSetupState{}
 	t.Cleanup(state.closeOwned)
 	err := addCompositionPrivateDirectories(state, []PrivateDirectory{
-		{Path: sessionTmp, Source: filepath.Join(root, "elsewhere")},
-		{Path: runUser},
+		{Path: sessionTmp, Source: filepath.Join(root, "elsewhere"),
+			Composition: []string{"read", "write"}},
+		{Path: runUser, Composition: []string{"read"}},
 	}, prepared)
 	if err != nil {
 		t.Fatal(err)
@@ -144,5 +145,63 @@ func TestAddCompositionPrivateDirectoriesFailsOnAMissingDirectory(t *testing.T) 
 	}, prepared)
 	if err == nil || len(state.files) != 0 {
 		t.Fatalf("missing private directory: err=%v files=%d", err, len(state.files))
+	}
+}
+
+// Rights outside the root classes the supervisor admitted a directory to
+// are dropped, and a directory admitted to none is not published, so the
+// broker never sees rights its roots refuse.
+func TestAddCompositionPrivateDirectoriesKeepsToAdmittedClasses(t *testing.T) {
+	root := t.TempDir()
+	readOnly := filepath.Join(root, "read-only")
+	unadmitted := filepath.Join(root, "unadmitted")
+	for _, dir := range []string{readOnly, unadmitted} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := uint64(landlock.LANDLOCK_ACCESS_FS_WRITE_FILE |
+		landlock.LANDLOCK_ACCESS_FS_READ_FILE | landlock.LANDLOCK_ACCESS_FS_READ_DIR |
+		landlock.LANDLOCK_ACCESS_FS_EXECUTE)
+	prepared := &preparedLandlockRuleset{fd: -1, objects: []landlock.RuleObject{
+		openRuleObjectForTest(t, readOnly, all),
+		openRuleObjectForTest(t, unadmitted, all),
+	}}
+	state := &compositionSetupState{}
+	t.Cleanup(state.closeOwned)
+	if err := addCompositionPrivateDirectories(state, []PrivateDirectory{
+		{Path: readOnly, Source: filepath.Join(root, "source"), Composition: []string{"read"}},
+		{Path: unadmitted, Source: filepath.Join(root, "source")},
+	}, prepared); err != nil {
+		t.Fatal(err)
+	}
+	want := uint64(landlock.LANDLOCK_ACCESS_FS_READ_FILE | landlock.LANDLOCK_ACCESS_FS_READ_DIR)
+	if len(state.paths) != 1 || state.paths[0] != readOnly || state.rights[0] != want {
+		t.Fatalf("published %v with rights %#x, want only %s with %#x",
+			state.paths, state.rights, readOnly, want)
+	}
+}
+
+func TestCompositionAdmittedRights(t *testing.T) {
+	read := uint64(landlock.LANDLOCK_ACCESS_FS_READ_FILE | landlock.LANDLOCK_ACCESS_FS_READ_DIR)
+	write := uint64(landlock.LANDLOCK_ACCESS_FS_WRITE_FILE | landlock.LANDLOCK_ACCESS_FS_MAKE_DIR |
+		landlock.LANDLOCK_ACCESS_FS_REMOVE_FILE | landlock.LANDLOCK_ACCESS_FS_TRUNCATE)
+	exec := uint64(landlock.LANDLOCK_ACCESS_FS_EXECUTE)
+	ioctl := uint64(landlock.LANDLOCK_ACCESS_FS_IOCTL_DEV)
+	all := read | write | exec | ioctl
+	for _, check := range []struct {
+		classes []string
+		want    uint64
+	}{
+		{nil, 0},
+		{[]string{"read"}, read},
+		{[]string{"list"}, landlock.LANDLOCK_ACCESS_FS_READ_DIR},
+		{[]string{"write"}, read | write},
+		{[]string{"execute"}, read | exec},
+		{[]string{"read", "write", "execute", "list"}, read | write | exec},
+	} {
+		if got := all & compositionAdmittedRights(check.classes); got != check.want {
+			t.Errorf("classes %v admit %#x, want %#x", check.classes, got, check.want)
+		}
 	}
 }

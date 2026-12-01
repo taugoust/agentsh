@@ -699,6 +699,14 @@ func TestAdmitCompositionPrivateDirectories(t *testing.T) {
 			t.Errorf("%s roots = %v, want %v", check.name, check.got, check.want)
 		}
 	}
+	for index, want := range [][]string{
+		{"read", "write"}, {"read", "write"}, {"write"}, nil, {"write"},
+	} {
+		dir := cfg.CommandJail.PrivateDirectories[index]
+		if !reflect.DeepEqual(dir.Composition, want) {
+			t.Errorf("%s composition classes = %v, want %v", dir.Path, dir.Composition, want)
+		}
+	}
 
 	// A session tmp in the workspace is covered by the workspace root.
 	cfg = seccompWrapperConfig{
@@ -731,5 +739,49 @@ func TestAdmitCompositionPrivateDirectories(t *testing.T) {
 	admitCompositionPrivateDirectories(&cfg)
 	if len(cfg.CompositionAllowWrite) != 0 {
 		t.Errorf("roots without composition = %v", cfg.CompositionAllowWrite)
+	}
+}
+
+// The session tmp is a private directory's source with its symlinks
+// resolved, while the composition roots keep the raw RuntimeTmpPath. A
+// symlink in the session state path must not keep /tmp out of the roots.
+func TestAdmitCompositionPrivateDirectoriesResolvesSymlinkedRoots(t *testing.T) {
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "state")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	sessionTmp := filepath.Join(real, "sessions", "s1", "tmp")
+	if err := os.MkdirAll(sessionTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawTmp := filepath.Join(link, "sessions", "s1", "tmp")
+	if source := existingJailDirectory(rawTmp); source != sessionTmp {
+		t.Fatalf("existingJailDirectory(%s) = %s, want %s", rawTmp, source, sessionTmp)
+	}
+	cfg := seccompWrapperConfig{
+		SandboxComposition:    bubblewrapCompositionMode,
+		CompositionAllowRead:  []string{rawTmp},
+		CompositionAllowWrite: []string{filepath.Join(link, "sessions", "**")},
+		CommandJail: &commandJailConfig{
+			Required: true,
+			PrivateDirectories: []commandJailPrivateDirectory{
+				{Path: "/tmp", Source: sessionTmp},
+			},
+		},
+	}
+	admitCompositionPrivateDirectories(&cfg)
+	if !reflect.DeepEqual(cfg.CompositionAllowRead, []string{rawTmp, "/tmp"}) {
+		t.Errorf("read roots = %v, want the raw tmp and /tmp", cfg.CompositionAllowRead)
+	}
+	if got := cfg.CompositionAllowWrite; len(got) != 2 || got[1] != "/tmp" {
+		t.Errorf("write roots = %v, want the session glob and /tmp", got)
+	}
+	want := []string{"read", "write"}
+	if got := cfg.CommandJail.PrivateDirectories[0].Composition; !reflect.DeepEqual(got, want) {
+		t.Errorf("composition classes = %v, want %v", got, want)
 	}
 }

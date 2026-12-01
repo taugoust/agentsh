@@ -220,32 +220,38 @@ func (a *App) commandJailPrivateDirectories(
 // admitCompositionPrivateDirectories lets composition use the jail's
 // private directories as a jailed command can. The wrapper publishes each
 // one at its path in the jail, with the Landlock rights the jail holds on
-// the mounted directory, and the broker refuses rights outside its roots.
-// A directory bound from a source, such as the session tmp at /tmp, gets
-// the roots that cover its source. A writable tmpfs, which the jail gives
-// a Landlock write rule, gets a write root.
+// the mounted directory, and the broker refuses the whole setup when an
+// object carries rights outside its roots. A directory bound from a source,
+// such as the session tmp at /tmp, gets the roots that cover its source. A
+// writable tmpfs, which the jail gives a Landlock write rule, gets a write
+// root. Each directory records the root classes it got, and the wrapper
+// keeps its rights within them, so the two cannot disagree.
 func admitCompositionPrivateDirectories(cfg *seccompWrapperConfig) {
 	if cfg == nil || cfg.SandboxComposition == "" || cfg.CommandJail == nil {
 		return
 	}
-	for _, dir := range cfg.CommandJail.PrivateDirectories {
+	for index := range cfg.CommandJail.PrivateDirectories {
+		dir := &cfg.CommandJail.PrivateDirectories[index]
+		dir.Composition = nil
 		if dir.Source == "" {
 			if dir.Writable {
 				cfg.CompositionAllowWrite = appendCompositionRoot(
 					cfg.CompositionAllowWrite, dir.Path)
+				dir.Composition = []string{compositionRootWrite}
 			}
 			continue
 		}
 		// The broker adds the workspace to every root list but the list one,
 		// and a list root of / admits no source.
 		for _, class := range []struct {
+			name  string
 			roots *[]string
 			list  bool
 		}{
-			{&cfg.CompositionAllowRead, false},
-			{&cfg.CompositionAllowWrite, false},
-			{&cfg.CompositionAllowExecute, false},
-			{&cfg.CompositionAllowList, true},
+			{compositionRootRead, &cfg.CompositionAllowRead, false},
+			{compositionRootWrite, &cfg.CompositionAllowWrite, false},
+			{compositionRootExecute, &cfg.CompositionAllowExecute, false},
+			{compositionRootList, &cfg.CompositionAllowList, true},
 		} {
 			roots := *class.roots
 			if !class.list && cfg.Workspace != "" {
@@ -253,14 +259,28 @@ func admitCompositionPrivateDirectories(cfg *seccompWrapperConfig) {
 			}
 			if compositionRootsCover(roots, dir.Source, class.list) {
 				*class.roots = appendCompositionRoot(*class.roots, dir.Path)
+				dir.Composition = append(dir.Composition, class.name)
 			}
 		}
 	}
 }
 
+// The composition root classes a private directory is admitted to. They
+// match the wrapper's.
+const (
+	compositionRootRead    = "read"
+	compositionRootWrite   = "write"
+	compositionRootExecute = "execute"
+	compositionRootList    = "list"
+)
+
 // compositionRootsCover reports whether path is one of roots or below one.
 // A root that is a glob counts from its static prefix, as the broker reads
-// it. skipSlash leaves out a root of /.
+// it. skipSlash leaves out a root of /. path has its symlinks resolved, as
+// a private directory's source has, while a root keeps the spelling of the
+// policy or the session, such as the raw RuntimeTmpPath. So a root covers
+// path when it does as written or with its symlinks resolved. Landlock
+// resolves the root the same way when it opens the rule's object.
 func compositionRootsCover(roots []string, path string, skipSlash bool) bool {
 	for _, root := range roots {
 		if index := strings.IndexAny(root, "*?["); index >= 0 {
@@ -276,11 +296,30 @@ func compositionRootsCover(roots []string, path string, skipSlash bool) bool {
 		if skipSlash && root == string(filepath.Separator) {
 			continue
 		}
-		if path == root || pathWithinRoot(path, root) {
-			return true
+		for _, spelling := range []string{root, resolveExistingPrefix(root)} {
+			if path == spelling || pathWithinRoot(path, spelling) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// resolveExistingPrefix resolves the symlinks of the longest existing
+// ancestor of the clean absolute path and keeps the missing rest as it is.
+// A glob's static prefix may end in a partial name that does not exist.
+func resolveExistingPrefix(path string) string {
+	rest := ""
+	for current := path; ; current = filepath.Dir(current) {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil &&
+			filepath.IsAbs(resolved) {
+			return filepath.Join(resolved, rest)
+		}
+		if current == filepath.Dir(current) {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(current), rest)
+	}
 }
 
 func appendCompositionRoot(roots []string, path string) []string {
