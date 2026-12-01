@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/agentsh/agentsh/internal/policy"
@@ -113,8 +115,18 @@ func nixosTree(b *testing.B, root string) map[string]string {
 	}
 }
 
+// developProcFD does what develop's resolveProcFD did for every path: read
+// the tracee's status file to compare its thread group ID.
+func developProcFD(pid int, path string) {
+	if !strings.HasPrefix(path, "/proc/") && !strings.HasPrefix(path, "/dev/") {
+		var fd string
+		matchesProcPidFD(pid, path, &fd)
+	}
+}
+
 // developRequest builds the request the way develop does, without symlink
 // targets: the visible path from the raw path and the working directory.
+// develop read the tracee's status file twice per open, here and in Prepare.
 func developRequest(pid int, nr int32, args FileArgs) (FileRequest, error) {
 	raw, err := readPathname(pid, args.PathPtr, maxTraceePathnameLen)
 	if err != nil {
@@ -128,6 +140,8 @@ func developRequest(pid int, nr int32, args FileArgs) (FileRequest, error) {
 		}
 		path = filepath.Clean(filepath.Join(cwd, raw))
 	}
+	developProcFD(pid, path)
+	developProcFD(pid, path)
 	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
 		path = resolved
 	}
@@ -136,6 +150,25 @@ func developRequest(pid int, nr int32, args FileArgs) (FileRequest, error) {
 		PID: pid, Syscall: nr, Path: path, Operation: syscallToOperation(nr, args.Flags),
 		Flags: args.Flags, Mode: args.Mode, Lookup: &lookup, SessionID: "s",
 	}, nil
+}
+
+func threadCPU() time.Duration {
+	var usage unix.Rusage
+	_ = unix.Getrusage(unix.RUSAGE_THREAD, &usage)
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+}
+
+// cpuRun runs a sub-benchmark and also reports the CPU time its thread used
+// per operation. Unlike wall time, CPU time does not count time waiting for
+// a busy machine.
+func cpuRun(b *testing.B, name string, loop func(b *testing.B)) {
+	b.Run(name, func(b *testing.B) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		start := threadCPU()
+		loop(b)
+		b.ReportMetric(float64(threadCPU()-start)/float64(b.N), "cpu-ns/op")
+	})
 }
 
 // BenchmarkFileNotificationNixOS compares the handler work for one open on
@@ -156,6 +189,15 @@ func BenchmarkFileNotificationNixOS(b *testing.B) {
 	pid := os.Getpid()
 	emitter := &countingEmitter{}
 	handler := NewFileHandler(enginePolicy{engine}, nil, emitter, true)
+	handle := func(b *testing.B, request FileRequest, err error) {
+		if err != nil {
+			b.Fatal(err)
+		}
+		result, _ := handler.Handle(context.Background(), request)
+		if result.Action != ActionContinue {
+			b.Fatalf("denied: %+v", result)
+		}
+	}
 
 	for _, name := range []string{
 		"sw-bin", "etc-static", "nix-profile", "profile-miss", "store-lib", "store-soname",
@@ -167,54 +209,47 @@ func BenchmarkFileNotificationNixOS(b *testing.B) {
 			Arg1: uint64(uintptr(unsafe.Pointer(&raw[0]))), Arg2: unix.O_RDONLY | unix.O_CLOEXEC,
 		}
 		args := extractFileArgs(call)
-		b.Run(name+"/develop", func(b *testing.B) {
+		cpuRun(b, name+"/develop", func(b *testing.B) {
 			for b.Loop() {
 				request, err := developRequest(pid, call.Nr, args)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if result, _ := handler.Handle(
-					context.Background(),
-					request,
-				); result.Action != ActionContinue {
-					b.Fatalf("denied: %+v", result)
-				}
+				handle(b, request, err)
 			}
 		})
-		b.Run(name+"/branch", func(b *testing.B) {
+		cpuRun(b, name+"/branch", func(b *testing.B) {
 			for b.Loop() {
 				request, err := fileNotificationRequest(pid, call.Nr, args, "s")
-				if err != nil {
-					b.Fatal(err)
-				}
-				if result, _ := handler.Handle(
-					context.Background(),
-					request,
-				); result.Action != ActionContinue {
-					b.Fatalf("denied: %+v", result)
-				}
+				handle(b, request, err)
 			}
 		})
 		request, err := fileNotificationRequest(pid, call.Nr, args, "s")
 		require.NoError(b, err)
-		b.Run(name+"/part-request", func(b *testing.B) {
+		cpuRun(b, name+"/part-request", func(b *testing.B) {
 			for b.Loop() {
 				if _, err := fileNotificationRequest(pid, call.Nr, args, "s"); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
-		b.Run(name+"/part-target-walk", func(b *testing.B) {
-			lookup := traceeLookup{
-				PID: pid, Dirfd: unix.AT_FDCWD, Raw: paths[name], FollowFinal: true,
-			}
+		lookup := traceeLookup{PID: pid, Dirfd: unix.AT_FDCWD, Raw: paths[name], FollowFinal: true}
+		cpuRun(b, name+"/part-target", func(b *testing.B) {
 			for b.Loop() {
 				if _, err := resolveTraceePath(lookup); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
-		b.Run(name+"/part-prepare", func(b *testing.B) {
+		// The component walk, used when the tracee's root or mount namespace
+		// differs from the supervisor's.
+		cpuRun(b, name+"/part-component-walk", func(b *testing.B) {
+			kernelResolveEnabled = false
+			defer func() { kernelResolveEnabled = true }()
+			for b.Loop() {
+				if _, err := resolveTraceePath(lookup); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		cpuRun(b, name+"/part-prepare", func(b *testing.B) {
 			for b.Loop() {
 				handler.Prepare(context.Background(), request)
 			}
@@ -225,39 +260,28 @@ func BenchmarkFileNotificationNixOS(b *testing.B) {
 	// The kernel interfaces the resolution uses, one call each.
 	procRoot := "/proc/" + strconv.Itoa(pid) + "/root"
 	procCwd := "/proc/" + strconv.Itoa(pid) + "/cwd"
-	b.Run("syscall/open-proc-root", func(b *testing.B) {
+	cpuRun(b, "syscall/statx-proc-root", func(b *testing.B) {
 		for b.Loop() {
-			fd, err := unix.Open(procRoot, unix.O_PATH|unix.O_CLOEXEC, 0)
-			if err != nil {
+			if _, err := statxAt(unix.AT_FDCWD, procRoot, 0); err != nil {
 				b.Fatal(err)
 			}
-			_ = unix.Close(fd)
 		}
 	})
-	b.Run("syscall/readlink-proc-cwd", func(b *testing.B) {
+	cpuRun(b, "syscall/readlink-proc-cwd", func(b *testing.B) {
 		for b.Loop() {
 			if _, err := os.Readlink(procCwd); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
-	b.Run("syscall/open-slash", func(b *testing.B) {
-		for b.Loop() {
-			fd, err := unix.Open("/", unix.O_PATH|unix.O_CLOEXEC, 0)
-			if err != nil {
-				b.Fatal(err)
-			}
-			_ = unix.Close(fd)
-		}
-	})
-	b.Run("syscall/statx-store-lib", func(b *testing.B) {
+	cpuRun(b, "syscall/statx-store-lib", func(b *testing.B) {
 		for b.Loop() {
 			if _, err := statxAt(unix.AT_FDCWD, paths["store-lib"], 0); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
-	b.Run("policy/check-file", func(b *testing.B) {
+	cpuRun(b, "policy/check-file", func(b *testing.B) {
 		for b.Loop() {
 			engine.CheckFile(paths["store-lib"], "open")
 		}
