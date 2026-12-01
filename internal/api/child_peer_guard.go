@@ -31,8 +31,9 @@ import (
 //
 // The guard fails closed. While any child record exists, a peer whose /proc
 // entry cannot be read (it exited after connecting, or it is hidden) is
-// refused. So is a peer with an unreadable ancestor (hidepid, or another
-// user's process such as sudo) that could hide a child above it. Such an
+// refused. So is a peer with an unreadable ancestor that could hide a child
+// above it. Other users' processes, such as sudo or a root sshd, are
+// unreadable only when /proc is mounted with hidepid. Such an
 // ancestor X, reached from the readable process Y just below it, cannot hide
 // a child when
 //   - X is an ancestor of this supervisor. Every child is below the
@@ -42,14 +43,24 @@ import (
 //     older ancestor (a subreaper or init), so Y and everything above it,
 //     X included, predate every child and are not below one.
 // PID 1 ends the walk without being read. While a child is still being bound
-// to its PID its start time is unknown, so such a peer waits for the binding.
-// The parent Pi passes: its ancestors are older than every child it spawned,
-// and root-owned ones such as sshd or login sit above the shell it runs in.
+// to its PID its start time is unknown, so such a peer waits for the binding,
+// and gets 503 if it does not arrive. The parent Pi usually passes: its shell
+// and terminal are older than every child it spawned, and root-owned
+// ancestors such as sshd or login sit above them.
+//
+// Under hidepid the rule refuses some callers that are not children: any
+// caller whose readable process just below a hidden ancestor started after a
+// child. Examples are an operator CLI run from an ssh login made after a child
+// spawned, or a parent Pi that re-attaches from a new login while children
+// are still in their kill grace period. Without hidepid nothing is hidden and
+// none of this applies.
 //
 // A peer below this supervisor that calls while a child is still being bound
-// to its PID waits for the binding, and gets 503 if it does not arrive. The
-// parent Pi is not a descendant of the supervisor (it starts the detached
-// supervisor, not the other way round), so it does not wait for that.
+// to its PID waits for the binding as well, and gets 503 if it does not
+// arrive. The parent Pi is not a descendant of the supervisor (it starts the
+// detached supervisor, not the other way round), so that wait does not apply
+// to it. It can still wait for a binding under hidepid, when its hidden
+// ancestor is not also the supervisor's.
 //
 // Known gaps: a descendant that leaves the child's group (setsid or setpgid)
 // and is then reparented away from it (double fork) keeps no kernel link to the

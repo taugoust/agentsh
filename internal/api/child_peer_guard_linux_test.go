@@ -743,8 +743,8 @@ func TestChildExecutionCapability_PeerGuardAllowsParentWithHiddenAncestors(t *te
 		))
 	}
 
-	// The parent's hidden ancestor (sshd, login, sudo) is also the
-	// supervisor's, so it cannot hide a child.
+	// The test process plays both the parent and the supervisor here, so its
+	// hidden parent is the supervisor's ancestor and cannot hide a child.
 	hideProcesses(t, os.Getppid(), parentOf(t, older), parentOf(t, newer))
 	if recorder := listSessions(os.Getpid()); recorder.Code != http.StatusOK {
 		t.Fatalf("parent with a hidden ancestor = %d %s", recorder.Code,
@@ -758,4 +758,143 @@ func TestChildExecutionCapability_PeerGuardAllowsParentWithHiddenAncestors(t *te
 	}
 	requireToolCode(t, "newer caller below a hidden process", listSessions(newer),
 		http.StatusForbidden, toolErrorChildCapabilityInvalid)
+}
+
+// startLoginLike starts caller -> shell -> login, standing in for a Pi or CLI
+// whose shell runs under a root sshd or login. It returns caller and login.
+func startLoginLike(t *testing.T, name string) (caller, login int) {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), name)
+	login = startPeerProcess(
+		t, "sh -c 'sleep 30 & echo $! > "+pidFile+"; wait' & wait", true,
+	)
+	caller = readPeerPIDFile(t, pidFile)
+	if shell := parentOf(t, caller); shell == login {
+		t.Fatal("caller has no shell between it and the login process")
+	}
+	return caller, login
+}
+
+func listSessionsAs(handler http.Handler, peer int) *httptest.ResponseRecorder {
+	return serveChildPeer(handler, childPeerRequest(
+		http.MethodGet, "/api/v1/sessions", peer, "", "",
+	))
+}
+
+func TestChildExecutionCapability_PeerGuardAllowsParentByStartTime(t *testing.T) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	parent, parentLogin := startLoginLike(t, "parent")
+	// Process start times have clock-tick resolution.
+	time.Sleep(50 * time.Millisecond)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	time.Sleep(50 * time.Millisecond)
+	operator, operatorLogin := startLoginLike(t, "operator")
+	hideProcesses(t, parentLogin, operatorLogin)
+	if isSupervisorAncestor(parentLogin) {
+		t.Fatal("the hidden login process is the supervisor's ancestor")
+	}
+
+	// The parent's shell predates the child, so the hidden login above it
+	// cannot hide one.
+	if recorder := listSessionsAs(handler, parent); recorder.Code != http.StatusOK {
+		t.Fatalf("parent below a hidden login = %d %s", recorder.Code,
+			recorder.Body.String())
+	}
+	// A CLI from a login made after the child spawned is refused. This is a
+	// false refusal the rule accepts under hidepid.
+	requireToolCode(t, "operator from a newer login", listSessionsAs(handler, operator),
+		http.StatusForbidden, toolErrorChildCapabilityInvalid)
+}
+
+func TestChildExecutionCapability_PeerGuardSupervisorAncestorRuleForOtherCaller(
+	t *testing.T,
+) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	time.Sleep(50 * time.Millisecond)
+	// The caller is newer than the child, so only the supervisor-ancestor
+	// rule lets it through: its chain reaches the supervisor's hidden parent.
+	caller := startPeerProcess(t, "exec sleep 30", true)
+	hideProcesses(t, os.Getppid())
+	if recorder := listSessionsAs(handler, caller); recorder.Code != http.StatusOK {
+		t.Fatalf("caller below the supervisor = %d %s", recorder.Code,
+			recorder.Body.String())
+	}
+}
+
+func TestChildExecutionCapability_PeerGuardHiddenAncestorWaitsForPendingChild(
+	t *testing.T,
+) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	// The intermediate shell is orphaned, so the caller is not below the
+	// supervisor and the hidden shell is not the supervisor's ancestor.
+	pidFile := filepath.Join(t.TempDir(), "caller")
+	startPeerProcess(t, "(sh -c 'sleep 30 & echo $! > "+pidFile+"; wait' &)", true)
+	caller := readPeerPIDFile(t, pidFile)
+	hidden := parentOf(t, caller)
+	hideProcesses(t, hidden)
+	if isSupervisorAncestor(hidden) {
+		t.Fatal("the hidden shell is the supervisor's ancestor")
+	}
+	time.Sleep(50 * time.Millisecond)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	handle, err := app.mintChildCapability(sess.ID, "subagent-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.revokeChildCapability(handle, errChildCapabilityRevoked) })
+
+	previous := childPeerReadyWait
+	childPeerReadyWait = 100 * time.Millisecond
+	t.Cleanup(func() { childPeerReadyWait = previous })
+	requireToolCode(t, "hidden ancestor with an unbound child",
+		listSessionsAs(handler, caller), http.StatusServiceUnavailable,
+		toolErrorChildCapabilityPending)
+
+	// Once the child is bound its start time decides: the caller is older.
+	childPeerReadyWait = 5 * time.Second
+	activated := make(chan error, 1)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		activated <- app.activateChildCapability(handle, child, child)
+	}()
+	recorder := listSessionsAs(handler, caller)
+	if err := <-activated; err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("hidden ancestor after binding = %d %s", recorder.Code,
+			recorder.Body.String())
+	}
+}
+
+func TestChildExecutionCapability_PeerGuardStartTimeRuleIsStrict(t *testing.T) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	pidFile := filepath.Join(t.TempDir(), "caller")
+	startPeerProcess(t, "sleep 30 & echo $! > "+pidFile+"; wait", true)
+	caller := readPeerPIDFile(t, pidFile)
+	time.Sleep(50 * time.Millisecond)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	handle := activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	hideProcesses(t, parentOf(t, caller))
+	if recorder := listSessionsAs(handler, caller); recorder.Code != http.StatusOK {
+		t.Fatalf("older caller = %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	stat, ok := readProcessStatFile(caller)
+	if !ok {
+		t.Fatal("read caller")
+	}
+	for name, start := range map[string]string{
+		"equal clock ticks":     strconv.FormatUint(stat.start, 10),
+		"unparsable start time": "not-a-start-time",
+	} {
+		app.childCapabilityMu.Lock()
+		app.childCapabilities[handle.digest].processStartIdentity = start
+		app.childCapabilityMu.Unlock()
+		requireToolCode(t, name, listSessionsAs(handler, caller), http.StatusForbidden,
+			toolErrorChildCapabilityInvalid)
+	}
 }
