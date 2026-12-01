@@ -150,6 +150,9 @@ type FileRequest struct {
 	ResolvedExact bool
 	// ResolvedInfo identifies the file at ResolvedPath, if it existed.
 	ResolvedInfo *sysunix.Stat_t
+	// TargetError says why the symlink targets could not be resolved. The
+	// syscall is then denied when enforcing.
+	TargetError string
 	// exact raw lookup context; nil for synthetic/test requests
 	Lookup    *FileLookupRequest
 	SessionID string
@@ -363,6 +366,9 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 	}
 	req.ResolvedPath = normalizeResolvedTarget(req.PID, req.ResolvedPath, req.Path)
 	req.ResolvedPath2 = normalizeResolvedTarget(req.PID, req.ResolvedPath2, req.Path2)
+	if req.TargetError != "" {
+		return h.targetResolutionFailure(req)
+	}
 
 	if h.internalControlAccessAllowed(req) {
 		dec := FilePolicyDecision{
@@ -690,19 +696,64 @@ func (h *FileHandler) Resolve(
 	return prepared.result, h.preparedFileEvent(prepared), resolutionErr
 }
 
+// targetResolutionFailure refuses a syscall whose symlink targets are unknown,
+// so policy cannot be checked on the file it would reach.
+func (h *FileHandler) targetResolutionFailure(req FileRequest) PreparedFileDecision {
+	dec := FilePolicyDecision{
+		Decision:          "deny",
+		EffectiveDecision: "deny",
+		Rule:              "symlink-target-resolution",
+		Message:           "symlink target resolution failed: " + req.TargetError,
+		CacheOutcome:      FileApprovalCacheNotApplicable,
+	}
+	obligations := []FilePolicyObligation{
+		newFilePolicyObligation(req.Path, req.Operation, FilePolicyVisiblePath, dec),
+	}
+	if !h.enforce {
+		return terminalPreparedFileDecision(
+			req, obligations, FileResult{Action: ActionContinue}, false, true, true,
+		)
+	}
+	return terminalPreparedFileDecision(
+		req,
+		obligations,
+		FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)},
+		true,
+		false,
+		true,
+	)
+}
+
 // normalizeResolvedTarget returns the resolved target of a visible path that
-// file policy must also be checked on, or "" when there is none.
+// file policy must also be checked on, or "" when there is none. An fd link
+// to a pipe, socket or anonymous inode names no file, so it has no target.
 func normalizeResolvedTarget(pid int, resolved, visible string) string {
 	if resolved == "" {
 		return ""
 	}
-	if fdTarget, wasProcFD := resolveProcFD(pid, resolved); wasProcFD {
+	fdTarget, wasProcFD := resolveProcFD(pid, resolved)
+	if wasProcFD {
 		resolved = fdTarget
+	} else if isProcFDPath(resolved) {
+		return ""
 	}
 	if !strings.HasPrefix(resolved, "/") || resolved == visible {
 		return ""
 	}
 	return resolved
+}
+
+// isProcFDPath reports a /proc/<pid>/fd/<n> or /proc/<pid>/task/<tid>/fd/<n>
+// path, with or without trailing components.
+func isProcFDPath(path string) bool {
+	parts := strings.Split(strings.TrimPrefix(path, "/proc/"), "/")
+	if !strings.HasPrefix(path, "/proc/") || len(parts) < 3 {
+		return false
+	}
+	if len(parts) >= 5 && parts[1] == "task" {
+		parts = parts[2:]
+	}
+	return isDecimal(parts[0]) && parts[1] == "fd" && isDecimal(parts[2])
 }
 
 // resolvedTargetObligations checks policy on the symlink targets of the

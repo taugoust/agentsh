@@ -5,10 +5,12 @@ package unix
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -79,7 +81,12 @@ func (f *symlinkFixture) handle(nr int32, args ...uint64) FileResult {
 	for i, arg := range args {
 		*regs[i] = arg
 	}
-	request, err := fileNotificationRequest(os.Getpid(), nr, extractFileArgs(call), "s")
+	return f.handleArgs(nr, extractFileArgs(call))
+}
+
+func (f *symlinkFixture) handleArgs(nr int32, args FileArgs) FileResult {
+	f.t.Helper()
+	request, err := fileNotificationRequest(os.Getpid(), nr, args, "s")
 	require.NoError(f.t, err)
 	result, _ := NewFileHandler(f.policy, nil, nil, true).Handle(context.Background(), request)
 	return result
@@ -241,7 +248,9 @@ func TestOpenTraceeTarget_RefusesSwapsAfterCheck(t *testing.T) {
 			// Check both paths, then swap before the first open.
 			var targets []traceePath
 			for _, path := range []string{f.plain, filepath.Join(f.keys, "id")} {
-				target, err := resolveTraceePath(pid, path, true)
+				target, err := resolveTraceePath(traceeLookup{
+					PID: pid, Dirfd: unix.AT_FDCWD, Raw: path, FollowFinal: true,
+				})
 				require.NoError(t, err)
 				require.True(t, target.Exact)
 				require.NotNil(t, target.Info)
@@ -278,18 +287,235 @@ func TestOpenTraceeTarget_RefusesSwapsAfterCheck(t *testing.T) {
 	}
 }
 
-func TestResolveTraceePath_ProcfsLinks(t *testing.T) {
-	pid := os.Getpid()
-	tgid := strconv.Itoa(pid)
+func resolveOwn(t *testing.T, raw string) (traceePath, error) {
+	t.Helper()
+	return resolveTraceePath(traceeLookup{
+		PID: os.Getpid(), Dirfd: unix.AT_FDCWD, Raw: raw, FollowFinal: true,
+	})
+}
 
-	resolved, err := resolveTraceePath(pid, "/proc/self/status", true)
+func TestResolveTraceePath_ProcfsLinks(t *testing.T) {
+	f := newSymlinkFixture(t)
+	pid := strconv.Itoa(os.Getpid())
+
+	resolved, err := resolveOwn(t, "/proc/self/status")
 	require.NoError(t, err)
 	require.True(t, resolved.Exact)
-	require.Equal(t, "/proc/"+tgid+"/status", resolved.Path)
+	require.Equal(t, "/proc/"+pid+"/status", resolved.Path)
 
-	// fd links name objects, not paths below the tracee's root.
-	resolved, err = resolveTraceePath(pid, "/proc/self/fd/0", true)
+	// The tracee's own root, cwd and fd links lead where they lead for it.
+	for _, raw := range []string{
+		"/proc/self/root" + f.secret,
+		"/proc/" + pid + "/root" + f.secret,
+		"/proc/thread-self/root" + f.secret,
+		"/proc/self/cwd/secret",
+	} {
+		resolved, err = resolveOwn(t, raw)
+		require.NoError(t, err, raw)
+		require.Equal(t, f.secret, resolved.Path, raw)
+	}
+	keys, err := os.Open(f.keys)
 	require.NoError(t, err)
-	require.False(t, resolved.Exact)
-	require.Equal(t, "/proc/"+tgid+"/fd/0", resolved.Path)
+	defer keys.Close()
+	resolved, err = resolveOwn(t, "/proc/self/fd/"+strconv.Itoa(int(keys.Fd()))+"/id")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(f.keys, "id"), resolved.Path)
+
+	// A pipe has no path, so there is no target to check.
+	var pipe [2]int
+	require.NoError(t, unix.Pipe2(pipe[:], unix.O_CLOEXEC))
+	defer unix.Close(pipe[0])
+	defer unix.Close(pipe[1])
+	resolved, err = resolveOwn(t, "/proc/self/fd/"+strconv.Itoa(pipe[1]))
+	require.NoError(t, err)
+	require.Empty(t, resolved.Path)
+
+	// Opening a namespace link has no further target, going through it fails.
+	resolved, err = resolveOwn(t, "/proc/self/ns/net")
+	require.NoError(t, err)
+	require.Empty(t, resolved.Path)
+	_, err = resolveOwn(t, "/proc/self/ns/net/x")
+	require.ErrorIs(t, err, errTraceeMagicLink)
+	// Another process's root is not followed.
+	_, err = resolveOwn(t, "/proc/1/root"+f.secret)
+	require.ErrorIs(t, err, errTraceeMagicLink)
+}
+
+func TestFileSymlinkTarget_ProcfsMagicLinksAreChecked(t *testing.T) {
+	f := newSymlinkFixture(t)
+	pid := strconv.Itoa(os.Getpid())
+	keys, err := os.Open(f.keys)
+	require.NoError(t, err)
+	defer keys.Close()
+
+	for _, raw := range []string{
+		"/proc/self/root" + f.secret,
+		"/proc/" + pid + "/root" + f.secret,
+		"/proc/self/cwd/secret",
+		"/proc/self/fd/" + strconv.Itoa(int(keys.Fd())) + "/id",
+		"/proc/1/root" + f.secret,
+		"/proc/self/ns/net/x",
+	} {
+		requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_RDONLY))
+	}
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("/proc/self/status"), unix.O_RDONLY))
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("/proc/self/ns/net"), unix.O_RDONLY))
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_DotDotAfterSymlink(t *testing.T) {
+	f := newSymlinkFixture(t)
+	require.NoError(t, os.Mkdir(filepath.Join(f.keys, "inner"), 0o700))
+	f.symlink("keys/inner", "c")
+
+	// The kernel resolves c before "..", so c/../id is keys/id, not ./id.
+	requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("c/../id"), unix.O_RDONLY))
+	requireDenied(t, f.handle(
+		unix.SYS_OPENAT, atFDCWD, cstr("c/../id"), unix.O_WRONLY|unix.O_TRUNC,
+	))
+	requireDenied(t, f.handle(
+		unix.SYS_OPENAT, atFDCWD, cstr(f.dir+"/c/../created"),
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600,
+	))
+	requireDenied(t, f.handle(
+		unix.SYS_RENAMEAT2, atFDCWD, cstr("plain"), atFDCWD, cstr("c/../x"), 0,
+	))
+	// ".." after a missing directory fails in the kernel and is not followed.
+	f.symlink("missing/../secret", "m")
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("m"), unix.O_RDONLY))
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_LongWorkingDirectory(t *testing.T) {
+	f := newSymlinkFixture(t)
+	// Make /proc/<pid>/root plus the working directory longer than PATH_MAX,
+	// while the working directory itself stays short enough to read from
+	// /proc/<pid>/cwd.
+	const cwdLength = 4088
+	cwd := f.dir
+	for len(cwd) < cwdLength-1 {
+		name := strings.Repeat("d", min(200, cwdLength-len(cwd)-1))
+		require.NoError(t, os.Mkdir(name, 0o700))
+		require.NoError(t, os.Chdir(name))
+		cwd += "/" + name
+	}
+	require.NoError(t, os.Symlink(f.secret, "k"))
+
+	requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("k"), unix.O_RDONLY))
+	requireDenied(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("./k"), unix.O_WRONLY))
+	requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr("k-new"), unix.O_RDONLY))
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_Openat2ResolveInRoot(t *testing.T) {
+	f := newSymlinkFixture(t)
+	jail := filepath.Join(f.dir, "jail")
+	require.NoError(t, os.Mkdir(jail, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(jail, "secret"), []byte("x"), 0o600))
+	require.NoError(t, os.Symlink("/secret", filepath.Join(jail, "abs")))
+	f.policy.policy.decisions[filepath.Join(jail, "secret")] = FilePolicyDecision{
+		Decision: "deny", EffectiveDecision: "deny", Rule: "deny-jail-secret",
+	}
+	dir, err := os.Open(jail)
+	require.NoError(t, err)
+	defer dir.Close()
+
+	openInRoot := func(raw string) FileResult {
+		args := extractFileArgs(SyscallArgs{
+			Nr:   unix.SYS_OPENAT2,
+			Arg0: uint64(dir.Fd()),
+			Arg1: cstr(raw),
+			Arg3: 24,
+		})
+		args.applyOpenHow(OpenHowContext{
+			Flags: unix.O_RDONLY, Resolve: unix.RESOLVE_IN_ROOT, Size: 24, TrailingBytesZero: true,
+		})
+		return f.handleArgs(unix.SYS_OPENAT2, args)
+	}
+	// Absolute paths, absolute links and ".." all stay below the dirfd.
+	requireDenied(t, openInRoot("/secret"))
+	requireDenied(t, openInRoot("abs"))
+	requireDenied(t, openInRoot("../../secret"))
+	requireAllowed(t, openInRoot("/other"))
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func TestFileSymlinkTarget_PipeFDHasNoTarget(t *testing.T) {
+	f := newSymlinkFixture(t)
+	pid := strconv.Itoa(os.Getpid())
+	var pipe [2]int
+	require.NoError(t, unix.Pipe2(pipe[:], unix.O_CLOEXEC))
+	defer unix.Close(pipe[0])
+	defer unix.Close(pipe[1])
+	fd := strconv.Itoa(pipe[1])
+	approve := FilePolicyDecision{
+		Decision: "approve", EffectiveDecision: "approve", Rule: "approve-proc",
+	}
+	for _, path := range []string{"/proc/" + pid + "/fd/" + fd, "/proc/" + pid + "/task/" +
+		pid + "/fd/" + fd} {
+		f.policy.policy.decisions[path] = approve
+	}
+
+	for _, raw := range []string{"/proc/self/fd/" + fd, "/proc/thread-self/fd/" + fd} {
+		requireAllowed(t, f.handle(unix.SYS_OPENAT, atFDCWD, cstr(raw), unix.O_WRONLY))
+	}
+	require.Empty(t, f.policy.resolveCalls)
+	runtime.KeepAlive(pinnedPathnames)
+}
+
+func BenchmarkResolveTraceePath(b *testing.B) {
+	dir, err := filepath.EvalSymlinks(b.TempDir())
+	require.NoError(b, err)
+	for _, depth := range []int{8, 64, 256} {
+		path := dir
+		for i := 0; i < depth; i++ {
+			path = filepath.Join(path, fmt.Sprintf("d%d", depth))
+		}
+		require.NoError(b, os.MkdirAll(path, 0o700))
+		file := filepath.Join(path, "f")
+		require.NoError(b, os.WriteFile(file, nil, 0o600))
+		lookup := traceeLookup{
+			PID: os.Getpid(), Dirfd: unix.AT_FDCWD, Raw: file, FollowFinal: true,
+		}
+		b.Run(fmt.Sprintf("no-symlink/depth=%d", depth), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := resolveTraceePath(lookup); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		// A symlink in the first component makes the component walk run.
+		link := filepath.Join(dir, fmt.Sprintf("link%d", depth))
+		require.NoError(b, os.Symlink(fmt.Sprintf("d%d", depth), link))
+		linked := lookup
+		linked.Raw = link + strings.TrimPrefix(file, filepath.Join(dir, fmt.Sprintf("d%d", depth)))
+		b.Run(fmt.Sprintf("walk/depth=%d", depth), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := resolveTraceePath(linked); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		// The previous resolver lstat'ed every prefix through /proc/<pid>/root.
+		root := "/proc/" + strconv.Itoa(os.Getpid()) + "/root"
+		b.Run(fmt.Sprintf("lstat-prefixes/depth=%d", depth), func(b *testing.B) {
+			for b.Loop() {
+				prefix := ""
+				for _, part := range splitTraceePath(file) {
+					prefix += "/" + part
+					if _, err := os.Lstat(root + prefix); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+		// A single stat of the path, for scale.
+		b.Run(fmt.Sprintf("stat/depth=%d", depth), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := os.Stat(file); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

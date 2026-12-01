@@ -935,15 +935,29 @@ func fileNotificationRequest(
 	if err != nil {
 		return FileRequest{}, fmt.Errorf("resolve path: %w", err)
 	}
-	var path2 string
+	var rawPath2, path2 string
 	if fileArgs.HasSecondPath {
-		_, path2, err = resolvePathAtWithRaw(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
+		rawPath2, path2, err = resolvePathAtWithRaw(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
 		if err != nil {
-			_, path2, err = resolvePathAtWithRawFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
+			rawPath2, path2, err = resolvePathAtWithRawFallback(
+				pid,
+				fileArgs.Dirfd2,
+				fileArgs.PathPtr2,
+			)
 		}
 		if err != nil {
 			return FileRequest{}, fmt.Errorf("resolve second path: %w", err)
 		}
+	}
+	inRoot := resolvesInRoot(nr, fileArgs)
+	if inRoot {
+		// RESOLVE_IN_ROOT makes dirfd the root: an absolute path and ".."
+		// stay below it.
+		base, err := traceeDirPath(pid, fileArgs.Dirfd)
+		if err != nil {
+			return FileRequest{}, fmt.Errorf("resolve path: %w", err)
+		}
+		path = filepath.Join(base, filepath.Clean("/"+rawPath))
 	}
 
 	// Resolve /proc/self/fd/N, /proc/<pid>/fd/N and /dev/fd/N aliases before
@@ -971,42 +985,49 @@ func fileNotificationRequest(
 		SessionID: sessID,
 	}
 	if checksSymlinkTargets(nr, fileArgs.Flags) {
-		if err := resolveFileRequestTargets(&request, fileArgs); err != nil {
-			return FileRequest{}, err
-		}
+		resolveFileRequestTargets(&request, fileArgs, rawPath, rawPath2, inRoot)
 	}
 	return request, nil
 }
 
+// resolvesInRoot reports an openat2 with RESOLVE_IN_ROOT.
+func resolvesInRoot(nr int32, fileArgs FileArgs) bool {
+	return nr == unix.SYS_OPENAT2 && fileArgs.ResolveFlags&unix.RESOLVE_IN_ROOT != 0
+}
+
 // resolveFileRequestTargets records the symlink targets of the request paths
-// as the tracee sees them. If resolution fails, a read-only open keeps only
-// the visible-path check, and a syscall that modifies files gets the error.
-func resolveFileRequestTargets(request *FileRequest, fileArgs FileArgs) error {
-	if !filepath.IsAbs(request.Path) {
-		return nil
-	}
-	target, err := resolveTraceePath(
-		request.PID,
-		request.Path,
-		followsFinalSymlink(request.Syscall, fileArgs),
-	)
+// as the tracee sees them. It resolves the raw pathnames from the syscall's
+// dirfds, so ".." after a symlink leads where the kernel goes. An error is
+// recorded in TargetError, and Prepare denies the syscall when enforcing.
+func resolveFileRequestTargets(
+	request *FileRequest,
+	fileArgs FileArgs,
+	rawPath, rawPath2 string,
+	inRoot bool,
+) {
+	target, err := resolveTraceePath(traceeLookup{
+		PID:         request.PID,
+		Dirfd:       fileArgs.Dirfd,
+		Raw:         rawPath,
+		FollowFinal: followsFinalSymlink(request.Syscall, fileArgs),
+		InRoot:      inRoot,
+	})
 	var target2 traceePath
-	if err == nil && filepath.IsAbs(request.Path2) {
-		target2, err = resolveTraceePath(request.PID, request.Path2, false)
+	if err == nil && fileArgs.HasSecondPath {
+		target2, err = resolveTraceePath(traceeLookup{
+			PID:   request.PID,
+			Dirfd: fileArgs.Dirfd2,
+			Raw:   rawPath2,
+		})
 	}
 	if err != nil {
-		if isReadOnlyFileOp(request.Syscall, fileArgs.Flags) {
-			slog.Debug("file handler: cannot resolve symlink target",
-				"pid", request.PID, "path", request.Path, "error", err)
-			return nil
-		}
-		return fmt.Errorf("resolve symlink target: %w", err)
+		request.TargetError = err.Error()
+		return
 	}
 	request.ResolvedPath = target.Path
 	request.ResolvedExact = target.Exact
 	request.ResolvedInfo = target.Info
 	request.ResolvedPath2 = target2.Path
-	return nil
 }
 
 // respondFileRequestError answers a notification whose request could not be

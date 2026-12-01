@@ -552,19 +552,42 @@ func resolvePathAtDetailed(
 	if filepath.IsAbs(rawPath) {
 		return rawPath, filepath.Clean(rawPath), nil
 	}
-	if dirfd == int32(unix.AT_FDCWD) {
-		cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
-		if err != nil {
-			return rawPath, "", fmt.Errorf("resolve cwd for pid %d: %w", pid, err)
-		}
-		return rawPath, filepath.Clean(filepath.Join(cwd, rawPath)), nil
-	}
-
-	dirPath, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, dirfd))
+	dirPath, err := traceeDirPath(pid, dirfd)
 	if err != nil {
-		return rawPath, "", fmt.Errorf("resolve fd %d for pid %d: %w", dirfd, pid, err)
+		return rawPath, "", err
 	}
 	return rawPath, filepath.Clean(filepath.Join(dirPath, rawPath)), nil
+}
+
+// traceeDirPath returns the directory that dirfd (or AT_FDCWD, the working
+// directory) names for pid, as the tracee sees it.
+func traceeDirPath(pid int, dirfd int32) (string, error) {
+	link := fmt.Sprintf("/proc/%d/fd/%d", pid, dirfd)
+	if dirfd == int32(unix.AT_FDCWD) {
+		link = fmt.Sprintf("/proc/%d/cwd", pid)
+	}
+	path, err := os.Readlink(link)
+	if err != nil {
+		return "", fmt.Errorf("resolve dirfd %d for pid %d: %w", dirfd, pid, err)
+	}
+	return traceeViewPath(pid, path), nil
+}
+
+// traceeViewPath turns a path read from a /proc/<pid> link, which the kernel
+// renders relative to the supervisor's root, into the path the tracee sees
+// when its root is a directory below the supervisor's root.
+func traceeViewPath(pid int, path string) string {
+	root, err := os.Readlink(fmt.Sprintf("/proc/%d/root", pid))
+	if err != nil || root == "/" || !filepath.IsAbs(root) {
+		return path
+	}
+	if path == root {
+		return "/"
+	}
+	if rest, ok := strings.CutPrefix(path, root+"/"); ok {
+		return "/" + rest
+	}
+	return path
 }
 
 // resolveProcFD detects and resolves /proc/self/fd/N, /proc/thread-self/fd/N,
@@ -634,7 +657,8 @@ func resolveProcFD(pid int, path string) (string, bool) {
 		}
 		target = filepath.Clean(target + suffix)
 	}
-	return target, true
+	// The link renders the path for the supervisor; policy sees the tracee's.
+	return traceeViewPath(pid, target), true
 }
 
 // matchesProcPidFD checks if path matches /proc/<N>/fd/<M> where N is either
