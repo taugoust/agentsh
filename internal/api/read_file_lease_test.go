@@ -1,0 +1,521 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/internal/store/composite"
+	"github.com/agentsh/agentsh/pkg/types"
+)
+
+type readLeaseFixture struct {
+	app       *App
+	sess      *session.Session
+	handler   http.Handler
+	workspace string
+	path      string
+	// approve answers pending approvals; deny when false.
+	approve atomic.Bool
+	// clock is added to the lease store's clock.
+	clock atomic.Int64
+}
+
+func newReadLeaseFixture(t *testing.T) *readLeaseFixture {
+	t.Helper()
+	st := newSQLiteStore(t)
+	sessions := session.NewManager(10)
+	workspace := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := sessions.Create(workspace, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := newTestApp(t, sessions, composite.New(st, st))
+	app.approvals = approvals.New("api", 5*time.Second, nil)
+	f := &readLeaseFixture{
+		app: app, sess: sess, handler: MarkUnixSocketRequests(app.Router()),
+		workspace: workspace, path: filepath.Join(workspace, "watched.log"),
+	}
+	f.approve.Store(true)
+	app.readLeaseStore().now = func() time.Time {
+		return time.Now().Add(time.Duration(f.clock.Load()))
+	}
+	if err := os.WriteFile(f.path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.setPolicy(t, "approve")
+	return f
+}
+
+// setPolicy makes reads of watched.log need the given decision.
+func (f *readLeaseFixture) setPolicy(t *testing.T, decision string) {
+	t.Helper()
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "read-lease",
+		FileRules: []policy.FileRule{
+			{
+				Name:       "watched-" + decision,
+				Paths:      []string{"/**/watched.log"},
+				Operations: []string{"read"},
+				Decision:   decision,
+			},
+			{
+				Name:       "allow-all",
+				Paths:      []string{"/**"},
+				Operations: []string{"*"},
+				Decision:   "allow",
+			},
+		},
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.SwapPolicy(engine)
+}
+
+// call serves one request and answers its approvals. It returns the response
+// and the number of approvals the request raised.
+func (f *readLeaseFixture) call(
+	t *testing.T,
+	sessionID, tool, body string,
+	header map[string]string,
+) (*httptest.ResponseRecorder, int) {
+	t.Helper()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		ctx := context.WithValue(
+			context.Background(),
+			ctxKeyUnixPeer,
+			unixHTTPPeer{PID: os.Getpid(), Supported: true},
+		)
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/sessions/"+sessionID+"/tools/"+tool,
+			strings.NewReader(body),
+		).WithContext(ctx)
+		for key, value := range header {
+			req.Header.Set(key, value)
+		}
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		done <- rec
+	}()
+	raised := 0
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case rec := <-done:
+			return rec, raised
+		case <-deadline:
+			t.Fatal("request did not finish")
+		case <-time.After(2 * time.Millisecond):
+			for _, pending := range f.app.approvals.ListPendingForSession(sessionID) {
+				if f.app.approvals.Resolve(pending.ID, f.approve.Load(), "test") {
+					raised++
+				}
+			}
+		}
+	}
+}
+
+func (f *readLeaseFixture) read(
+	t *testing.T,
+	body string,
+	header map[string]string,
+) (*httptest.ResponseRecorder, int) {
+	t.Helper()
+	return f.call(t, f.sess.ID, "read_file", body, header)
+}
+
+func leaseBody(path, lease string) string {
+	return fmt.Sprintf(`{"path":%q,"byte_offset":0,"lease":%s}`, path, lease)
+}
+
+func tokenLease(token, fallback string) string {
+	return fmt.Sprintf(`{"token":%q,"fallback":%q}`, token, fallback)
+}
+
+func leaseInfo(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("read_file status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	result := resultMap(t, decodeToolResponse(t, rec.Body.Bytes()))
+	info, _ := result["lease"].(map[string]any)
+	if info == nil {
+		t.Fatalf("no lease in result: %s", rec.Body.String())
+	}
+	return info
+}
+
+// grant performs an approved read that asks for a lease and returns its token.
+func (f *readLeaseFixture) grant(t *testing.T, header map[string]string) string {
+	t.Helper()
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":60000}`), header)
+	info := leaseInfo(t, rec)
+	token, _ := info["token"].(string)
+	if raised != 1 || info["status"] != "granted" || token == "" ||
+		info["ttl_ms"] != float64(60000) {
+		t.Fatalf("grant raised %d approvals, lease = %#v", raised, info)
+	}
+	return token
+}
+
+func expectLeaseRefusal(t *testing.T, rec *httptest.ResponseRecorder, raised int, code string) {
+	t.Helper()
+	response := decodeToolResponse(t, rec.Body.Bytes())
+	if rec.Code != http.StatusForbidden || response.OK || response.Code != code ||
+		response.Result != nil || raised != 0 {
+		t.Fatalf("want %s, got status %d raised %d body %s",
+			code, rec.Code, raised, rec.Body.String())
+	}
+}
+
+func (f *readLeaseFixture) leaseCount() int {
+	store := f.app.readLeaseStore()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return len(store.leases)
+}
+
+func (f *readLeaseFixture) events(t *testing.T, eventType string) []types.Event {
+	t.Helper()
+	events, err := f.app.store.QueryEvents(context.Background(), types.EventQuery{
+		SessionID: f.sess.ID, Types: []string{eventType}, Limit: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func TestReadFileLease_GrantAndReuseSkipsApproval(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+
+	for i := 0; i < 3; i++ {
+		rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+		info := leaseInfo(t, rec)
+		if raised != 0 || info["status"] != "used" || info["token"] != nil {
+			t.Fatalf("reuse raised %d approvals, lease = %#v", raised, info)
+		}
+		result := resultMap(t, decodeToolResponse(t, rec.Body.Bytes()))
+		if got := byteRangeContent(t, result); got != "0123456789" {
+			t.Fatalf("content = %q", got)
+		}
+	}
+	// Without the lease the read still needs approval.
+	if _, raised := f.read(t, `{"path":"watched.log","byte_offset":0}`, nil); raised != 1 {
+		t.Fatalf("read without lease raised %d approvals", raised)
+	}
+	granted := f.events(t, "read_file_lease_granted")
+	if len(granted) != 1 || granted[0].Fields["real_path"] != f.path ||
+		granted[0].Fields["lane"] != "parent" {
+		t.Fatalf("grant events = %#v", granted)
+	}
+	if approvalIDs, _ := granted[0].Fields["approvals"].([]any); len(approvalIDs) != 1 {
+		t.Fatalf("grant approvals = %#v", granted[0].Fields["approvals"])
+	}
+	if used := f.events(t, "read_file_lease_used"); len(used) != 3 {
+		t.Fatalf("lease used events = %d", len(used))
+	}
+}
+
+func TestReadFileLease_ScopedApprovalGrants(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	scope, ok := fileApprovalScope("read", f.path, "watched-approve")
+	if !ok {
+		t.Fatal("no approval scope")
+	}
+	if !f.app.approvals.SetScoped(context.Background(), f.sess.ID, "", scope, true, "", "") {
+		t.Fatal("SetScoped failed")
+	}
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":1000}`), nil)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "granted" {
+		t.Fatalf("scoped grant raised %d, lease = %#v", raised, info)
+	}
+}
+
+func TestReadFileLease_NotGrantedWithoutApproval(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	f.setPolicy(t, "allow")
+	rec, _ := f.read(t, leaseBody("watched.log", `{"ttl_ms":1000}`), nil)
+	if info := leaseInfo(t, rec); info["status"] != "not_granted" ||
+		info["reason"] != "approval_not_required" || info["token"] != nil {
+		t.Fatalf("lease = %#v", info)
+	}
+	if f.leaseCount() != 0 {
+		t.Fatal("lease stored without approval")
+	}
+
+	// A denied approval grants nothing.
+	f.setPolicy(t, "approve")
+	f.approve.Store(false)
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":1000}`), nil)
+	if rec.Code != http.StatusForbidden || raised != 1 || f.leaseCount() != 0 {
+		t.Fatalf("denied grant = %d raised %d body %s", rec.Code, raised, rec.Body.String())
+	}
+}
+
+func TestReadFileLease_TTLIsBounded(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	rec, _ := f.read(t, leaseBody("watched.log", `{"ttl_ms":999999999999}`), nil)
+	if info := leaseInfo(t, rec); info["ttl_ms"] != float64(readLeaseMaxTTL.Milliseconds()) {
+		t.Fatalf("lease = %#v", info)
+	}
+}
+
+func TestReadFileLease_PolicyDenyStillApplies(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	f.setPolicy(t, "deny")
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	response := decodeToolResponse(t, rec.Body.Bytes())
+	if rec.Code != http.StatusForbidden || response.Code != toolErrorPolicyDenied ||
+		response.Result != nil || raised != 0 {
+		t.Fatalf("deny with lease = %d raised %d body %s", rec.Code, raised, rec.Body.String())
+	}
+}
+
+func TestReadFileLease_IdentityChangeEndsLease(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	if err := os.Rename(f.path, f.path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.path, []byte("new secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	response := decodeToolResponse(t, rec.Body.Bytes())
+	if rec.Code != http.StatusConflict || response.Code != toolErrorFileIdentityChanged ||
+		raised != 0 || strings.Contains(rec.Body.String(), "content") {
+		t.Fatalf("rotated read = %d raised %d body %s", rec.Code, raised, rec.Body.String())
+	}
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseInvalid)
+	if ended := f.events(t, "read_file_lease_ended"); len(ended) != 1 ||
+		ended[0].Fields["reason"] != "file_identity_changed" {
+		t.Fatalf("ended events = %#v", ended)
+	}
+
+	// A wrong expected identity is refused without ending a lease.
+	token = f.grant(t, nil)
+	device, inode := rawStatIdentity(t, f.path)
+	body := fmt.Sprintf(
+		`{"path":"watched.log","byte_offset":0,"expect_device":%d,"expect_inode":%d,"lease":%s}`,
+		device, inode+1, tokenLease(token, ""),
+	)
+	rec, raised = f.read(t, body, nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseMismatch)
+	if f.leaseCount() != 1 {
+		t.Fatal("identity mismatch ended the lease")
+	}
+}
+
+func TestReadFileLease_PathMismatchAndFallback(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	other := filepath.Join(f.workspace, "other", "watched.log")
+	if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, raised := f.read(t, leaseBody("other/watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseMismatch)
+
+	// fallback "approval" takes the normal approval path and can grant anew.
+	rec, raised = f.read(
+		t,
+		leaseBody("other/watched.log", fmt.Sprintf(
+			`{"token":%q,"fallback":"approval","ttl_ms":1000}`, token,
+		)),
+		nil,
+	)
+	info := leaseInfo(t, rec)
+	if raised != 1 || info["status"] != "granted" || info["token"] == token ||
+		info["refused_code"] != toolErrorReadLeaseMismatch {
+		t.Fatalf("fallback raised %d, lease = %#v", raised, info)
+	}
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease("bogus", "approval")), nil)
+	info = leaseInfo(t, rec)
+	if raised != 1 || info["status"] != "refused" || info["code"] != toolErrorReadLeaseInvalid {
+		t.Fatalf("fallback without ttl raised %d, lease = %#v", raised, info)
+	}
+}
+
+func TestReadFileLease_Expiry(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	f.clock.Store(int64(time.Minute + time.Second))
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseExpired)
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseInvalid)
+}
+
+func TestReadFileLease_Release(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	body := fmt.Sprintf(`{"token":%q}`, token)
+	for _, want := range []bool{true, false} {
+		rec, _ := f.call(t, f.sess.ID, "release_read_lease", body, nil)
+		result := resultMap(t, decodeToolResponse(t, rec.Body.Bytes()))
+		if rec.Code != http.StatusOK || result["released"] != want {
+			t.Fatalf("release = %d %s, want released %v", rec.Code, rec.Body.String(), want)
+		}
+	}
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseInvalid)
+}
+
+func TestReadFileLease_CrossSessionRefused(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	otherWorkspace := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(otherWorkspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.app.sessions.Create(otherWorkspace, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, raised := f.call(t, other.ID, "read_file",
+		leaseBody("watched.log", tokenLease(token, "")), nil)
+	expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseMismatch)
+	rec, _ = f.call(t, other.ID, "release_read_lease", fmt.Sprintf(`{"token":%q}`, token), nil)
+	expectLeaseRefusal(t, rec, 0, toolErrorReadLeaseMismatch)
+	if f.leaseCount() != 1 {
+		t.Fatal("cross-session use ended the lease")
+	}
+}
+
+func TestReadFileLease_CrossLaneRefusedAndRevocationEnds(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	child := activeChildCapabilityForTest(t, f.app, f.sess, "lane-a")
+	childHeader := map[string]string{childCapabilityHeader: child.token}
+	other := activeChildCapabilityForTest(t, f.app, f.sess, "lane-b")
+	otherHeader := map[string]string{childCapabilityHeader: other.token}
+
+	parentToken := f.grant(t, nil)
+	childToken := f.grant(t, childHeader)
+	for _, tc := range []struct {
+		token  string
+		header map[string]string
+	}{
+		{parentToken, childHeader},
+		{childToken, nil},
+		{childToken, otherHeader},
+	} {
+		rec, raised := f.read(t, leaseBody("watched.log", tokenLease(tc.token, "")), tc.header)
+		expectLeaseRefusal(t, rec, raised, toolErrorReadLeaseMismatch)
+	}
+	rec, raised := f.read(t, leaseBody("watched.log", tokenLease(childToken, "")), childHeader)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
+		t.Fatalf("child reuse raised %d, lease = %#v", raised, info)
+	}
+
+	f.app.revokeChildCapability(child, errChildCapabilityRevoked)
+	deadline := time.Now().Add(3 * time.Second)
+	for f.leaseCount() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("revocation left %d leases", f.leaseCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rec, _ = f.read(t, leaseBody("watched.log", tokenLease(childToken, "")), childHeader)
+	if response := decodeToolResponse(t, rec.Body.Bytes()); rec.Code != http.StatusForbidden ||
+		response.Code != toolErrorChildCapabilityRevoked {
+		t.Fatalf("revoked child read = %d %s", rec.Code, rec.Body.String())
+	}
+	// The parent lease survives the child's revocation.
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(parentToken, "")), nil)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
+		t.Fatalf("parent reuse raised %d, lease = %#v", raised, info)
+	}
+}
+
+func TestReadFileLease_SessionTeardownEndsLeases(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	f.grant(t, nil)
+	f.grant(t, nil)
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, httptest.NewRequest(
+		http.MethodDelete, "/api/v1/sessions/"+f.sess.ID, nil,
+	))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("destroy = %d %s", rec.Code, rec.Body.String())
+	}
+	if n := f.leaseCount(); n != 0 {
+		t.Fatalf("teardown left %d leases", n)
+	}
+}
+
+func TestReadFileLease_TokenNotLogged(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(
+		&logs,
+		&slog.HandlerOptions{Level: slog.LevelDebug},
+	)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	f := newReadLeaseFixture(t)
+	token := f.grant(t, nil)
+	f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	f.read(t, leaseBody("other.log", tokenLease(token, "")), nil)
+	f.call(t, f.sess.ID, "release_read_lease", fmt.Sprintf(`{"token":%q}`, token), nil)
+
+	events, err := f.app.store.QueryEvents(context.Background(), types.EventQuery{
+		SessionID: f.sess.ID, Limit: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 || !strings.Contains(string(encoded), "read_file_lease_granted") {
+		t.Fatalf("no lease events recorded: %s", encoded)
+	}
+	if strings.Contains(string(encoded), token) || strings.Contains(logs.String(), token) {
+		t.Fatal("lease token was logged")
+	}
+}
+
+func TestReadFileLease_RejectsInvalidRequests(t *testing.T) {
+	f := newReadLeaseFixture(t)
+	for _, body := range []string{
+		`{"path":"watched.log","lease":{"ttl_ms":1000}}`,
+		leaseBody("watched.log", `{}`),
+		leaseBody("watched.log", `{"ttl_ms":-1}`),
+		leaseBody("watched.log", `{"token":"x","fallback":"sometimes"}`),
+	} {
+		rec, raised := f.read(t, body, nil)
+		response := decodeToolResponse(t, rec.Body.Bytes())
+		if rec.Code != http.StatusBadRequest || response.Code != toolErrorInvalidRequest ||
+			raised != 0 {
+			t.Fatalf("%s: status = %d body = %s", body, rec.Code, rec.Body.String())
+		}
+	}
+}

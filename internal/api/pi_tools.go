@@ -71,6 +71,8 @@ type fileToolRequest struct {
 	// the identity of the file actually opened.
 	ExpectDevice *uint64 `json:"expect_device,omitempty"`
 	ExpectInode  *uint64 `json:"expect_inode,omitempty"`
+	// Lease asks for or presents a byte-mode read lease (read_file_lease.go).
+	Lease *readLeaseRequest `json:"lease,omitempty"`
 }
 
 type toolResponse struct {
@@ -683,8 +685,12 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 		}
 		expected = &fileIdentity{device: *req.ExpectDevice, inode: *req.ExpectInode}
 	}
+	lease, ok := a.beginReadLease(w, r, id, req)
+	if !ok {
+		return
+	}
 	s, rp, code, err := a.resolveToolFileRequest(
-		r.Context(),
+		lease.context(r.Context()),
 		id,
 		req.Path,
 		req.Cwd,
@@ -694,6 +700,9 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		writeToolErrorWithPath(w, code, err.Error(), req.Path)
+		return
+	}
+	if !lease.checkResolved(w, rp) {
 		return
 	}
 	maxBytes := req.MaxBytes
@@ -730,9 +739,16 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	if req.ByteOffset != nil {
-		result, status, err := readFileByteRange(f, rp, *req.ByteOffset, maxBytes, expected)
+		result, status, err := readFileByteRange(
+			f,
+			rp,
+			*req.ByteOffset,
+			maxBytes,
+			lease.expected(expected),
+		)
 		var changed *fileIdentityChangedError
 		if errors.As(err, &changed) {
+			lease.identityChanged(r.Context())
 			writeFileIdentityChanged(w, rp.Virtual, changed.actual)
 			return
 		}
@@ -740,6 +756,7 @@ func (a *App) readFileTool(w http.ResponseWriter, r *http.Request) {
 			writeToolDomainError(w, status, "", err.Error(), rp.Virtual, err)
 			return
 		}
+		lease.finish(r.Context(), rp, result)
 		writeJSON(w, http.StatusOK, toolResponse{OK: true, Result: result})
 		return
 	}
@@ -1312,6 +1329,9 @@ func (a *App) enforceToolFilePolicy(
 	})
 	if dec.PolicyDecision == types.DecisionApprove &&
 		dec.EffectiveDecision == types.DecisionApprove {
+		if readLeaseSkipsApproval(ctx, operation) {
+			return http.StatusOK, nil
+		}
 		if a.approvals == nil {
 			return http.StatusForbidden, errors.New(
 				"operation requires approval but approvals are not enabled",
@@ -1325,6 +1345,7 @@ func (a *App) enforceToolFilePolicy(
 		}
 		if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok {
 			if cached.Approved {
+				noteReadLeaseApproval(ctx, "scoped:"+scope.Key)
 				return http.StatusOK, nil
 			}
 			return http.StatusForbidden, errors.New("operation denied by scoped approval")
@@ -1333,8 +1354,9 @@ func (a *App) enforceToolFilePolicy(
 			fields[k] = v
 		}
 		fields["scope_options"] = scopeOptions
+		approvalID := "approval-" + uuid.NewString()
 		res, err := a.approvals.RequestApproval(ctx, approvals.Request{
-			ID:        "approval-" + uuid.NewString(),
+			ID:        approvalID,
 			SessionID: s.ID,
 			Kind:      "file",
 			Target:    virtualPath,
@@ -1349,6 +1371,7 @@ func (a *App) enforceToolFilePolicy(
 		if !res.Approved {
 			return http.StatusForbidden, errors.New("operation denied by approval")
 		}
+		noteReadLeaseApproval(ctx, approvalID)
 		return http.StatusOK, nil
 	}
 	if dec.EffectiveDecision == types.DecisionDeny {

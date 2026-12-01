@@ -134,6 +134,9 @@ type App struct {
 	childCapabilityMu sync.Mutex
 	childCapabilities map[[32]byte]*childCapabilityRecord
 
+	readLeaseOnce sync.Once
+	readLeases    *readLeaseStore
+
 	guestEgressApprovalMu          sync.Mutex
 	guestEgressApprovalDelegations map[[32]byte]*guestEgressApprovalDelegation
 
@@ -608,6 +611,7 @@ func (a *App) Router() http.Handler {
 		r.Post("/sessions/{id}/tools/exec_bash/{requestID}/signal", a.signalExecBashTool)
 		r.Post("/sessions/{id}/tools/refresh_direnv", a.refreshDirenvTool)
 		r.Post("/sessions/{id}/tools/read_file", a.readFileTool)
+		r.Post("/sessions/{id}/tools/release_read_lease", a.releaseReadLeaseTool)
 		r.Post("/sessions/{id}/tools/write_file", a.writeFileTool)
 		r.Post("/sessions/{id}/tools/edit_file", a.editFileTool)
 		r.Post("/sessions/{id}/tools/spawn_subagent", a.spawnSubagentTool)
@@ -1478,6 +1482,7 @@ func (a *App) destroySession(w http.ResponseWriter, r *http.Request) {
 	}
 	a.closeApprovalUI(id)
 	a.revokeChildCapabilitiesForSession(id, errChildCapabilityRevoked)
+	a.endReadLeasesForSession(id)
 	if a.approvals != nil {
 		a.approvals.ClearSession(r.Context(), id)
 	}
