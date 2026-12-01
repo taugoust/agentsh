@@ -28,6 +28,13 @@ import (
 // parent, so the group and ancestry matches are safe against reuse too. Revoked
 // records are ignored.
 //
+// The guard fails closed. While any child record exists, a peer whose /proc
+// entry cannot be read (it exited after connecting, or it is hidden) is
+// refused. A peer below this supervisor that calls while a child is still being
+// bound to its PID waits for the binding, and gets 503 if it does not arrive.
+// The parent Pi is not a descendant of the supervisor (it starts the detached
+// supervisor, not the other way round), so it never waits.
+//
 // Known gaps: a descendant that leaves the child's group (setsid or setpgid)
 // and is then reparented away from it (double fork) keeps no kernel link to the
 // child. So does a descendant that outlives the child after its capability is
@@ -39,14 +46,26 @@ const (
 
 	toolErrorChildParentOnly = "child_parent_only"
 
+	toolErrorChildCapabilityPending = "child_capability_pending"
+
 	// childPeerMaxAncestors bounds the PPID walk for one request.
 	childPeerMaxAncestors = 64
-	// childPeerReadyWait bounds the wait for a just-spawned child's capability.
-	childPeerReadyWait = 5 * time.Second
 )
 
-var errChildPeerMismatch = errors.New(
-	"child capability does not belong to the calling child process",
+// childPeerReadyWait bounds the wait for a just-spawned child's capability.
+// Tests shorten it.
+var childPeerReadyWait = 5 * time.Second
+
+var (
+	errChildPeerMismatch = errors.New(
+		"child capability does not belong to the calling child process",
+	)
+	errChildPeerUnidentified = errors.New(
+		"the calling process could not be identified while child processes are active",
+	)
+	errChildPeerPending = errors.New(
+		"a child process of this supervisor is still starting, retry the request",
+	)
 )
 
 // childPeerIdentity is the child capability record a Unix peer belongs to.
@@ -72,13 +91,6 @@ type processLineage struct {
 	pgid int
 	// ancestors lists PPIDs, the direct parent first.
 	ancestors []int
-}
-
-func (l processLineage) parent() int {
-	if len(l.ancestors) == 0 {
-		return 0
-	}
-	return l.ancestors[0]
 }
 
 type childPeerAccess uint8
@@ -209,14 +221,7 @@ func (a *App) childPeerGuard(next http.Handler) http.Handler {
 		}
 		matches, err := a.childPeerMatches(r.Context(), peer.PID)
 		if err != nil {
-			writeToolDomainError(
-				w,
-				http.StatusRequestTimeout,
-				toolErrorChildCapabilityInvalid,
-				"child capability lookup was cancelled",
-				"",
-				err,
-			)
+			writeChildPeerLookupError(w, err)
 			return
 		}
 		if len(matches) == 0 {
@@ -253,6 +258,28 @@ func (a *App) childPeerGuard(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), ctxKeyChildPeer, identity)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func writeChildPeerLookupError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errChildPeerUnidentified):
+		writeToolDomainError(
+			w, http.StatusForbidden, toolErrorChildCapabilityInvalid, err.Error(), "", err,
+		)
+	case errors.Is(err, errChildPeerPending):
+		writeToolDomainError(
+			w, http.StatusServiceUnavailable, toolErrorChildCapabilityPending, err.Error(), "", err,
+		)
+	default:
+		writeToolDomainError(
+			w,
+			http.StatusRequestTimeout,
+			toolErrorChildCapabilityInvalid,
+			"child capability lookup was cancelled",
+			"",
+			err,
+		)
+	}
 }
 
 // selectChildPeerIdentity picks the record a known child acts for. A header
@@ -295,19 +322,22 @@ func childPeerIdentityFromRequest(r *http.Request) (childPeerIdentity, bool) {
 // childPeerMatches returns the active child capability records peerPID
 // belongs to.
 func (a *App) childPeerMatches(ctx context.Context, peerPID int) ([]childPeerIdentity, error) {
-	waited := false
+	deadline := time.Now().Add(childPeerReadyWait)
 	for {
 		candidates, pending := a.childPeerCandidates()
 		if len(candidates) == 0 && len(pending) == 0 {
 			return nil, nil
 		}
-		lineage := readProcessLineage(peerPID, childPeerMaxAncestors)
-		// A child is started before its capability is bound to its PID. A
-		// direct child of this supervisor that calls in that window waits
-		// for the binding instead of passing as the parent.
-		if len(pending) > 0 && !waited && lineage.parent() == os.Getpid() {
-			waited = true
-			if err := waitChildCapabilitiesReady(ctx, pending); err != nil {
+		lineage, ok := readProcessLineage(peerPID, childPeerMaxAncestors)
+		if !ok {
+			return nil, errChildPeerUnidentified
+		}
+		// A child is started before its capability is bound to its PID. Any
+		// process below this supervisor that calls in that window, including
+		// one forked by a launcher, waits for the binding instead of passing
+		// as the parent.
+		if len(pending) > 0 && slices.Contains(lineage.ancestors, os.Getpid()) {
+			if err := waitChildCapabilitiesReady(ctx, pending, deadline); err != nil {
 				return nil, err
 			}
 			continue
@@ -319,6 +349,7 @@ func (a *App) childPeerMatches(ctx context.Context, peerPID int) ([]childPeerIde
 func (a *App) childPeerCandidates() ([]childPeerCandidate, []chan struct{}) {
 	a.childCapabilityMu.Lock()
 	defer a.childCapabilityMu.Unlock()
+	a.pruneRevokedChildCapabilitiesLocked(time.Now())
 	var candidates []childPeerCandidate
 	var pending []chan struct{}
 	for digest, record := range a.childCapabilities {
@@ -338,17 +369,23 @@ func (a *App) childPeerCandidates() ([]childPeerCandidate, []chan struct{}) {
 	return candidates, pending
 }
 
-func waitChildCapabilitiesReady(ctx context.Context, pending []chan struct{}) error {
+// waitChildCapabilitiesReady waits until every pending record is bound or
+// revoked. It fails with errChildPeerPending at the deadline.
+func waitChildCapabilitiesReady(
+	ctx context.Context,
+	pending []chan struct{},
+	deadline time.Time,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	timer := time.NewTimer(childPeerReadyWait)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for _, ready := range pending {
 		select {
 		case <-ready:
 		case <-timer.C:
-			return nil
+			return errChildPeerPending
 		case <-ctx.Done():
 			if cause := context.Cause(ctx); cause != nil {
 				return cause

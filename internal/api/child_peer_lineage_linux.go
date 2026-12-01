@@ -9,15 +9,35 @@ import (
 	"strings"
 )
 
+// childPeerLineageAttempts bounds how often a walk restarts after an
+// ancestor exited during it.
+const childPeerLineageAttempts = 3
+
 // readProcessLineage reads the process group and up to maxAncestors PPIDs of
-// pid from /proc. A process that cannot be read yields what was read so far.
-func readProcessLineage(pid, maxAncestors int) processLineage {
-	var lineage processLineage
+// pid from /proc. It reports false when pid itself cannot be read, or when the
+// process tree keeps changing under the walk.
+func readProcessLineage(pid, maxAncestors int) (processLineage, bool) {
+	for range childPeerLineageAttempts {
+		lineage, complete, readable := walkProcessLineage(pid, maxAncestors)
+		if !readable {
+			return processLineage{}, false
+		}
+		if complete {
+			return lineage, true
+		}
+	}
+	return processLineage{}, false
+}
+
+// walkProcessLineage walks the PPID chain once. complete is false when an
+// ancestor exited during the walk, so the chain must be read again.
+func walkProcessLineage(pid, maxAncestors int) (processLineage, bool, bool) {
 	ppid, pgid, ok := readProcessParentAndGroup(pid)
 	if !ok {
-		return lineage
+		return processLineage{}, false, false
 	}
-	lineage.pgid = pgid
+	lineage := processLineage{pgid: pgid}
+	child := pid
 	for len(lineage.ancestors) < maxAncestors && ppid > 0 {
 		lineage.ancestors = append(lineage.ancestors, ppid)
 		if ppid == 1 {
@@ -25,11 +45,18 @@ func readProcessLineage(pid, maxAncestors int) processLineage {
 		}
 		next, _, ok := readProcessParentAndGroup(ppid)
 		if !ok {
+			// A reaped ancestor has already handed its children to a new
+			// parent. An unchanged link means the ancestor is only hidden
+			// from this supervisor (another user's process under hidepid).
+			again, _, stillReadable := readProcessParentAndGroup(child)
+			if !stillReadable || again != ppid {
+				return lineage, false, true
+			}
 			break
 		}
-		ppid = next
+		child, ppid = ppid, next
 	}
-	return lineage
+	return lineage, true, true
 }
 
 func readProcessParentAndGroup(pid int) (ppid, pgid int, ok bool) {

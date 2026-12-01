@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
 	"github.com/agentsh/agentsh/internal/session"
@@ -21,6 +22,11 @@ const (
 	childCapabilityHeader = "X-AgentSH-Child-Capability"
 	childCapabilityEnv    = "AGENTSH_CHILD_CAPABILITY"
 	childCapabilityBytes  = 32
+
+	// childCapabilityRevokedRetention keeps a revoked record long enough to
+	// report late requests as revoked. After that it is pruned, so the child
+	// peer guard does not scan it on every request.
+	childCapabilityRevokedRetention = 5 * time.Minute
 )
 
 var (
@@ -39,10 +45,11 @@ type childCapabilityRecord struct {
 	// depth is the child's subagent depth. Its own spawns start there.
 	depth int
 
-	active  bool
-	revoked bool
-	pid     int
-	pgid    int
+	active    bool
+	revoked   bool
+	revokedAt time.Time
+	pid       int
+	pgid      int
 
 	processStartIdentity  string
 	bootID                string
@@ -139,6 +146,7 @@ func (a *App) mintChildCapability(
 	if a.childCapabilities == nil {
 		a.childCapabilities = make(map[[32]byte]*childCapabilityRecord)
 	}
+	a.pruneRevokedChildCapabilitiesLocked(time.Now())
 	if _, exists := a.childCapabilities[digest]; exists {
 		a.childCapabilityMu.Unlock()
 		cancel(errChildCapabilityInvalid)
@@ -216,11 +224,23 @@ func (a *App) revokeChildCapabilityDigest(digest [32]byte, cause error) {
 		return
 	}
 	record.revoked = true
+	record.revokedAt = time.Now()
 	record.active = false
 	closeChildCapabilityReady(record)
 	cancel := record.cancel
 	a.childCapabilityMu.Unlock()
 	cancel(cause)
+}
+
+// pruneRevokedChildCapabilitiesLocked drops records revoked longer than the
+// retention. The caller holds childCapabilityMu.
+func (a *App) pruneRevokedChildCapabilitiesLocked(now time.Time) {
+	for digest, record := range a.childCapabilities {
+		if record != nil && record.revoked &&
+			now.Sub(record.revokedAt) > childCapabilityRevokedRetention {
+			delete(a.childCapabilities, digest)
+		}
+	}
 }
 
 func (a *App) revokeChildCapabilitiesForSession(sessionID string, cause error) {

@@ -3,9 +3,12 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -59,6 +62,11 @@ func readPeerPIDFile(t *testing.T, path string) int {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func processAncestors(pid int) []int {
+	lineage, _ := readProcessLineage(pid, childPeerMaxAncestors)
+	return lineage.ancestors
 }
 
 func activeChildCapabilityForPeer(
@@ -292,7 +300,7 @@ func TestChildExecutionCapability_PeerGuardCoversDescendants(t *testing.T) {
 	capability := activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", leader, leader, 1)
 	groupMember := readPeerPIDFile(t, groupFile)
 	deadline := time.Now().Add(3 * time.Second)
-	for slices.Contains(readProcessLineage(groupMember, 64).ancestors, leader) {
+	for slices.Contains(processAncestors(groupMember), leader) {
 		if time.Now().After(deadline) {
 			t.Fatal("group descendant was not reparented")
 		}
@@ -474,4 +482,183 @@ func TestChildExecutionCapability_PeerGuardWaitsForPendingChild(t *testing.T) {
 	}
 	requireToolCode(t, "child before activation", recorder, http.StatusForbidden,
 		toolErrorChildParentOnly)
+}
+
+func TestChildExecutionCapability_PeerGuardRefusesUnidentifiedPeer(t *testing.T) {
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadPID := exited.Process.Pid
+	if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(deadPID))); err == nil {
+		t.Skip("the exited process ID was reused")
+	}
+	listSessions := func(handler http.Handler) *httptest.ResponseRecorder {
+		return serveChildPeer(handler, childPeerRequest(
+			http.MethodGet, "/api/v1/sessions", deadPID, "", "",
+		))
+	}
+
+	// Without child records nothing needs to be classified.
+	_, _, idle := newChildLaneTest(t, 2)
+	if recorder := listSessions(idle); recorder.Code != http.StatusOK {
+		t.Fatalf("dead peer without children = %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	app, sess, handler := newChildLaneTest(t, 2)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	requireToolCode(t, "dead peer with an active child", listSessions(handler),
+		http.StatusForbidden, toolErrorChildCapabilityInvalid)
+}
+
+func TestChildExecutionCapability_PeerGuardPendingWaitTimesOut(t *testing.T) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	direct := startPeerProcess(t, "exec sleep 30", true)
+	launched := filepath.Join(t.TempDir(), "launched")
+	startPeerProcess(t, "sleep 30 & echo $! > "+launched+"; wait", true)
+	forked := readPeerPIDFile(t, launched)
+	handle, err := app.mintChildCapability(sess.ID, "subagent-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.revokeChildCapability(handle, errChildCapabilityRevoked) })
+	listSessions := func(peer int) *httptest.ResponseRecorder {
+		return serveChildPeer(handler, childPeerRequest(
+			http.MethodGet, "/api/v1/sessions", peer, "", "",
+		))
+	}
+
+	// The parent is not below the supervisor, so it never waits.
+	started := time.Now()
+	if recorder := listSessions(os.Getpid()); recorder.Code != http.StatusOK {
+		t.Fatalf("parent with a pending child = %d %s", recorder.Code, recorder.Body.String())
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("parent waited %s for a pending child", elapsed)
+	}
+
+	previous := childPeerReadyWait
+	childPeerReadyWait = 100 * time.Millisecond
+	t.Cleanup(func() { childPeerReadyWait = previous })
+	for _, peer := range []int{direct, forked} {
+		requireToolCode(t, "peer "+strconv.Itoa(peer)+" below a pending child",
+			listSessions(peer), http.StatusServiceUnavailable, toolErrorChildCapabilityPending)
+	}
+}
+
+func TestChildExecutionCapability_PeerGuardRefusesAmbiguousPeer(t *testing.T) {
+	app, sess, handler := newChildLaneTest(t, 2)
+	child := startPeerProcess(t, "exec sleep 30", true)
+	first := activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", child, child, 1)
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-b", child, child, 1)
+	path := "/api/v1/sessions/" + sess.ID
+
+	recorder := serveChildPeer(handler, childPeerRequest(http.MethodGet, path, child, "", ""))
+	response := requireToolCode(t, "header-less peer of two children", recorder,
+		http.StatusForbidden, toolErrorChildCapabilityInvalid)
+	if !strings.Contains(response.Error, "several child capabilities") {
+		t.Fatalf("ambiguous peer error = %q", response.Error)
+	}
+	recorder = serveChildPeer(handler, childPeerRequest(
+		http.MethodGet, path, child, first.token, "",
+	))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("peer naming one child = %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+const childPeerHelperSocketEnv = "AGENTSH_TEST_CHILD_PEER_SOCKET"
+
+func unixSocketHTTPClient(socket string) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, "unix", socket)
+		},
+	}}
+}
+
+// TestChildExecutionCapability_PeerGuardHelperProcess is the child side of the
+// Unix socket round trip. It does nothing unless the parent test starts it.
+func TestChildExecutionCapability_PeerGuardHelperProcess(t *testing.T) {
+	socket := os.Getenv(childPeerHelperSocketEnv)
+	if socket == "" {
+		return
+	}
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	resp, err := unixSocketHTTPClient(socket).Get("http://unix/api/v1/sessions")
+	if err != nil {
+		fmt.Printf("error=%v\n", err)
+		os.Exit(0)
+	}
+	_ = resp.Body.Close()
+	fmt.Printf("status=%d\n", resp.StatusCode)
+	os.Exit(0)
+}
+
+func TestChildExecutionCapability_PeerGuardOverUnixSocket(t *testing.T) {
+	app, sess, _ := newChildLaneTest(t, 2)
+	socket := filepath.Join(t.TempDir(), "s.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{
+		Handler:           MarkUnixSocketRequests(app.Router()),
+		ConnContext:       UnixSocketConnContext,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	probe, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds := getConnPeerCreds(probe.(*net.UnixConn))
+	_ = probe.Close()
+	if creds.PID != os.Getpid() {
+		t.Skip("peer credentials are unavailable in this build")
+	}
+
+	helper := exec.Command(
+		os.Args[0],
+		"-test.run=^TestChildExecutionCapability_PeerGuardHelperProcess$",
+	)
+	helper.Env = append(os.Environ(), childPeerHelperSocketEnv+"="+socket)
+	helper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdin, err := helper.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout strings.Builder
+	helper.Stdout = &stdout
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = helper.Process.Kill()
+		_ = helper.Wait()
+	})
+	pid := helper.Process.Pid
+	activeChildCapabilityForPeer(t, app, sess.ID, "subagent-a", pid, pid, 1)
+	if _, err := io.WriteString(stdin, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Wait(); err != nil {
+		t.Fatalf("helper: %v output %q", err, stdout.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "status=403" {
+		t.Fatalf("child over the socket = %q, want status=403", got)
+	}
+
+	resp, err := unixSocketHTTPClient(socket).Get("http://unix/api/v1/sessions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("parent over the socket = %d", resp.StatusCode)
+	}
 }
