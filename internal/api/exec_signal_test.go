@@ -225,7 +225,7 @@ func TestExecBashSignal_EntryRefusesBeforeStartAndAfterRelease(t *testing.T) {
 		response.Reason != execSignalReasonNotStarted {
 		t.Fatalf("prepared but unreleased command response = %+v", response)
 	}
-	entry.markStarted(false)
+	entry.markStarted()
 	if response := f.sendSignal(t, backgroundRequestB, "SIGINT"); response.Signalled ||
 		response.Reason != execSignalReasonFinished {
 		t.Fatalf("unregistered command response = %+v", response)

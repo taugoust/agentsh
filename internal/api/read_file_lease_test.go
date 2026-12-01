@@ -928,3 +928,133 @@ func TestReadFileLease_ConcurrentIdentityChange(t *testing.T) {
 		t.Fatalf("lease survived rotation: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// symlinkLeaseFixture makes watched.log a symlink to first.txt and has both
+// need approval, under the rules watchedRule and targetRule.
+func symlinkLeaseFixture(t *testing.T) (*readLeaseFixture, string) {
+	t.Helper()
+	f := newReadLeaseFixture(t)
+	first := filepath.Join(f.workspace, "first.txt")
+	if err := os.WriteFile(first, []byte("first.txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(first, f.path); err != nil {
+		t.Fatal(err)
+	}
+	f.setTwoRules(t, "watched-approve", "target-approve")
+	return f, first
+}
+
+// setTwoRules makes reads of watched.log and of first.txt need approval.
+func (f *readLeaseFixture) setTwoRules(t *testing.T, watchedRule, targetRule string) {
+	t.Helper()
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "read-lease-two-paths",
+		FileRules: []policy.FileRule{
+			{
+				Name:       watchedRule,
+				Paths:      []string{"/**/watched.log"},
+				Operations: []string{"read"},
+				Decision:   "approve",
+			},
+			{
+				Name:       targetRule,
+				Paths:      []string{"/**/first.txt"},
+				Operations: []string{"read"},
+				Decision:   "approve",
+			},
+			{Name: "allow-all", Paths: []string{"/**"}, Operations: []string{"*"},
+				Decision: "allow"},
+		},
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.SwapPolicy(engine)
+}
+
+func (f *readLeaseFixture) leaseRules(t *testing.T) map[string]string {
+	t.Helper()
+	store := f.app.readLeaseStore()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.leases) != 1 {
+		t.Fatalf("leases = %d, want 1", len(store.leases))
+	}
+	for _, lease := range store.leases {
+		return lease.rules
+	}
+	return nil
+}
+
+func TestReadFileLease_CoversEveryPathOrNone(t *testing.T) {
+	f, first := symlinkLeaseFixture(t)
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":60000}`), nil)
+	info := leaseInfo(t, rec)
+	token, _ := info["token"].(string)
+	if raised != 2 || info["status"] != "granted" || token == "" {
+		t.Fatalf("grant raised %d approvals, lease = %#v", raised, info)
+	}
+	rules := f.leaseRules(t)
+	if rules[f.path] != "watched-approve" || rules[first] != "target-approve" {
+		t.Fatalf("lease rules = %#v", rules)
+	}
+
+	// The lease replaces both approvals.
+	rec, raised = f.read(t, leaseBody("watched.log", tokenLease(token, "")), nil)
+	if info := leaseInfo(t, rec); raised != 0 || info["status"] != "used" {
+		t.Fatalf("reuse raised %d approvals, lease = %#v", raised, info)
+	}
+
+	// When one path's rule changes, the lease covers none of them: it ends,
+	// both paths are approved again, and the new lease covers both.
+	f.setTwoRules(t, "watched-approve", "target-approve-v2")
+	body := fmt.Sprintf(`{"path":"watched.log","byte_offset":0,"lease":`+
+		`{"token":%q,"fallback":"approval","ttl_ms":60000}}`, token)
+	rec, raised = f.read(t, body, nil)
+	info = leaseInfo(t, rec)
+	if raised != 2 || info["status"] != "granted" ||
+		info["refused_code"] != toolErrorReadLeasePolicyChanged {
+		t.Fatalf("re-approval raised %d approvals, lease = %#v", raised, info)
+	}
+	rules = f.leaseRules(t)
+	if rules[f.path] != "watched-approve" || rules[first] != "target-approve-v2" {
+		t.Fatalf("new lease rules = %#v", rules)
+	}
+}
+
+func TestReadFileLease_GrantNeedsThePathToStillResolveToTheTarget(t *testing.T) {
+	f, first := symlinkLeaseFixture(t)
+	second := filepath.Join(f.workspace, "second.txt")
+	if err := os.WriteFile(second, []byte("second.txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The link moves after the read, before the grant.
+	readLeaseBeforeGrantHook = func() {
+		tmp := f.path + ".tmp"
+		if err := os.Symlink(second, tmp); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(tmp, f.path); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { readLeaseBeforeGrantHook = func() {} })
+
+	rec, raised := f.read(t, leaseBody("watched.log", `{"ttl_ms":60000}`), nil)
+	info := leaseInfo(t, rec)
+	if raised != 2 || info["status"] != "not_granted" || info["reason"] != "target_changed" {
+		t.Fatalf("grant raised %d approvals, lease = %#v", raised, info)
+	}
+	result := resultMap(t, decodeToolResponse(t, rec.Body.Bytes()))
+	if got := byteRangeContent(t, result); got != "first.txt" {
+		t.Fatalf("read %q, want the checked target %s", got, first)
+	}
+	if f.leaseCount() != 0 {
+		t.Fatal("a lease was stored for a path that moved")
+	}
+}

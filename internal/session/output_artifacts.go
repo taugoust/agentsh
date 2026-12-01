@@ -9,11 +9,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/agentsh/agentsh/internal/workspace/cleanup"
 )
 
 const outputArtifactDirName = "output-artifacts"
+
+// outputArtifactBeforeOpenHook runs between the identity check and the open of
+// an artifact. Tests use it to swap the file.
+var outputArtifactBeforeOpenHook = func(string) {}
 
 var (
 	ErrOutputArtifactsUnavailable = errors.New("session output artifacts are unavailable")
@@ -293,7 +298,10 @@ func (s *Session) OpenOutputArtifact(path string) (*os.File, os.FileInfo, error)
 	if !pathInfo.Mode().IsRegular() || !os.SameFile(registration.info, pathInfo) {
 		return nil, nil, errors.New("registered output artifact identity changed")
 	}
-	file, err := os.Open(candidate)
+	outputArtifactBeforeOpenHook(candidate)
+	// Do not follow a symlink or block on a FIFO swapped in since the Lstat.
+	// The identity check below rejects either.
+	file, err := os.OpenFile(candidate, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
 	}

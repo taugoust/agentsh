@@ -25,12 +25,21 @@ func runTrustedPayloadParent(
 		return 127, fmt.Errorf("protect trusted parent descriptors: %w", err)
 	}
 
+	// The trusted parent leads the payload's process group. It relays only the
+	// signals the payload has not already received (see internal/signalrelay).
+	// Installing the relay before the fork keeps a relayed signal that arrives
+	// before the payload is released from killing the parent. The relay holds
+	// it until relayTo names the payload.
+	if err := installSignalRelay(); err != nil {
+		log.Printf("signal relay unavailable: %v", err)
+	}
+
 	baseProgram := launch.baseFilter.BPFProgram()
 	var frozenProgram []byte
 	if launch.frozenFilter != nil {
 		frozenProgram = launch.frozenFilter.BPFProgram()
 	}
-	child, err := forkPayload(payloadForkConfig{
+	config := payloadForkConfig{
 		controlFD:        controlFD,
 		brokerParentFD:   launch.lookup.parentFD(),
 		brokerTransferFD: launch.lookup.transferFD(),
@@ -41,7 +50,9 @@ func runTrustedPayloadParent(
 		execPath:         launch.commandPath,
 		argv:             launch.args,
 		env:              environment,
-	})
+	}
+	// forkPayload marks the start for the relay right before its fork.
+	child, err := forkPayload(config)
 	if err != nil {
 		return 127, err
 	}
@@ -132,11 +143,8 @@ func waitPayloadAndServeBroker(
 	if payloadPID <= 0 {
 		return 127, errors.New("invalid payload pid")
 	}
-	// The trusted parent leads the payload's process group. It relays only the
-	// signals the payload has not already received (see internal/signalrelay).
-	if err := installSignalRelay(); err != nil {
-		log.Printf("signal relay unavailable: %v", err)
-	}
+	// The relay was installed before the fork. Name the payload only now that
+	// it has been released, so a held signal reaches the exec'd command.
 	defer relayTo(payloadPID)()
 
 	for {

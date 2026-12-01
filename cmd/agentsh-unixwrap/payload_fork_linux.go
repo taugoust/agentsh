@@ -125,6 +125,12 @@ func forkPayload(config payloadForkConfig) (*payloadChild, error) {
 		argv:                argv,
 		envp:                env,
 	}
+	// The payload stays in this group and keeps signals blocked until just
+	// before its exec, where they get their default action. So it receives a
+	// terminal signal itself from the fork on, and the relay must stop keeping
+	// those for relayTo. Mark the start as late as possible: a terminal signal
+	// before it is kept for the payload (see signalrelay.Starting).
+	relayStarting()
 	pid := C.agentsh_fork_payload(&spec)
 	callErrno := unix.Errno(C.agentsh_payload_errno())
 	_ = unix.Close(fds[1])
