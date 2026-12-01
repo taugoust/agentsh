@@ -1,20 +1,78 @@
-# A strict-jailed command gets the session's own /tmp and /var/tmp and
-# does not see /run/user (agentsh#83). The session's ssh agent socket lives
-# in the host /tmp, so the detached supervisor shares the host /tmp, as it
-# does on a host with a forwarded agent. From a jailed command the check
-# shows that systemd-run --user fails, the user bus, another tmux server, a
-# Pi background-job tmux server and an ssh ControlMaster socket in the host
-# /tmp are gone, that files in /tmp persist from one command to the next and
-# are the files the agentsh file tools read and write, and that the sockets
-# the policy allows are still reachable at their paths, as are the skills
-# and ssh config in pi-supervised's agent dir in XDG_RUNTIME_DIR.
+# A strict-jailed command gets the session's own /tmp and /var/tmp, its own
+# /dev/shm, and does not see /run/user (agentsh#83). The session's ssh agent
+# socket lives in the host /tmp, so the detached supervisor shares the host
+# /tmp, as it does on a host with a forwarded agent. From a jailed command
+# the check shows that systemd-run --user fails, the user bus, another tmux
+# server, a Pi background-job tmux server, an ssh ControlMaster socket in the
+# host /tmp, the host /dev/shm and a host abstract unix socket are out of
+# reach, that /run/user is read-only and the jail's runtime dir writable,
+# that files in /tmp persist from one command to the next, are the files the
+# agentsh file tools read, write and edit, and work as a command's working
+# directory, and that the sockets the policy allows are still reachable at
+# their paths, as are the skills and ssh config in pi-supervised's agent dir
+# in XDG_RUNTIME_DIR. A directory there that holds a socket the policy does
+# not allow stays hidden.
+#
+# With landlock set, the supervisor also enables Landlock and the seccomp
+# file monitor as nix-config's agentsh-pi-host does, and the policy allows
+# writes only below the directories a session uses.
 {
   pkgs,
   self,
+  landlock ? false,
 }:
 let
   system = pkgs.stdenv.hostPlatform.system;
   agentsh = self.packages.${system}.default;
+
+  # The whole file_rules section, with its items at the key's indentation,
+  # so that the parts keep their indentation when they are joined and
+  # interpolated.
+  fileRules = ''
+    file_rules:
+    # Same shape as nix-config's allow-pi-installed-skills-read and
+    # sshClientConfigReadPaths for pi-supervised's agent dir.
+    - name: allow-pi-agent-dir-reads
+      paths:
+        - /run/user/1000/agentsh-pi-supervised.test/skills
+        - /run/user/1000/agentsh-pi-supervised.test/skills/**
+        - /run/user/1000/agentsh-pi-supervised.test/ssh-config
+        - /run/user/1000/agentsh-pi-supervised.test/tools
+        - /run/user/1000/agentsh-pi-supervised.test/tools/**
+      operations: [read, open, stat, list, readlink, access]
+      decision: allow
+  ''
+  + (if landlock then landlockFileRules else openFileRules);
+
+  landlockFileRules = ''
+    - name: allow-execute
+      paths: ["/nix/store/**", "/run/current-system/**"]
+      operations: [execute, read, open, stat, list, readlink, access]
+      decision: allow
+    - name: allow-reads
+      paths: ["/**"]
+      operations: [read, open, stat, list, readlink, access]
+      decision: allow
+    - name: allow-session-writes
+      paths:
+        - /home/alice/**
+        - /tmp/**
+        - /var/tmp/**
+        - /dev/shm/**
+        - /run/user/**
+        - /dev/null
+        - /dev/tty
+        - /dev/pts/**
+      operations: ["*"]
+      decision: allow
+  '';
+
+  openFileRules = ''
+    - name: allow-all-files
+      paths: ["/**"]
+      operations: ["*"]
+      decision: allow
+  '';
 
   policyDir = pkgs.writeTextDir "private-tmp.yaml" ''
     version: 1
@@ -26,21 +84,7 @@ let
         commands: ["*"]
         decision: allow
 
-    file_rules:
-      # Same shape as nix-config's allow-pi-installed-skills-read and
-      # sshClientConfigReadPaths for pi-supervised's agent dir.
-      - name: allow-pi-agent-dir-reads
-        paths:
-          - /run/user/1000/agentsh-pi-supervised.test/skills
-          - /run/user/1000/agentsh-pi-supervised.test/skills/**
-          - /run/user/1000/agentsh-pi-supervised.test/ssh-config
-        operations: [read, open, stat, list, readlink, access]
-        decision: allow
-      - name: allow-all-files
-        paths: ["/**"]
-        operations: ["*"]
-        decision: allow
-
+    ${fileRules}
     network_rules:
       - name: default-deny-network
         domains: ["*"]
@@ -67,6 +111,12 @@ let
         paths: ["/run/user/1000/allowed/*.sock"]
         operations: [connect]
         decision: allow
+      # The policy allows these abstract sockets, so only the Landlock scope
+      # keeps the jail off the host's one.
+      - name: allow-test-abstract-sockets
+        paths: ["@fix83-*"]
+        operations: [connect, bind, listen, sendto]
+        decision: allow
       - name: deny-system-sockets
         paths: ["/var/run/**", "/run/**"]
         operations: [connect, bind, listen, sendto]
@@ -84,7 +134,10 @@ let
     import sys
 
     path = sys.argv[1]
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    else:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(path)
     s.listen(8)
@@ -97,19 +150,40 @@ let
         c.close()
   '';
 
+  # Connects to each path. "@name" is an abstract address.
   probe = pkgs.writeText "probe.py" ''
     import socket
     import sys
 
     for path in sys.argv[1:]:
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        address = "\0" + path[1:] if path.startswith("@") else path
         try:
-            c.connect(path)
+            c.connect(address)
             print("CONNECTED", path)
         except OSError as e:
             print("REFUSED", path, e.errno)
         finally:
             c.close()
+  '';
+
+  # Listens on an abstract socket and connects to it from a child process:
+  # a jail-internal listener must keep working under the Landlock scope.
+  innerAbstract = pkgs.writeText "inner-abstract.py" ''
+    import os
+    import socket
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind("\0fix83-inner")
+    s.listen(1)
+    if os.fork() == 0:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect("\0fix83-inner")
+        c.sendall(b"inner\n")
+        os._exit(0)
+    conn, _ = s.accept()
+    print("INNER", conn.recv(16).decode().strip())
+    os.wait()
   '';
 
   master = "/tmp/agentsh-nethelper-alice.Xq1/master.sock";
@@ -119,10 +193,10 @@ let
   agentDir = "/run/user/1000/agentsh-pi-supervised.test";
 in
 pkgs.testers.runNixOSTest {
-  name = "agentsh-jail-private-tmp";
+  name = "agentsh-jail-private-tmp" + (if landlock then "-landlock" else "");
 
   nodes.agent =
-    { ... }:
+    { lib, ... }:
     {
       imports = [ self.nixosModules.default ];
       system.stateVersion = "25.11";
@@ -136,6 +210,7 @@ pkgs.testers.runNixOSTest {
       };
       environment.systemPackages = [
         pkgs.curl
+        pkgs.git
         pkgs.jq
         pkgs.openssh
         pkgs.python3
@@ -187,6 +262,30 @@ pkgs.testers.runNixOSTest {
             };
             transparent.enable = true;
           };
+        }
+        // lib.optionalAttrs landlock {
+          # Same as nix-config's agentsh-pi-host.
+          seccomp.fileMonitor = {
+            enable = true;
+            enforceWithoutFUSE = true;
+            interceptMetadata = false;
+            writeOnlyOpens = false;
+            openatEmulation = true;
+            blockIOUring = true;
+          };
+        };
+        extraConfig = lib.optionalAttrs landlock {
+          landlock = {
+            enabled = true;
+            allow_execute = [
+              "/nix/store"
+              "/run/current-system"
+            ];
+            network = {
+              allow_connect_tcp = true;
+              allow_bind_tcp = true;
+            };
+          };
         };
       };
       systemd.services.agentsh.path = [
@@ -207,6 +306,7 @@ pkgs.testers.runNixOSTest {
     PIBG = "${piBgSock}"
     ALLOWED = "${allowedSock}"
     AGENT_DIR = "${agentDir}"
+    LANDLOCK = ${if landlock then "True" else "False"}
     ENV = ("HOME=/home/alice USER=alice LOGNAME=alice XDG_RUNTIME_DIR=/run/user/1000 "
            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
            "PATH=/run/current-system/sw/bin SSH_AUTH_SOCK=" + AGENT)
@@ -219,6 +319,9 @@ pkgs.testers.runNixOSTest {
     agent.wait_until_succeeds("test -S /run/user/1000/systemd/private")
     agent.wait_for_unit("agentsh-nethelper-alice.socket")
     agent.succeed("install -d -o alice -g users /home/alice/work")
+    abi = int(agent.succeed(f"{PY} -c 'import ctypes; "
+                            "print(ctypes.CDLL(None).syscall(444, None, 0, 1))'").strip())
+    print("Landlock ABI", abi)
 
     def alice(cmd):
         return ("cd /home/alice/work && runuser -u alice -- env " + ENV + " " + BASH +
@@ -233,22 +336,27 @@ pkgs.testers.runNixOSTest {
     background("alice-ssh-agent", f"/run/current-system/sw/bin/ssh-agent -D -a {AGENT}")
     background("alice-master", f"{PY} ${listener} {MASTER}")
     background("alice-allowed", f"{PY} ${listener} {ALLOWED}")
+    background("alice-abstract", f"{PY} ${listener} @fix83-host")
+    background("alice-tools", f"{PY} ${listener} {AGENT_DIR}/tools/hidden.sock")
     agent.succeed(alice("mkdir -p -m 0700 /tmp/tmux-1000 && "
                         "tmux -S /tmp/tmux-1000/default new-session -d -s host 'sleep 3600'"))
     agent.succeed(alice(f"mkdir -p $(dirname {PIBG}) && "
                         f"tmux -S {PIBG} new-session -d -s pibg 'sleep 3600'"))
-    for path in (AGENT, MASTER, ALLOWED, "/tmp/tmux-1000/default", PIBG):
+    for path in (AGENT, MASTER, ALLOWED, "/tmp/tmux-1000/default", PIBG,
+                 f"{AGENT_DIR}/tools/hidden.sock"):
         agent.wait_until_succeeds(f"test -S {path}")
     agent.succeed("echo host > /tmp/host-marker && echo host > /var/tmp/host-marker")
+    agent.succeed(alice("echo host > /dev/shm/host-shm-marker"))
     agent.succeed(alice(f"mkdir -p {AGENT_DIR}/skills/demo && "
                         f"echo skill-body > {AGENT_DIR}/skills/demo/SKILL.md && "
                         f"echo 'Host demo' > {AGENT_DIR}/ssh-config && "
+                        f"echo tool-body > {AGENT_DIR}/tools/README && "
                         f"echo secret > {AGENT_DIR}/auth.json"))
     # The host side itself can use all of it.
     agent.succeed(alice("systemd-run --user --wait true"))
     agent.succeed(alice("tmux -S /tmp/tmux-1000/default ls"))
-    out = agent.succeed(alice(f"{PY} ${probe} {MASTER} /run/user/1000/bus"))
-    assert out.count("CONNECTED") == 2, out
+    out = agent.succeed(alice(f"{PY} ${probe} {MASTER} /run/user/1000/bus @fix83-host"))
+    assert out.count("CONNECTED") == 3, out
 
     def start_session():
         rc, out = agent.execute(alice(
@@ -275,7 +383,8 @@ pkgs.testers.runNixOSTest {
 
     def tool(name, body):
         out = agent.succeed(alice(
-            f"curl -sS --max-time 30 --unix-socket {SOCK} -H 'Content-Type: application/json' "
+            f"curl -sS --max-time 120 --unix-socket {SOCK} "
+            "-H 'Content-Type: application/json' "
             f"-X POST --data-binary {shlex.quote(json.dumps(body))} "
             f"http://localhost/api/v1/sessions/{SID}/tools/{name}"))
         print(f"=== tool {name} {body}\n{out}")
@@ -304,6 +413,14 @@ pkgs.testers.runNixOSTest {
         assert listing[0].split() == ["1000"], out
         assert sorted(listing[1].split()) == ["agentsh-pi-supervised.test", "allowed"], out
 
+    with subtest("/run/user is read-only and the jail's runtime dir writable"):
+        rc, out = sx("mkdir /run/user/1000/d && touch /run/user/1000/d/own && echo WRITABLE; "
+                     "touch /run/user/x 2>&1; mkdir /run/user/y 2>&1")
+        assert "WRITABLE" in out, out
+        assert out.count("Read-only file system") == 2, out
+        rc, out = sx("test -e /run/user/1000/d && echo LEFT || echo FRESH")
+        assert "FRESH" in out, out
+
     with subtest("other tmux servers are unreachable"):
         for path in ("/tmp/tmux-1000/default", PIBG):
             rc, out = sx(f"test -e {path} && echo VISIBLE || echo HIDDEN; "
@@ -322,14 +439,30 @@ pkgs.testers.runNixOSTest {
         assert "agentsh-nethelper" not in listing.group(1), out
         assert "host-marker" not in listing.group(1), out
 
+    with subtest("/dev/shm is private to each command"):
+        rc, out = sx("test -e /dev/shm/host-shm-marker && echo VISIBLE || echo HIDDEN; "
+                     "echo mine > /dev/shm/jail-shm && cat /dev/shm/jail-shm")
+        assert rc == 0 and "HIDDEN" in out and "mine" in out, out
+        rc, out = sx("test -e /dev/shm/jail-shm && echo LEFT || echo FRESH")
+        assert "FRESH" in out, out
+        agent.succeed("test ! -e /dev/shm/jail-shm && test -e /dev/shm/host-shm-marker")
+
+    with subtest("abstract unix sockets of the host are unreachable"):
+        rc, out = sx(f"{PY} ${probe} @fix83-host; {PY} ${innerAbstract}")
+        assert "INNER inner" in out, out
+        if abi >= 6:
+            # EPERM from the Landlock scope, although the policy allows it.
+            assert "REFUSED @fix83-host 1" in out, out
+        else:
+            print("kernel lacks Landlock ABI 6, abstract sockets stay shared")
+        agent.succeed(alice(f"{PY} ${probe} @fix83-host | grep CONNECTED"))
+
     with subtest("allowed sockets stay reachable"):
         rc, out = sx(f"SSH_AUTH_SOCK={AGENT} ssh-add -l")
         # 1: the agent answered and holds no identity. 2: no agent.
         assert rc == 1 and "no identities" in out, out
         rc, out = sx(f"{PY} ${probe} {ALLOWED}")
         assert rc == 0 and f"CONNECTED {ALLOWED}" in out, out
-        rc, out = sx("touch /run/user/1000/own && echo WRITABLE")
-        assert rc == 0 and "WRITABLE" in out, out
 
     with subtest("paths the file policy names in XDG_RUNTIME_DIR stay readable"):
         rc, out = sx(f"cat {AGENT_DIR}/skills/demo/SKILL.md {AGENT_DIR}/ssh-config; "
@@ -337,6 +470,9 @@ pkgs.testers.runNixOSTest {
                      f"test -e {AGENT_DIR}/auth.json && echo VISIBLE || echo HIDDEN")
         assert rc == 0 and "skill-body" in out and "Host demo" in out, out
         assert "HIDDEN" in out and "VISIBLE" not in out and "secret" not in out, out
+        # tools holds a socket the socket rules do not allow, so it stays hidden.
+        rc, out = sx(f"test -e {AGENT_DIR}/tools && echo TOOLS-VISIBLE || echo TOOLS-HIDDEN")
+        assert "TOOLS-HIDDEN" in out, out
 
     with subtest("the session tmp persists across commands"):
         rc, out = sx("echo persisted > /tmp/p.txt && mkdir -p /var/tmp/vd && "
@@ -363,10 +499,41 @@ pkgs.testers.runNixOSTest {
         resp = tool("write_file", {"path": "/tmp/from-tool.txt", "content": "tool"})
         assert resp["ok"], resp
         agent.succeed("test ! -e /tmp/from-tool.txt")
+        resp = tool("edit_file",
+                    {"path": "/tmp/from-tool.txt", "oldText": "tool", "newText": "edited"})
+        assert resp["ok"], resp
         rc, out = sx("cat /tmp/from-tool.txt")
-        assert rc == 0 and out.strip() == "tool", out
+        assert rc == 0 and out.strip() == "edited", out
         resp = tool("read_file", {"path": "/tmp/host-marker"})
         assert not resp["ok"], resp
+        # A symlink a jailed command leaves in /tmp does not lead the tools out.
+        rc, out = sx("ln -sfn /etc/hostname /tmp/escape && ln -sfn /etc /tmp/escape-dir")
+        assert rc == 0, out
+        for path in ("/tmp/escape", "/tmp/escape-dir/hostname"):
+            resp = tool("read_file", {"path": path})
+            assert not resp["ok"] and "escapes" in resp.get("error", ""), resp
+        resp = tool("write_file", {"path": "/tmp/escape-dir/agentsh-x", "content": "x"})
+        assert not resp["ok"], resp
+        agent.succeed("test ! -e /etc/agentsh-x")
+
+    with subtest("a working directory below /tmp names the session tmp"):
+        rc, out = sx("git init -q /tmp/repo && cd /tmp/repo && "
+                     "git -c user.email=a@b.c -c user.name=a commit -q --allow-empty -m x && "
+                     "git worktree add -q /tmp/wt")
+        assert rc == 0, out
+        resp = tool("exec_bash", {"command": "git status --short --branch; pwd",
+                                  "cwd": "/tmp/wt"})
+        assert resp["ok"], resp
+        result = resp["result"]
+        assert result["exit_code"] == 0 and "## wt" in result["stdout"], resp
+        assert result["stdout"].strip().endswith("/tmp/wt"), resp
+
+    with subtest("a leftover at a mountpoint does not block the next command"):
+        agent.succeed(f"rm -rf {tmpdir}/agent-alice && ln -s /etc {tmpdir}/agent-alice")
+        rc, out = sx(f"SSH_AUTH_SOCK={AGENT} ssh-add -l; ls -A /tmp")
+        assert rc == 0 and "no identities" in out, out
+        assert ".agentsh-displaced-" in out, out
+        agent.succeed("test ! -e /etc/agent.sock")
 
     with subtest("the host sockets are still there"):
         agent.succeed(alice("tmux -S /tmp/tmux-1000/default ls"))
