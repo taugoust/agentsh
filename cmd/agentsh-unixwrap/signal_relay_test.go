@@ -168,6 +168,9 @@ func (r *signalRelayRun) waitFile(name string) {
 // one count. Holding the relay keeps them apart.
 func (r *signalRelayRun) holdRelay() {
 	r.t.Helper()
+	// Before relayTo names the command, the relay keeps signals for it, so a
+	// terminal signal held then would reach the command again later.
+	r.waitFile("relaying")
 	pid := r.cmd.Process.Pid
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		r.t.Fatal(err)
@@ -271,6 +274,7 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	stop := relayTo(child.Pid)
+	_ = os.WriteFile(filepath.Join(os.Getenv("DIR"), "relaying"), nil, 0o600)
 	state, err := child.Wait()
 	stop()
 	if err != nil {
