@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -174,7 +175,18 @@ func (a *App) commandJailPrivateDirectories(
 		commandJailAllowedFiles(engine, targets)...,
 	)
 	allowed = filterPathsOutsideHiddenTrees(allowed, jail.HideDirectoryTrees)
-	preserve = append(preserve, filterPathsOutsideHiddenPaths(allowed, jail)...)
+	allowed = filterPathsOutsideHiddenPaths(allowed, jail)
+	// A file rule's path below a writable private tmpfs would be writable
+	// through the tmpfs's Landlock rule, so it is bound back read-only
+	// unless the policy lets a command write it without approval.
+	readOnly := map[string]bool{}
+	for _, path := range allowed {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket == 0 &&
+			!commandJailWritableWithoutApproval(engine, path, info.IsDir()) {
+			readOnly[path] = true
+		}
+	}
+	preserve = append(preserve, allowed...)
 
 	for _, path := range cleanUniqueAbsolutePaths(preserve) {
 		if privateDirCoversExactly(dirs, path) {
@@ -190,14 +202,42 @@ func (a *App) commandJailPrivateDirectories(
 				owner = index
 			}
 		}
-		if owner >= 0 {
+		switch {
+		case owner < 0:
+		case readOnly[path] && !slices.Contains(cfgPreserve, path) && path != source:
+			dirs[owner].PreserveReadOnly = append(dirs[owner].PreserveReadOnly, path)
+		default:
 			dirs[owner].Preserve = append(dirs[owner].Preserve, path)
 		}
 	}
 	for index := range dirs {
 		sort.Strings(dirs[index].Preserve)
+		sort.Strings(dirs[index].PreserveReadOnly)
 	}
 	return dirs, nil
+}
+
+// commandJailWritableWithoutApproval reports whether the file policy lets a
+// command write path, and for a directory create and delete in it, without
+// approval.
+func commandJailWritableWithoutApproval(engine *policy.Engine, path string, dir bool) bool {
+	if engine == nil {
+		return false
+	}
+	operations := []string{"write"}
+	if dir {
+		operations = []string{"write", "create", "delete"}
+		path = filepath.Join(path, "agentsh-write-probe")
+	}
+	for _, operation := range operations {
+		decision := engine.CheckFile(path, operation)
+		if !policy.DecisionAllowsWithoutApproval(string(decision.PolicyDecision)) ||
+			decision.EffectiveDecision == types.DecisionDeny ||
+			decision.EffectiveDecision == types.DecisionApprove {
+			return false
+		}
+	}
+	return true
 }
 
 func privateDirCoversExactly(dirs []commandJailPrivateDirectory, path string) bool {

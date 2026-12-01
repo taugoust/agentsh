@@ -41,6 +41,14 @@ let
         - /run/user/1000/agentsh-pi-supervised.test/tools/**
       operations: [read, open, stat, list, readlink, access]
       decision: allow
+    # pi-supervised's agent dir is read-only by policy, although the rules
+    # below allow writes to /run/user/**.
+    - name: deny-pi-agent-dir-writes
+      paths:
+        - /run/user/1000/agentsh-pi-supervised.test
+        - /run/user/1000/agentsh-pi-supervised.test/**
+      operations: [write, create, delete, rename, chmod, chown, link, symlink]
+      decision: deny
   ''
   + (if landlock then landlockFileRules else openFileRules);
 
@@ -475,6 +483,18 @@ pkgs.testers.runNixOSTest {
                      f"test -e {AGENT_DIR}/auth.json && echo VISIBLE || echo HIDDEN")
         assert rc == 0 and "skill-body" in out and "Host demo" in out, out
         assert "HIDDEN" in out and "VISIBLE" not in out and "secret" not in out, out
+        # Read-only by policy, so the bind-backs are read-only mounts, also
+        # below the writable runtime tmpfs and its Landlock write rule.
+        rc, out = sx(f"echo x >> {AGENT_DIR}/ssh-config && echo WROTE-CONFIG; "
+                     f"touch {AGENT_DIR}/skills/new && echo WROTE-SKILLS; "
+                     f"grep -E ' {AGENT_DIR}/(ssh-config|skills) ' /proc/self/mountinfo")
+        assert "WROTE-CONFIG" not in out and "WROTE-SKILLS" not in out, out
+        mounts = [line for line in out.splitlines() if f" {AGENT_DIR}/" in line]
+        assert len(mounts) == 2, out
+        for line in mounts:
+            assert line.split()[5].split(",")[0] == "ro", line
+        agent.succeed(f"test \"$(cat {AGENT_DIR}/ssh-config)\" = 'Host demo'")
+        agent.succeed(f"test ! -e {AGENT_DIR}/skills/new")
         # tools holds a socket the socket rules do not allow, so it stays hidden.
         rc, out = sx(f"test -e {AGENT_DIR}/tools && echo TOOLS-VISIBLE || echo TOOLS-HIDDEN")
         assert "TOOLS-HIDDEN" in out, out

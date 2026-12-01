@@ -366,6 +366,78 @@ func TestReadFileLeaseFollowsSessionTmp(t *testing.T) {
 	}
 }
 
+// TestJailReadOnlyBindBacks checks that a file rule's path below a private
+// directory is bound back read-only unless the policy lets a command write
+// it without approval. Sockets and session directories stay as they are.
+func TestJailReadOnlyBindBacks(t *testing.T) {
+	base, _, _, _, own := privateJailTestRoots(t)
+	agentDir := filepath.Join(own, "pi")
+	skills := filepath.Join(agentDir, "skills")
+	sshConfig := filepath.Join(agentDir, "ssh-config")
+	notes := filepath.Join(agentDir, "notes")
+	sock := filepath.Join(own, "ok", "a.sock")
+	workspace := filepath.Join(base, "ws")
+	jailTestMkdirs(t, skills, notes, workspace)
+	jailTestTouch(t, sshConfig)
+	privateJailTestSocket(t, sock)
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "read-only",
+		FileRules: []policy.FileRule{
+			{
+				Name:       "reads",
+				Paths:      []string{skills, skills + "/**", sshConfig, notes + "/**"},
+				Operations: []string{"read", "open"},
+				Decision:   "allow",
+			},
+			{
+				Name:       "notes-writable",
+				Paths:      []string{notes, notes + "/**"},
+				Operations: []string{"*"},
+				Decision:   "allow",
+			},
+			{
+				Name:       "config-ask",
+				Paths:      []string{sshConfig},
+				Operations: []string{"write"},
+				Decision:   "approve",
+			},
+		},
+		UnixRules: []policy.UnixSocketRule{{
+			Name:       "ok",
+			Paths:      []string{sock},
+			Operations: []string{"connect"},
+			Decision:   "allow",
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session.Session{Workspace: workspace, WorkspaceMount: workspace}
+	sess.SetPolicyEngine(engine)
+	app := &App{cfg: &config.Config{}}
+	got, err := app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, sess, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ownDir *commandJailPrivateDirectory
+	for index := range got {
+		if got[index].Path == own {
+			ownDir = &got[index]
+		}
+	}
+	if ownDir == nil {
+		t.Fatalf("no private runtime dir: %+v", got)
+	}
+	// skills: only read rules. ssh-config: writing asks. notes: writable.
+	if want := []string{skills, sshConfig}; !reflect.DeepEqual(ownDir.PreserveReadOnly, want) {
+		t.Fatalf("read-only bind-backs = %v, want %v", ownDir.PreserveReadOnly, want)
+	}
+	if want := []string{notes, sock}; !reflect.DeepEqual(ownDir.Preserve, want) {
+		t.Fatalf("read-write bind-backs = %v, want %v", ownDir.Preserve, want)
+	}
+}
+
 func privateTmpToolRequest(
 	t *testing.T,
 	h http.Handler,

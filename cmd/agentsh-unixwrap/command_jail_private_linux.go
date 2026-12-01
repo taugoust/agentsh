@@ -31,6 +31,10 @@ type pinnedPrivateObject struct {
 	path string
 	fd   int
 	dir  bool
+	// readOnly makes the bind mount read-only. A writable private tmpfs has
+	// a Landlock write rule, which reaches through bind mounts below it, so
+	// only the mount flag keeps a read-only path read-only.
+	readOnly bool
 }
 
 type pinnedPrivateDirectory struct {
@@ -86,7 +90,9 @@ func validateCommandJailPrivateDirectories(dirs []PrivateDirectory) error {
 				return fmt.Errorf("invalid source of private directory %s: %w", dir.Path, err)
 			}
 		}
-		for _, preserved := range dir.Preserve {
+		for _, preserved := range append(
+			append([]string(nil), dir.Preserve...), dir.PreserveReadOnly...,
+		) {
 			if err := validateCleanMountPath(preserved); err != nil {
 				return fmt.Errorf("invalid preserved path %q: %w", preserved, err)
 			}
@@ -216,17 +222,24 @@ func pinCommandJailPrivateDirectories(
 			entry.sourceFD = fd
 		}
 		pinned.dirs = append(pinned.dirs, entry)
-		for _, path := range dir.Preserve {
-			if _, ok := seen[path]; ok {
-				continue
-			}
-			seen[path] = struct{}{}
-			object, ok, err := pinPrivateObject(path)
-			if err != nil {
-				return nil, fmt.Errorf("pin preserved path %s: %w", path, err)
-			}
-			if ok {
-				pinned.objects = append(pinned.objects, object)
+		for _, preserved := range []struct {
+			paths    []string
+			readOnly bool
+		}{{dir.PreserveReadOnly, true}, {dir.Preserve, false}} {
+			for _, path := range preserved.paths {
+				// A path listed both ways is bound read-only.
+				if _, ok := seen[path]; ok {
+					continue
+				}
+				seen[path] = struct{}{}
+				object, ok, err := pinPrivateObject(path)
+				if err != nil {
+					return nil, fmt.Errorf("pin preserved path %s: %w", path, err)
+				}
+				if ok {
+					object.readOnly = preserved.readOnly
+					pinned.objects = append(pinned.objects, object)
+				}
 			}
 		}
 	}
@@ -413,7 +426,57 @@ func restorePrivateObject(object pinnedPrivateObject, targets []string) error {
 	if object.dir {
 		flags |= unix.MS_REC
 	}
-	return unix.Mount(procSelfFD(object.fd), procSelfFD(targetFD), "", flags, "")
+	if err := unix.Mount(
+		procSelfFD(object.fd), procSelfFD(targetFD), "", flags, "",
+	); err != nil {
+		return err
+	}
+	if !object.readOnly {
+		return nil
+	}
+	return remountPrivateObjectReadOnly(object, owner, relative)
+}
+
+// remountPrivateObjectReadOnly makes the bind mount of object read-only. It
+// reaches the new mount the same way the mountpoint was made, without
+// following symlinks, and checks that it is the pinned object before
+// remounting. The flags the kernel locks on the source mount are kept.
+func remountPrivateObjectReadOnly(object pinnedPrivateObject, owner, relative string) error {
+	mountedFD, err := openPrivateMountpoint(owner, relative, object.dir)
+	if err != nil {
+		return fmt.Errorf("reopen bind mount: %w", err)
+	}
+	defer unix.Close(mountedFD)
+	var want, got unix.Stat_t
+	if err := unix.Fstat(object.fd, &want); err != nil {
+		return err
+	}
+	if err := unix.Fstat(mountedFD, &got); err != nil {
+		return err
+	}
+	if want.Dev != got.Dev || want.Ino != got.Ino {
+		return errors.New("bind mount changed before it was made read-only")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(mountedFD, &fs); err != nil {
+		return err
+	}
+	flags := uintptr(unix.MS_REMOUNT | unix.MS_BIND | unix.MS_RDONLY |
+		unix.MS_NOSUID | unix.MS_NODEV)
+	for _, keep := range []struct{ st, ms uintptr }{
+		{unix.ST_NOEXEC, unix.MS_NOEXEC},
+		{unix.ST_NOATIME, unix.MS_NOATIME},
+		{unix.ST_NODIRATIME, unix.MS_NODIRATIME},
+		{unix.ST_RELATIME, unix.MS_RELATIME},
+	} {
+		if uintptr(fs.Flags)&keep.st != 0 {
+			flags |= keep.ms
+		}
+	}
+	if err := unix.Mount("", procSelfFD(mountedFD), "", flags, ""); err != nil {
+		return fmt.Errorf("remount read-only: %w", err)
+	}
+	return nil
 }
 
 // openPrivateMountpoint opens root/relative without following any symlink

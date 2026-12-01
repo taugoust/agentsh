@@ -116,6 +116,8 @@ type commandJailPrivateDirectory struct {
 	Mode     string   `json:"mode,omitempty"`
 	Size     string   `json:"size,omitempty"`
 	Preserve []string `json:"preserve,omitempty"`
+	// PreserveReadOnly paths are bound back and remounted read-only.
+	PreserveReadOnly []string `json:"preserve_read_only,omitempty"`
 }
 
 type commandJailDirectoryTree struct {

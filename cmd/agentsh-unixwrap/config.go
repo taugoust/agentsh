@@ -94,6 +94,9 @@ type PrivateDirectory struct {
 	Mode     string   `json:"mode,omitempty"`
 	Size     string   `json:"size,omitempty"`
 	Preserve []string `json:"preserve,omitempty"`
+	// PreserveReadOnly lists paths below Path that are bound back like
+	// Preserve and then remounted read-only.
+	PreserveReadOnly []string `json:"preserve_read_only,omitempty"`
 }
 
 type HiddenDirectoryTree struct {
