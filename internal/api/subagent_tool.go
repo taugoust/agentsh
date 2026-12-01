@@ -1528,7 +1528,8 @@ func (a *App) resolveSubagentCwd(
 	reqCwd string,
 	actor piToolActor,
 ) (real string, virtual string, err error) {
-	rp, err := resolveToolPath(s, ".", reqCwd)
+	// A /tmp cwd names the session temporary directory, as for commands.
+	rp, err := a.resolveSessionToolPath(s, ".", reqCwd)
 	if err != nil {
 		return "", "", err
 	}
@@ -1539,6 +1540,11 @@ func (a *App) resolveSubagentCwd(
 	resolved, err = filepath.Abs(resolved)
 	if err != nil {
 		return "", "", err
+	}
+	if rp.tmpRoot != "" {
+		if err := requireUnderSessionTmp(rp.tmpRoot, resolved); err != nil {
+			return "", "", fmt.Errorf("subagent cwd: %w", err)
+		}
 	}
 	root := filepath.Clean(s.WorkspaceMountPath())
 	resolvedRoot, rootErr := filepath.EvalSymlinks(root)

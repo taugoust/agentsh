@@ -1,12 +1,15 @@
 package api
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -445,6 +448,45 @@ func expandSocketGlobDepth(
 	}
 }
 
+// resolveCommandWorkingDir is resolveWorkingDir for a command about to run.
+// Under a strict jail a working directory below /tmp or /var/tmp names the
+// session temporary directory, so `git worktree add /tmp/x` in one command
+// and a working directory of /tmp/x in the next find the same directory.
+// The command starts in its real path there, which the jail keeps visible.
+// Policy still judges the working directory as /tmp/x, see resolveWorkingDir.
+func resolveCommandWorkingDir(
+	cfg *config.Config,
+	s *session.Session,
+	reqWorkingDir string,
+) (string, error) {
+	if s != nil {
+		if rp, ok := privateTmpPath(cfg, s, workingDirVirtual(s, reqWorkingDir)); ok {
+			target, err := resolveToolTarget(rp.Real)
+			if err != nil {
+				return "", fmt.Errorf("resolve working_dir: %w", err)
+			}
+			if err := requireUnderSessionTmp(rp.tmpRoot, target); err != nil {
+				return "", fmt.Errorf("working_dir: %w", err)
+			}
+			return filepath.ToSlash(target), nil
+		}
+	}
+	return resolveWorkingDir(s, reqWorkingDir)
+}
+
+// requireUnderSessionTmp refuses a resolved path that a symlink led out of
+// the session temporary directory.
+func requireUnderSessionTmp(tmpRoot, resolved string) error {
+	root, err := resolveToolTarget(tmpRoot)
+	if err != nil {
+		return fmt.Errorf("resolve session temporary directory: %w", err)
+	}
+	if resolved != root && !session.IsRealPathUnder(resolved, root) {
+		return errors.New("path symlink escapes the session temporary directory")
+	}
+	return nil
+}
+
 // privateTmpToolPath maps a /tmp or /var/tmp path of a file tool request to
 // the session temporary directory that strict jails see there. Paths in the
 // workspace or another directory a jail keeps at its real path are left
@@ -452,7 +494,23 @@ func expandSocketGlobDepth(
 // gives them below /tmp. resolveToolFileTarget refuses a target that leaves
 // the session temporary directory.
 func (a *App) privateTmpToolPath(s *session.Session, virtual string) (resolvedToolPath, bool) {
-	if a == nil || s == nil || !commandJailRequired(a.cfg) {
+	if a == nil {
+		return resolvedToolPath{}, false
+	}
+	return privateTmpPath(a.cfg, s, virtual)
+}
+
+// privateTmpPath is privateTmpToolPath for a configuration. Only sessions
+// that use host paths map /tmp. Shadow and overlay sessions keep their tools
+// and working directories inside the workspace.
+func privateTmpPath(
+	cfg *config.Config,
+	s *session.Session,
+	virtual string,
+) (resolvedToolPath, bool) {
+	if s == nil || !commandJailRequired(cfg) ||
+		s.WorkspaceMode != string(types.WorkspaceModeDirect) ||
+		s.VirtualRoot == "" || s.VirtualRoot == "/workspace" {
 		return resolvedToolPath{}, false
 	}
 	source, targets := sessionPrivateTmp(s)
@@ -464,7 +522,7 @@ func (a *App) privateTmpToolPath(s *session.Session, virtual string) (resolvedTo
 		return resolvedToolPath{}, false
 	}
 	// The jail keeps these at their real paths, also below /tmp.
-	kept := append([]string{source}, commandJailStatePreserve(a.cfg, s, false)...)
+	kept := append([]string{source}, commandJailStatePreserve(cfg, s, false)...)
 	for _, path := range kept {
 		if clean == path || pathWithinRoot(clean, path) {
 			return resolvedToolPath{}, false

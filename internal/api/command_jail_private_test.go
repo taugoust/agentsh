@@ -16,6 +16,7 @@ import (
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/internal/store/composite"
+	"github.com/agentsh/agentsh/pkg/types"
 )
 
 // privateJailTestRoots replaces /tmp, /var/tmp and /run/user with
@@ -286,6 +287,9 @@ func TestReadFileLeaseFollowsSessionTmp(t *testing.T) {
 	jailTestMkdirs(t, sessionTmp)
 	sessionTmp, _ = filepath.EvalSymlinks(sessionTmp)
 	f.sess.SetRuntimePaths(filepath.Join(sessionTmp, "..", "home"), sessionTmp, nil)
+	if !f.sess.SetRealPaths(true) {
+		t.Fatal("session cannot use host paths")
+	}
 	if err := os.WriteFile(
 		filepath.Join(sessionTmp, "watched.log"), []byte("jailed"), 0o600,
 	); err != nil {
@@ -345,14 +349,18 @@ func TestFileToolsResolveTmpIntoSessionTmp(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess.SetRuntimePaths(filepath.Join(base, "state", "home"), sessionTmp, nil)
+	if !sess.SetRealPaths(true) {
+		t.Fatal("session cannot use host paths")
+	}
 	app := newTestApp(t, sessions, composite.New(st, st))
 	h := app.Router()
 
+	// Without a strict jail commands see the shared /tmp, and so do the tools.
 	note := filepath.Join(tmp, "note.txt")
 	code, result := privateTmpToolRequest(t, h, sess.ID, "write_file",
-		`{"path":"`+note+`","content":"strict"}`)
-	if code != http.StatusBadRequest {
-		t.Fatalf("without a strict jail /tmp stays outside the workspace: %d %v", code, result)
+		`{"path":"`+note+`","content":"shared"}`)
+	if code != http.StatusOK || result["real_path"] != note {
+		t.Fatalf("without a strict jail write_file = %d %v", code, result)
 	}
 
 	app.cfg.Sandbox.Network.EBPF.Required = true
@@ -362,8 +370,8 @@ func TestFileToolsResolveTmpIntoSessionTmp(t *testing.T) {
 		result["real_path"] != filepath.Join(sessionTmp, "note.txt") {
 		t.Fatalf("write_file = %d %v", code, result)
 	}
-	if _, err := os.Stat(note); !os.IsNotExist(err) {
-		t.Fatalf("write_file reached the shared /tmp: %v", err)
+	if data, _ := os.ReadFile(note); string(data) != "shared" {
+		t.Fatalf("write_file changed the shared /tmp: %q", data)
 	}
 	code, result = privateTmpToolRequest(t, h, sess.ID, "read_file",
 		`{"path":"`+filepath.Join(varTmp, "note.txt")+`"}`)
@@ -390,5 +398,74 @@ func TestFileToolsResolveTmpIntoSessionTmp(t *testing.T) {
 		`{"path":"`+filepath.Join(tmp, "link", "key")+`"}`)
 	if code != http.StatusBadRequest {
 		t.Fatalf("read through an escaping symlink = %d %v", code, result)
+	}
+	code, result = privateTmpToolRequest(t, h, sess.ID, "write_file",
+		`{"path":"`+filepath.Join(tmp, "link", "key")+`","content":"x"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("write through an escaping symlink = %d %v", code, result)
+	}
+
+	// Shadow and overlay sessions keep their tools in the workspace.
+	shadow, err := sessions.Create(workspace, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shadow.SetRuntimePaths(filepath.Join(base, "state", "home2"), sessionTmp, nil)
+	shadow.WorkspaceMode = string(types.WorkspaceModeShadow)
+	code, result = privateTmpToolRequest(t, h, shadow.ID, "read_file",
+		`{"path":"`+note+`"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("shadow session read /tmp = %d %v", code, result)
+	}
+}
+
+// TestCommandWorkingDirUnderTmp covers a worktree made in /tmp by one command
+// and used as the working directory of the next.
+func TestCommandWorkingDirUnderTmp(t *testing.T) {
+	base, tmp, _, _, _ := privateJailTestRoots(t)
+	workspace := filepath.Join(base, "ws")
+	sessionTmp := filepath.Join(base, "state", "tmp")
+	jailTestMkdirs(t, workspace, filepath.Join(sessionTmp, "wt"), filepath.Join(tmp, "wt"))
+	sess := &session.Session{
+		Workspace:     workspace,
+		WorkspaceMode: string(types.WorkspaceModeDirect),
+		VirtualRoot:   workspace,
+		Cwd:           workspace,
+	}
+	sess.SetRuntimePaths(filepath.Join(base, "state", "home"), sessionTmp, nil)
+	cfg := &config.Config{}
+
+	got, err := resolveCommandWorkingDir(cfg, sess, filepath.Join(tmp, "wt"))
+	if err != nil || got != filepath.Join(tmp, "wt") {
+		t.Fatalf("without a strict jail working dir = %q, %v", got, err)
+	}
+	cfg.Sandbox.Network.EBPF.Required = true
+	got, err = resolveCommandWorkingDir(cfg, sess, filepath.Join(tmp, "wt"))
+	if err != nil || got != filepath.Join(sessionTmp, "wt") {
+		t.Fatalf("strict working dir = %q, %v", got, err)
+	}
+	// The workspace stays where it is.
+	got, err = resolveCommandWorkingDir(cfg, sess, workspace)
+	if err != nil || got != workspace {
+		t.Fatalf("workspace working dir = %q, %v", got, err)
+	}
+	if err := os.Symlink(base, filepath.Join(sessionTmp, "out")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveCommandWorkingDir(
+		cfg, sess, filepath.Join(tmp, "out", "ws"),
+	); err == nil {
+		t.Fatalf("working dir through an escaping symlink = %q", got)
+	}
+
+	shadow := &session.Session{
+		Workspace:     workspace,
+		WorkspaceMode: string(types.WorkspaceModeShadow),
+		VirtualRoot:   "/workspace",
+		Cwd:           "/workspace",
+	}
+	shadow.SetRuntimePaths(filepath.Join(base, "state", "home"), sessionTmp, nil)
+	if got, err := resolveCommandWorkingDir(cfg, shadow, filepath.Join(tmp, "wt")); err == nil {
+		t.Fatalf("shadow session working dir under /tmp = %q", got)
 	}
 }

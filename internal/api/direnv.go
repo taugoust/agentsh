@@ -78,7 +78,7 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	workdir, err := resolveWorkingDir(s, req.Cwd)
+	workdir, err := resolveCommandWorkingDir(a.cfg, s, req.Cwd)
 	if err != nil {
 		writeToolError(w, http.StatusBadRequest, "invalid direnv working directory")
 		return
