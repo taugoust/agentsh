@@ -221,6 +221,47 @@ func TestRestoreCommandJailWorkingDirRefusesSwappedSymlinks(t *testing.T) {
 	_ = unix.Close(fd)
 }
 
+// TestRestoreCommandJailWorkingDirFallbackWhenOpenat2IsRefused covers
+// kernels without openat2 and container seccomp profiles that answer it
+// with EPERM. The component walk takes over and still refuses symlinks.
+func TestRestoreCommandJailWorkingDirFallbackWhenOpenat2IsRefused(t *testing.T) {
+	for _, refusal := range []unix.Errno{unix.EPERM, unix.ENOSYS} {
+		t.Run(refusal.Error(), func(t *testing.T) {
+			calls := 0
+			old := openat2
+			openat2 = func(int, string, *unix.OpenHow) (int, error) {
+				calls++
+				return -1, refusal
+			}
+			t.Cleanup(func() { openat2 = old })
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(base, "a", "work")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(dir)
+			saved, err := captureCommandJailWorkingDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreCommandJailWorkingDir(saved); err != nil {
+				t.Fatalf("plain directory refused by the fallback: %v", err)
+			}
+			mustRename(t, filepath.Join(base, "a"), filepath.Join(base, "a-real"))
+			mustSymlink(t, filepath.Join(base, "a-real"), filepath.Join(base, "a"))
+			if err := restoreCommandJailWorkingDir(saved); err == nil {
+				t.Fatal("fallback followed a swapped symlink")
+			}
+			if calls != 2 {
+				t.Fatalf("openat2 calls = %d, want 2", calls)
+			}
+		})
+	}
+}
+
 func mustRename(t *testing.T, from, to string) {
 	t.Helper()
 	if err := os.Rename(from, to); err != nil {
