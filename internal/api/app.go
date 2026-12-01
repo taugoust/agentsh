@@ -1060,20 +1060,18 @@ func (a *App) startCommandExplicitProxy(
 
 // proxyIsNetworkBoundary reports whether the session's commands reach the
 // network only through its proxy: a strict command jail or eBPF enforcement,
-// the nethelper proxy-required gate, or a network namespace whose traffic is
-// redirected to the transparent proxy. Only then does the proxy refuse local
-// listeners the session does not own. Commands that merely get proxy
-// environment variables reach loopback directly, so refusing it in the proxy
-// would only break them.
+// which is also when the nethelper runs its proxy-required gate, or a
+// network namespace whose traffic is redirected to the transparent proxy.
+// Only then does the proxy refuse local listeners the session does not own.
+// Commands that merely get proxy environment variables, or run under the
+// nethelper's policy-map mode outside strict enforcement, reach loopback
+// directly, so refusing it in the proxy would only break them.
 func (a *App) proxyIsNetworkBoundary(s *session.Session) bool {
 	if a == nil || a.cfg == nil {
 		return false
 	}
 	network := a.cfg.Sandbox.Network
 	if network.EBPF.Enforce || network.EBPF.Required {
-		return true
-	}
-	if network.EBPF.Enabled && strings.TrimSpace(a.nethelperBindingSnapshot().SocketPath) != "" {
 		return true
 	}
 	return s != nil && s.NetNSName() != ""

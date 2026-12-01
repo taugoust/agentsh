@@ -1,6 +1,7 @@
 package netmonitor
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/pkg/types"
 )
 
 const (
@@ -339,6 +341,72 @@ func TestSessionListenerGuardEnforcement(t *testing.T) {
 	boundary.SetProxyNetworkBoundary(true)
 	if !(&Proxy{sess: boundary}).listenerGuard().enforce {
 		t.Fatal("session proxy does not enforce at a proxy boundary")
+	}
+}
+
+// TestSessionListenerGuardRefusesHostAddressThroughEgressBroker models the
+// microVM host egress broker: a strict public egress proxy without a session.
+// The strict perimeter accepts the host's own public address, so the guard
+// must refuse it when a host service listens on a wildcard address.
+func TestSessionListenerGuardRefusesHostAddressThroughEgressBroker(t *testing.T) {
+	if !(&Proxy{}).listenerGuard().enforce {
+		t.Fatal("proxy without a session does not enforce")
+	}
+	if !(&Proxy{sess: sessionWithCgroups(t), strictPublicEgress: true}).listenerGuard().enforce {
+		t.Fatal("strict public egress proxy does not enforce")
+	}
+
+	// 8.8.4.4 stands in for a public address of the host itself.
+	stubInterfaceAddrs(t, []net.Addr{
+		&net.IPNet{IP: net.ParseIP("8.8.4.4"), Mask: net.CIDRMask(24, 32)},
+	}, nil)
+	stubSessionListeners(t, []listenSocket{
+		lsock("0.0.0.0", 8080, foreignCgroup),
+		lsock("::", 8443, foreignCgroup),
+	}, nil)
+	emitter := &strictAuditTestEmitter{}
+	p := &Proxy{sessionID: "broker", emit: emitter, strictPublicEgress: true}
+	p.lookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("8.8.4.4")}}, nil
+	}
+	p.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("broker dialed a host service")
+		return nil, nil
+	}
+
+	response := runStrictProxyRequest(
+		t,
+		p,
+		"GET http://8.8.4.4:8080/ HTTP/1.1\r\nHost: 8.8.4.4:8080\r\n\r\n",
+	)
+	if !strings.Contains(response, "403 Forbidden") {
+		t.Fatalf("response = %q, want refusal", response)
+	}
+	_, events := emitter.snapshot()
+	refused := false
+	for _, ev := range events {
+		if ev.Type == "net_connect" && ev.Policy != nil &&
+			ev.Policy.Rule == sessionListenerRule &&
+			ev.Policy.EffectiveDecision == types.DecisionDeny {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatalf("no session-listener deny event in %+v", events)
+	}
+
+	// A dual-stack wildcard listener accepts the host's IPv4 address too.
+	guard := p.listenerGuard()
+	if err := guard.control(
+		"tcp4",
+		"8.8.4.4:8443",
+		nil,
+	); !errors.Is(err, ErrSessionListenerTarget) {
+		t.Fatalf("dual-stack host listener control = %v, want refusal", err)
+	}
+	// Remote public addresses stay reachable.
+	if err := guard.control("tcp4", "1.1.1.1:443", nil); err != nil {
+		t.Fatalf("remote public address refused: %v", err)
 	}
 }
 

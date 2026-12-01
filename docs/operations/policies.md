@@ -386,10 +386,10 @@ The ownership check runs only where the proxy is the enforcement boundary, becau
 | Session setup | Proxy is the only path | Local listeners through the proxy |
 |---------------|------------------------|-----------------------------------|
 | Proxy environment variables only (`sandbox.network.enabled`) | No | Reachable, except the supervisor's own |
-| `sandbox.cgroups.enabled` or eBPF tracing (`ebpf.enabled`) without the nethelper | No | Reachable, except the supervisor's own |
-| eBPF enforcement (`ebpf.enforce`) or a strict command jail (`ebpf.required`) | Yes | Only the session's own, or opted-in host services |
-| eBPF with the nethelper proxy-required gate, including command-bound proxies | Yes | Only the session's own, or opted-in host services |
-| Transparent mode with a session network namespace | Yes | Only the session's own, or opted-in host services |
+| `sandbox.cgroups.enabled`, or eBPF (`ebpf.enabled`) without `enforce` or `required`, with or without the nethelper (which then runs in policy-map mode) | No | Reachable, except the supervisor's own |
+| eBPF enforcement (`ebpf.enforce`) or a strict command jail (`ebpf.required`), including the nethelper proxy-required gate and command-bound proxies | Yes | Only the session's own, or opted-in host services |
+| Transparent mode with a session network namespace | Yes | Only opted-in host services. The session's own listeners stay inside its namespace and never go through the proxy |
+| A strict public egress proxy, such as the microVM host egress broker, or any proxy without a session | Yes | Only opted-in host services. There are no session commands whose listeners could be reached |
 
 A listener belongs to the session when its socket was created in one of the cgroups agentsh placed the session's commands in. agentsh creates such a cgroup for every command when `sandbox.cgroups.enabled` or any `sandbox.network.ebpf` option is set, which includes every jailed command. The kernel reports each socket's cgroup through `NETLINK_SOCK_DIAG`, and accepted connections inherit the cgroup of their listener. A dev server one command starts, for example on a background lane, stays reachable from later commands of the same session for as long as it runs.
 

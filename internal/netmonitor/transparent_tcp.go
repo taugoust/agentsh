@@ -213,7 +213,9 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 			denied,
 			eventFields,
 		)
-		_ = t.emit.AppendEvent(context.Background(), deniedEv)
+		if appendErr := t.emit.AppendEvent(context.Background(), deniedEv); appendErr != nil {
+			logListenerRefusalAuditError(t.sessionID, remote, rule, appendErr)
+		}
 		t.emit.Publish(deniedEv)
 		return nil
 	}

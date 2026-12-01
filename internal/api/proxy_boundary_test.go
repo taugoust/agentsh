@@ -37,9 +37,20 @@ func TestProxyIsNetworkBoundary(t *testing.T) {
 			expect: true,
 		},
 		{
-			name: "eBPF with the nethelper proxy-required gate",
+			// Outside strict enforcement the nethelper runs in policy-map mode
+			// and commands reach loopback directly.
+			name: "eBPF with the nethelper in policy-map mode",
 			setup: func(a *App) {
 				a.cfg.Sandbox.Network.EBPF.Enabled = true
+				a.nethelperBinding = newNethelperBindingState(
+					"/run/agentsh/nethelper.sock", "", "", "credential",
+				)
+			},
+		},
+		{
+			name: "eBPF enforce with the nethelper proxy-required gate",
+			setup: func(a *App) {
+				a.cfg.Sandbox.Network.EBPF.Enforce = true
 				a.nethelperBinding = newNethelperBindingState(
 					"/run/agentsh/nethelper.sock", "", "", "credential",
 				)

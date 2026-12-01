@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -477,18 +478,24 @@ func (p *Proxy) dial(ctx context.Context, network string, address string) (net.C
 	return guard.dial(ctx, &net.Dialer{Timeout: 20 * time.Second}, network, address)
 }
 
-// listenerGuard returns the guard for upstream dials; see listenerGuard. A
-// command-bound proxy serves a cgroup whose eBPF gate permits only this
-// proxy, so it always enforces listener ownership. The session proxy does
-// when the session marks it as its commands' only path to the network.
+// listenerGuard returns the guard for upstream dials; see listenerGuard.
+// The guard enforces listener ownership whenever the proxy is its clients'
+// only path to the network:
+//   - a command-bound proxy serves a cgroup whose eBPF gate permits only it
+//   - a strict public egress proxy, such as the microVM host egress broker,
+//     is the guest's only way out
+//   - a proxy without a session has no command whose listeners it could
+//     reach, so every local target is refused
+//   - a session proxy that the session marks as its commands' only path
 func (p *Proxy) listenerGuard() listenerGuard {
 	if p == nil {
-		return listenerGuard{}
+		return listenerGuard{enforce: true}
 	}
 	return listenerGuard{
-		sess:    p.sess,
-		engine:  p.policyEngine(),
-		enforce: p.fixedCommandID != "" || p.sess.ProxyNetworkBoundary(),
+		sess:   p.sess,
+		engine: p.policyEngine(),
+		enforce: p.sess == nil || p.strictPublicEgress || p.fixedCommandID != "" ||
+			p.sess.ProxyNetworkBoundary(),
 	}
 }
 
@@ -531,9 +538,18 @@ func (p *Proxy) refuseSupervisorListener(
 		)
 	}
 	if p.emit != nil {
-		_ = p.emit.AppendEvent(context.Background(), ev)
+		if err := p.emit.AppendEvent(context.Background(), ev); err != nil {
+			logListenerRefusalAuditError(p.sessionID, hostPort, rule, err)
+		}
 		p.emit.Publish(ev)
 	}
+}
+
+// logListenerRefusalAuditError records that the audit event for a listener
+// guard refusal could not be stored. The connection stays refused.
+func logListenerRefusalAuditError(sessionID, remote, rule string, err error) {
+	slog.Warn("listener guard refusal was not written to the audit log",
+		"session_id", sessionID, "remote", remote, "rule", rule, "error", err)
 }
 
 func (p *Proxy) lookup(ctx context.Context, host string) ([]net.IPAddr, error) {
