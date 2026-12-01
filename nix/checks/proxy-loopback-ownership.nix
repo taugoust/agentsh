@@ -128,6 +128,19 @@ let
     exit 1
   '';
 
+  # Runs exec_bash: $1 is the session ID, $2 the request JSON and $3 the
+  # response file. Commands start stopped under ptrace, and releasing them
+  # sometimes fails with E_PRE_EXEC_RELEASE before the command starts. That
+  # failure is unrelated to this check, so such a command is retried.
+  execBash = pkgs.writeShellScript "exec-bash" ''
+    set -u
+    for _ in 1 2 3 4 5; do
+      ${pkgs.curl}/bin/curl -sS -o "$3" -H 'content-type: application/json' -X POST \
+        "http://127.0.0.1:18080/api/v1/sessions/$1/tools/exec_bash" --data "$2"
+      ${pkgs.gnugrep}/bin/grep -q E_PRE_EXEC_RELEASE "$3" || exit 0
+    done
+  '';
+
   # The command of session A. $1 is the session's proxy and $2 the proxy of
   # session B.
   probeScript = pkgs.writeShellScript "loopback-probe" ''
@@ -254,10 +267,8 @@ pkgs.testers.runNixOSTest {
             "timeout_ms": 300000,
         })
         machine.succeed(
-            "systemd-run --unit=session-b-dev-server -- ${pkgs.curl}/bin/curl -sS "
-            "-o /tmp/session-b.json -H 'content-type: application/json' -X POST "
-            "http://127.0.0.1:18080/api/v1/sessions/" + session_b["id"] + "/tools/exec_bash "
-            "--data " + shlex.quote(request_b)
+            "systemd-run --unit=session-b-dev-server -- ${execBash} " + session_b["id"] + " "
+            + shlex.quote(request_b) + " /tmp/session-b.json"
         )
         try:
             machine.wait_until_succeeds("ss -Hltn 'sport = :18600' | grep -q LISTEN", timeout=90)
@@ -271,12 +282,17 @@ pkgs.testers.runNixOSTest {
         machine.succeed("grep -q agentsh- /proc/" + pid + "/cgroup")
 
     with subtest("session A reaches only its own listeners and opted-in host services"):
-        result = api("/sessions/" + session_a["id"] + "/tools/exec_bash", {
+        request_a = json.dumps({
             "command": "${probeScript} " + shlex.quote(session_a["proxy_url"]) + " "
             + shlex.quote(session_b["proxy_url"]),
             "cwd": "${stateDir}/a",
             "timeout_ms": 120000,
         })
+        machine.succeed(
+            "${execBash} " + session_a["id"] + " " + shlex.quote(request_a)
+            + " /tmp/session-a.json"
+        )
+        result = json.loads(machine.succeed("cat /tmp/session-a.json"))
         stdout = (result.get("result") or {}).get("stdout", "")
         codes = dict(line.split("=", 1) for line in stdout.split() if "=" in line)
         expected = {
