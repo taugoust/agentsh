@@ -798,12 +798,8 @@ func commandJailReadyAndWaitForGO(controlFD int) error {
 	if controlFD < 3 {
 		return fmt.Errorf("invalid command-jail control fd %d", controlFD)
 	}
-	n, err := unix.Write(controlFD, []byte{'R'})
-	if err != nil {
+	if err := writeControlByte(controlFD, 'R'); err != nil {
 		return fmt.Errorf("send command-jail READY byte: %w", err)
-	}
-	if n != 1 {
-		return fmt.Errorf("send command-jail READY byte: wrote %d bytes, want 1", n)
 	}
 	_ = unix.SetsockoptTimeval(controlFD, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 30})
 	if err := waitForControlByte(
