@@ -137,7 +137,8 @@ const (
 	// concept and act only on the child's own session.
 	childPeerAllow
 	// childPeerAttribute marks endpoints whose handler attributes the request
-	// to the child's lane, even when the header is missing.
+	// to the child's lane, even when the header is missing. Both kinds pass
+	// the child's identity on, so a lane-aware handler never sees the parent.
 	childPeerAttribute
 )
 
@@ -158,11 +159,19 @@ var childPeerRoutes = []childPeerRoute{
 	newChildPeerRoute(http.MethodGet, "detached/status", childPeerAllow),
 	newChildPeerRoute(http.MethodGet, "sessions/{id}", childPeerAllow),
 	newChildPeerRoute(http.MethodGet, "sessions/{id}/network-enforcement", childPeerAllow),
-	// Tool calls run with the same policy for parent and child.
+	// Runs with the same policy for parent and child and has no lane state.
 	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/refresh_direnv", childPeerAllow),
-	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/read_file", childPeerAllow),
-	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/write_file", childPeerAllow),
-	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/edit_file", childPeerAllow),
+	// File tools act in the child's lane. A read lease belongs to the lane
+	// that was granted it, so a child can neither use nor release the
+	// parent's leases or another child's.
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/read_file", childPeerAttribute),
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/release_read_lease",
+		childPeerAttribute,
+	),
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/write_file", childPeerAttribute),
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/edit_file", childPeerAttribute),
 	// The handler authenticates its own delegation token.
 	newChildPeerRoute(
 		http.MethodPost,
