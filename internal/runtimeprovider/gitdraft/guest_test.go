@@ -202,7 +202,8 @@ func TestGuestWorkspaceRejectsLegacyStateWithoutMutation(t *testing.T) {
 	}
 	statePath := filepath.Join(control, "state.json")
 	legacy := []byte(
-		`{"schema_version":1,"session_id":"session-11111111-1111-4111-8111-111111111111","baseline":"1111111111111111111111111111111111111111"}`,
+		`{"schema_version":1,"session_id":"session-11111111-1111-4111-8111-111111111111",` +
+			`"baseline":"1111111111111111111111111111111111111111"}`,
 	)
 	if err := os.WriteFile(statePath, legacy, 0o600); err != nil {
 		t.Fatal(err)
