@@ -579,8 +579,8 @@ func TestResolveTraceePath_ExactComparesTheObjectWithItsName(t *testing.T) {
 
 func TestResolveTraceePath_KernelResolutionMatchesTheWalk(t *testing.T) {
 	f := newSymlinkFixture(t)
-	require.True(t, sharesSupervisorView(os.Getpid()))
-	require.NoError(t, os.Mkdir(filepath.Join(f.keys, "inner"), 0o700))
+	inner := filepath.Join(f.keys, "inner")
+	require.NoError(t, os.Mkdir(inner, 0o700))
 	f.symlink("secret", "k")
 	f.symlink(f.secret, "abs")
 	f.symlink("keys", "linkdir")
@@ -589,23 +589,60 @@ func TestResolveTraceePath_KernelResolutionMatchesTheWalk(t *testing.T) {
 	f.symlink("missing/../secret", "m")
 	f.symlink("k", "k2")
 
+	// The tracee is another process, with its working directory in
+	// keys/inner and the fixture directory open as fd 3.
+	dir, err := os.Open(f.dir)
+	require.NoError(t, err)
+	defer dir.Close()
+	cmd := exec.Command("sleep", "60")
+	cmd.Dir = inner
+	cmd.ExtraFiles = []*os.File{dir}
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	require.True(t, sharesSupervisorView(pid))
+	base := filepath.Base(f.dir)
+
+	hits := 0
+	kernelResolveHook = func(ok bool) {
+		if ok {
+			hits++
+		}
+	}
+	t.Cleanup(func() { kernelResolveHook = func(bool) {} })
 	for _, tc := range []struct {
+		dirfd       int32
 		raw         string
 		followFinal bool
 	}{
-		{"k", true}, {"k", false}, {"k2", true}, {"abs", true}, {f.dir + "/abs", true},
-		{"linkdir/id", true}, {"c/../id", true}, {f.dir + "/c/../id", true},
-		{"new", true}, {"new", false}, {"m", true}, {"missing", true},
-		{"missing/x", true}, {"plain", true}, {".", true}, {"keys/", true},
-		{"/proc/self/status", true}, {"/proc/self/root" + f.secret, true},
+		// From the tracee's working directory.
+		{unix.AT_FDCWD, "../id", true}, {unix.AT_FDCWD, "../../k", true},
+		{unix.AT_FDCWD, "../../k", false}, {unix.AT_FDCWD, "../../c/../id", true},
+		{unix.AT_FDCWD, "../../linkdir/id", true}, {unix.AT_FDCWD, "../../new", true},
+		{unix.AT_FDCWD, "../../new", false}, {unix.AT_FDCWD, "../../m", true},
+		{unix.AT_FDCWD, "x", true}, {unix.AT_FDCWD, ".", true}, {unix.AT_FDCWD, "..", true},
+		{unix.AT_FDCWD, "../../missing/x", true},
+		// From its fd 3.
+		{3, "k", true}, {3, "k2", true}, {3, "c/../id", true}, {3, "plain", true},
+		{3, "../" + base + "/k", true}, {3, "linkdir/../plain", true}, {3, "keys/", true},
+		{3, "missing", true}, {3, "../x", true},
+		// Absolute paths.
+		{unix.AT_FDCWD, f.dir + "/abs", true}, {unix.AT_FDCWD, f.dir + "/c/../id", true},
+		{unix.AT_FDCWD, "/proc/self/status", true},
+		{unix.AT_FDCWD, "/proc/self/root" + f.secret, true},
 	} {
+		name := fmt.Sprintf("dirfd %d %s", tc.dirfd, tc.raw)
 		lookup := traceeLookup{
-			PID: os.Getpid(), Dirfd: unix.AT_FDCWD, Raw: tc.raw, FollowFinal: tc.followFinal,
+			PID: pid, Dirfd: tc.dirfd, Raw: tc.raw, FollowFinal: tc.followFinal,
 		}
 		kernel, kernelErr := resolveTraceePath(lookup)
 		kernelResolveEnabled = false
 		walked, walkErr := resolveTraceePath(lookup)
 		kernelResolveEnabled = true
+		tc.raw = name
 		require.Equal(t, walkErr, kernelErr, tc.raw)
 		require.Equal(t, walked.Path, kernel.Path, tc.raw)
 		require.Equal(t, walked.Exact, kernel.Exact, tc.raw)
@@ -615,6 +652,8 @@ func TestResolveTraceePath_KernelResolutionMatchesTheWalk(t *testing.T) {
 			require.Equal(t, walked.Info.Ino, kernel.Info.Ino, tc.raw)
 		}
 	}
+	// Most of these went through the kernel lookup, not only the walk.
+	require.Greater(t, hits, 15)
 }
 
 func TestFileHandler_AuditRecordsTargetDenialsOnEveryReturn(t *testing.T) {

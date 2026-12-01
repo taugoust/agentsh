@@ -6,10 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -57,9 +57,6 @@ type traceeLookup struct {
 	InRoot bool
 	// View is whether the tracee shares the supervisor's view, if known.
 	View viewState
-	// Lexical, if set, is Raw joined to its directory and cleaned: the
-	// target when the path holds no symlink.
-	Lexical string
 }
 
 // walkDir is a directory of the walk, held open with O_PATH.
@@ -130,6 +127,10 @@ func resolveTraceePath(lookup traceeLookup) (traceePath, error) {
 	defer w.close()
 	followFinal := lookup.FollowFinal || strings.HasSuffix(lookup.Raw, "/")
 	if lookup.View == viewUnknown {
+		// The view check and the lookups use this thread's root and mount
+		// namespace, so keep them on one thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		lookup.View = viewSeparate
 		if sharesSupervisorView(lookup.PID) {
 			lookup.View = viewShared
@@ -137,7 +138,9 @@ func resolveTraceePath(lookup traceeLookup) (traceePath, error) {
 	}
 	w.view = lookup.View
 	if kernelResolveEnabled && !lookup.InRoot && lookup.View == viewShared {
-		if result, ok := kernelResolve(lookup, followFinal); ok {
+		result, ok := kernelResolve(lookup, followFinal)
+		kernelResolveHook(ok)
+		if ok {
 			return result, nil
 		}
 	}
@@ -164,48 +167,42 @@ func resolveTraceePath(lookup traceeLookup) (traceePath, error) {
 	return w.walk(splitTraceePath(lookup.Raw), followFinal)
 }
 
-// kernelResolveEnabled lets tests compare kernelResolve with the walk.
-var kernelResolveEnabled = true
-
-// viewID identifies a root directory and mount namespace.
-type viewID struct {
-	dev, ino, mnt uint64
-	mntNS         string
-}
-
-// supervisorView is the supervisor's root and mount namespace, which do not
-// change while it runs.
-var supervisorView = sync.OnceValues(func() (viewID, error) {
-	st, err := statxAt(unix.AT_FDCWD, "/", 0)
-	if err != nil {
-		return viewID{}, err
-	}
-	ns, err := os.Readlink("/proc/self/ns/mnt")
-	if err != nil {
-		return viewID{}, err
-	}
-	dev, ino, mnt, _ := walkIdentity(&st)
-	return viewID{dev: dev, ino: ino, mnt: mnt, mntNS: ns}, nil
-})
+// kernelResolveEnabled and kernelResolveHook let tests compare kernelResolve
+// with the walk and see which one answered.
+var (
+	kernelResolveEnabled = true
+	kernelResolveHook    = func(bool) {}
+)
 
 // sharesSupervisorView reports whether the tracee resolves paths exactly as
-// the supervisor does: from the same root, in the same mount namespace.
+// the calling thread does: from the same root, in the same mount namespace.
+// Both sides are read on every check. The caller keeps the check and the
+// lookups that rely on it on one thread.
 func sharesSupervisorView(pid int) bool {
-	own, err := supervisorView()
-	if err != nil {
-		return false
-	}
 	proc := "/proc/" + strconv.Itoa(pid)
-	st, err := statxAt(unix.AT_FDCWD, proc+"/root", 0)
+	own, err := statxAt(unix.AT_FDCWD, "/", 0)
 	if err != nil {
 		return false
 	}
-	if dev, ino, mnt, _ := walkIdentity(&st); dev != own.dev || ino != own.ino ||
-		mnt != own.mnt {
+	tracee, err := statxAt(unix.AT_FDCWD, proc+"/root", 0)
+	if err != nil {
+		return false
+	}
+	// Without mount IDs, a bind mount of the root cannot be told apart.
+	if own.Mask&unix.STATX_MNT_ID == 0 || tracee.Mask&unix.STATX_MNT_ID == 0 {
+		return false
+	}
+	ownDev, ownIno, ownMnt, _ := walkIdentity(&own)
+	dev, ino, mnt, _ := walkIdentity(&tracee)
+	if dev != ownDev || ino != ownIno || mnt != ownMnt {
+		return false
+	}
+	ownNS, err := os.Readlink("/proc/thread-self/ns/mnt")
+	if err != nil {
 		return false
 	}
 	ns, err := os.Readlink(proc + "/ns/mnt")
-	return err == nil && ns == own.mntNS
+	return err == nil && ns == ownNS
 }
 
 // kernelResolve has the kernel resolve the path in one lookup, for a tracee
@@ -215,17 +212,15 @@ func sharesSupervisorView(pid int) bool {
 // left to the walk.
 func kernelResolve(lookup traceeLookup, followFinal bool) (traceePath, bool) {
 	start := unix.AT_FDCWD
+	lexical := filepath.Clean(lookup.Raw)
 	if !filepath.IsAbs(lookup.Raw) {
-		link := "/proc/" + strconv.Itoa(lookup.PID) + "/cwd"
-		if lookup.Dirfd != int32(unix.AT_FDCWD) {
-			link = "/proc/" + strconv.Itoa(lookup.PID) + "/fd/" + strconv.Itoa(int(lookup.Dirfd))
-		}
-		fd, err := unix.Open(link, unix.O_PATH|unix.O_CLOEXEC, 0)
-		if err != nil {
+		dir, text, ok := openTraceeDir(lookup.PID, lookup.Dirfd)
+		if !ok {
 			return traceePath{}, false
 		}
-		defer unix.Close(fd)
-		start = fd
+		defer unix.Close(dir)
+		start = dir
+		lexical = filepath.Join(text, lookup.Raw)
 	}
 	flags := uint64(unix.O_PATH | unix.O_CLOEXEC)
 	if !followFinal {
@@ -240,13 +235,12 @@ func kernelResolve(lookup traceeLookup, followFinal bool) (traceePath, bool) {
 	case err == nil:
 		defer unix.Close(fd)
 		st, err := statxAt(fd, "", unix.AT_EMPTY_PATH)
-		path, ok := lexicalPath(lookup)
-		if err != nil || !ok {
+		if err != nil {
 			return traceePath{}, false
 		}
-		return traceePath{Path: path, Exact: true, Info: statInfo(&st)}, true
+		return traceePath{Path: lexical, Exact: true, Info: statInfo(&st)}, true
 	case errors.Is(err, unix.ENOENT):
-		return missingTarget(lookup, start, noSymlinks)
+		return missingTarget(lookup, start, noSymlinks, lexical)
 	case !errors.Is(err, unix.ELOOP):
 		return traceePath{}, false
 	}
@@ -257,15 +251,57 @@ func kernelResolve(lookup traceeLookup, followFinal bool) (traceePath, bool) {
 		return describeObject(fd, "")
 	}
 	if errors.Is(err, unix.ENOENT) {
-		return missingTarget(lookup, start, resolve)
+		return missingTarget(lookup, start, resolve, lexical)
 	}
 	return traceePath{}, false
+}
+
+// openTraceeDir opens the directory dirfd (or AT_FDCWD) names for the tracee
+// and returns it with its path. The path comes from the /proc link and is
+// trusted only when it names the same directory, by device, inode and mount;
+// a directory renamed or removed meanwhile leaves the lookup to the walk.
+func openTraceeDir(pid int, dirfd int32) (int, string, bool) {
+	link := "/proc/" + strconv.Itoa(pid) + "/cwd"
+	if dirfd != int32(unix.AT_FDCWD) {
+		link = "/proc/" + strconv.Itoa(pid) + "/fd/" + strconv.Itoa(int(dirfd))
+	}
+	fd, err := unix.Open(link, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, "", false
+	}
+	text, err := os.Readlink(link)
+	if err == nil && filepath.IsAbs(text) && sameObject(fd, text) {
+		return fd, text, true
+	}
+	_ = unix.Close(fd)
+	return -1, "", false
+}
+
+// sameObject reports whether path names the object fd, by device, inode and
+// mount.
+func sameObject(fd int, path string) bool {
+	opened, err := statxAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		return false
+	}
+	named, err := statxAt(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil || opened.Mask&named.Mask&unix.STATX_MNT_ID == 0 {
+		return false
+	}
+	dev, ino, mnt, _ := walkIdentity(&opened)
+	namedDev, namedIno, namedMnt, _ := walkIdentity(&named)
+	return dev == namedDev && ino == namedIno && mnt == namedMnt
 }
 
 // missingTarget resolves a path whose last component does not exist through
 // its directory. Without RESOLVE_NO_SYMLINKS the directory's path is read
 // back from it; with it, the path as written is the target.
-func missingTarget(lookup traceeLookup, start int, resolve uint64) (traceePath, bool) {
+func missingTarget(
+	lookup traceeLookup,
+	start int,
+	resolve uint64,
+	lexical string,
+) (traceePath, bool) {
 	parts := splitTraceePath(lookup.Raw)
 	if len(parts) == 0 || strings.HasSuffix(lookup.Raw, "/") {
 		return traceePath{}, false
@@ -288,25 +324,9 @@ func missingTarget(lookup traceeLookup, start int, resolve uint64) (traceePath, 
 		return traceePath{}, false
 	}
 	if resolve&unix.RESOLVE_NO_SYMLINKS != 0 {
-		path, ok := lexicalPath(lookup)
-		return traceePath{Path: path, Exact: true}, ok
+		return traceePath{Path: lexical, Exact: true}, true
 	}
 	return describeObject(dirFD, base)
-}
-
-// lexicalPath is the lookup's path as written, joined to its directory.
-func lexicalPath(lookup traceeLookup) (string, bool) {
-	if lookup.Lexical != "" {
-		return lookup.Lexical, true
-	}
-	if filepath.IsAbs(lookup.Raw) {
-		return filepath.Clean(lookup.Raw), true
-	}
-	base, err := traceeDirPath(lookup.PID, lookup.Dirfd, viewShared)
-	if err != nil {
-		return "", false
-	}
-	return filepath.Join(base, lookup.Raw), true
 }
 
 // describeObject returns the target for an object opened by kernelResolve,

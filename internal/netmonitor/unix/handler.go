@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -930,7 +931,10 @@ func fileNotificationRequest(
 ) (FileRequest, error) {
 	// Whether the tracee shares the supervisor's view decides how its paths
 	// are rendered and resolved. Learn it once, for syscalls whose targets
-	// are checked.
+	// are checked. The check compares the tracee with this thread's root and
+	// mount namespace, so the lookups that rely on it stay on this thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	view := viewUnknown
 	targets := checksSymlinkTargets(nr, fileArgs.Flags)
 	if targets {
@@ -972,8 +976,6 @@ func fileNotificationRequest(
 		}
 		path = filepath.Join(base, filepath.Clean("/"+rawPath))
 	}
-	// The paths as written, which are the targets when they hold no symlink.
-	lexical, lexical2 := path, path2
 
 	// Resolve /proc/self/fd/N, /proc/<pid>/fd/N and /dev/fd/N aliases before
 	// policy evaluation and emulation. Without this, emulateOpenat would open
@@ -1001,8 +1003,7 @@ func fileNotificationRequest(
 	}
 	if targets {
 		resolveFileRequestTargets(
-			&request, fileArgs, [2]string{rawPath, rawPath2}, [2]string{lexical, lexical2},
-			inRoot, view,
+			&request, fileArgs, [2]string{rawPath, rawPath2}, inRoot, view,
 		)
 	}
 	return request, nil
@@ -1020,7 +1021,7 @@ func resolvesInRoot(nr int32, fileArgs FileArgs) bool {
 func resolveFileRequestTargets(
 	request *FileRequest,
 	fileArgs FileArgs,
-	raw, lexical [2]string,
+	raw [2]string,
 	inRoot bool,
 	view viewState,
 ) {
@@ -1031,16 +1032,14 @@ func resolveFileRequestTargets(
 		FollowFinal: followsFinalSymlink(request.Syscall, fileArgs),
 		InRoot:      inRoot,
 		View:        view,
-		Lexical:     lexical[0],
 	})
 	var target2 traceePath
 	if err == nil && fileArgs.HasSecondPath {
 		target2, err = resolveTraceePath(traceeLookup{
-			PID:     request.PID,
-			Dirfd:   fileArgs.Dirfd2,
-			Raw:     raw[1],
-			View:    view,
-			Lexical: lexical[1],
+			PID:   request.PID,
+			Dirfd: fileArgs.Dirfd2,
+			Raw:   raw[1],
+			View:  view,
 		})
 	}
 	if err != nil {
