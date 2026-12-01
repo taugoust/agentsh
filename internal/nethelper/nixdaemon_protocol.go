@@ -8,12 +8,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/agentsh/agentsh/internal/nixdaemonsocket"
 )
 
 // DefaultNixDaemonSocketDir is the root-owned directory below which the helper
-// places per-session Nix daemon sockets. It lives under /nix/var/nix because
-// session jails may hide /run while still exposing the Nix state directory.
-const DefaultNixDaemonSocketDir = "/nix/var/nix/agentsh"
+// places per-session Nix daemon sockets.
+const DefaultNixDaemonSocketDir = nixdaemonsocket.DefaultDir
 
 // nixDaemonUnitPrefix names every transient unit that hosts a per-session Nix
 // daemon. The uid component lets each per-user helper sweep only its own units.
