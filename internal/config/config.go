@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agentsh/agentsh/internal/nethelper"
+	"github.com/agentsh/agentsh/internal/nixdaemonsocket"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	seccompPkg "github.com/agentsh/agentsh/internal/seccomp"
 	"gopkg.in/yaml.v3"
@@ -685,7 +685,7 @@ type SandboxEBPFConfig struct {
 
 // DefaultNixDaemonSocketDir is the privileged helper's default per-session
 // Nix daemon socket directory.
-const DefaultNixDaemonSocketDir = nethelper.DefaultNixDaemonSocketDir
+const DefaultNixDaemonSocketDir = nixdaemonsocket.DefaultDir
 
 // SandboxNixDaemonConfig opts sessions into a per-session root nix-daemon that
 // the privileged network helper runs behind the session's network policy.
