@@ -66,6 +66,7 @@ type commandJailSetupOps struct {
 	installRemainingMounts func() error
 	publishComposition     func() error
 	enforceLandlock        func()
+	scopeAbstractSockets   func() error
 	dropPrivileges         func() error
 	installSeccomp         func() error
 	protectDescriptors     func() error
@@ -94,6 +95,7 @@ func completeCommandJailSetup(ops commandJailSetupOps) error {
 			}
 			return nil
 		},
+		ops.scopeAbstractSockets,
 		ops.dropPrivileges,
 		ops.installSeccomp,
 		ops.protectDescriptors,
@@ -255,6 +257,7 @@ func runCommandJailStage(
 				cfg.CommandJail,
 				mounts,
 				hiddenProcRoots,
+				preparedLandlock,
 			); err != nil {
 				return err
 			}
@@ -264,9 +267,10 @@ func runCommandJailStage(
 		// Landlock rejects mount topology changes. Apply the ruleset only after
 		// all trusted command-jail mounts are complete, while still on the OS
 		// thread pinned in main, so the final child reliably inherits the domain.
-		enforceLandlock: func() { enforcePreparedLandlock(preparedLandlock) },
-		dropPrivileges:  dropCommandJailPrivileges,
-		installSeccomp:  func() error { return installCommandJailSeccomp(cfg) },
+		enforceLandlock:      func() { enforcePreparedLandlock(preparedLandlock) },
+		scopeAbstractSockets: scopeCommandJailAbstractSockets,
+		dropPrivileges:       dropCommandJailPrivileges,
+		installSeccomp:       func() error { return installCommandJailSeccomp(cfg) },
 		protectDescriptors: func() error {
 			if err := markNonStdioCloseOnExec(); err != nil {
 				return fmt.Errorf("protect command descriptors: %w", err)
@@ -595,10 +599,30 @@ func refreshPrivateProcLandlock(prepared *preparedLandlockRuleset, procRoots []s
 	return nil
 }
 
+// scopeCommandJailAbstractSockets keeps the command off abstract unix
+// sockets created outside its jail, such as an X server's @/tmp/.X11-unix
+// socket or a dbus-launch bus, which no mount can hide. Sockets the command
+// and its descendants create stay reachable among them. A kernel without
+// Landlock ABI v6 cannot do this, and the abstract namespace stays shared.
+// It runs after the last mount, since Landlock refuses mount changes from
+// any domain.
+func scopeCommandJailAbstractSockets() error {
+	applied, err := landlock.ScopeAbstractUnixSockets()
+	if err != nil {
+		return fmt.Errorf("stage=abstract_unix_scope: %w", err)
+	}
+	if !applied {
+		log.Printf("command jail: the kernel lacks Landlock ABI v6, so abstract " +
+			"unix sockets stay shared with the host")
+	}
+	return nil
+}
+
 func installCommandJailRemainingMounts(
 	cfg *CommandJailConfig,
 	mounts []mountedFilesystem,
 	hiddenRoots []string,
+	preparedLandlock *preparedLandlockRuleset,
 ) error {
 	// The private directories replace /tmp and /run/user, which hold the
 	// sockets and directories they bring back. Pin those before any mask.
@@ -651,7 +675,7 @@ func installCommandJailRemainingMounts(
 			return fmt.Errorf("hide control path %s: %w", path, err)
 		}
 	}
-	return installCommandJailPrivateDirectories(privateDirs)
+	return installCommandJailPrivateDirectories(privateDirs, preparedLandlock)
 }
 
 // commandJailTreesToMask orders hidden trees shallow first and drops a tree

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/agentsh/agentsh/internal/landlock"
 	"golang.org/x/sys/unix"
 )
 
@@ -268,8 +269,13 @@ func procSelfFD(fd int) string {
 
 // installCommandJailPrivateDirectories mounts every private directory,
 // shallow ones first, binds the preserved objects back and then makes the
-// read-only tmpfs mounts read-only.
-func installCommandJailPrivateDirectories(pinned *pinnedPrivateDirectories) error {
+// read-only tmpfs mounts read-only. A fresh writable tmpfs is a new inode
+// that no Landlock rule names, so it gets a write rule in the prepared
+// ruleset. It belongs to this command alone.
+func installCommandJailPrivateDirectories(
+	pinned *pinnedPrivateDirectories,
+	prepared *preparedLandlockRuleset,
+) error {
 	if pinned == nil || len(pinned.dirs) == 0 {
 		return nil
 	}
@@ -281,6 +287,16 @@ func installCommandJailPrivateDirectories(pinned *pinnedPrivateDirectories) erro
 		if err := mountPrivateDirectory(dir, targets); err != nil {
 			return fmt.Errorf("stage=private_directory: %s: %w", dir.dir.Path, err)
 		}
+		if dir.dir.Source != "" || !dir.dir.Writable || prepared == nil || prepared.fd < 0 {
+			continue
+		}
+		object, err := landlock.AddPathRuleObject(
+			prepared.fd, dir.dir.Path, landlock.WriteAccess(prepared.abi))
+		if err != nil {
+			return fmt.Errorf(
+				"stage=private_directory: Landlock rule for %s: %w", dir.dir.Path, err)
+		}
+		prepared.objects = append(prepared.objects, object)
 	}
 
 	objects := append([]pinnedPrivateObject(nil), pinned.objects...)
