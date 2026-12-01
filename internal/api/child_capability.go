@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/peerns"
 	"github.com/agentsh/agentsh/internal/session"
 )
 
@@ -281,14 +282,45 @@ type unixHTTPPeer struct {
 	PID       int
 	UID       uint32
 	Supported bool
+	// pin is the peer pinned when the connection was accepted, or nil.
+	pin unixPeerPin
+}
+
+// unixPeerPin confirms that the process that connected still exists.
+// *peerns.Peer implements it. Tests replace it.
+type unixPeerPin interface {
+	// Alive returns nil while the pinned process exists and
+	// peerns.ErrUnpinned when the kernel cannot pin it.
+	Alive() error
+}
+
+// pinnedPeerGone reports whether the connection pinned its peer and that
+// process no longer exists. A connection without a pin, from a kernel
+// without SO_PEERPIDFD or a listener that does not pin, reports false and is
+// judged by its PID alone.
+func (p unixHTTPPeer) pinnedPeerGone() bool {
+	if p.pin == nil {
+		return false
+	}
+	err := p.pin.Alive()
+	return err != nil && !errors.Is(err, peerns.ErrUnpinned)
 }
 
 const ctxKeyUnixPeer ctxKey = "unix_peer"
 
 // UnixSocketConnContext records kernel peer credentials once per accepted HTTP
-// Unix connection. The server wires it through http.Server.ConnContext; tests
-// can inject the same private value without weakening production validation.
+// Unix connection. It does not pin the peer. The supervisor's listener uses
+// UnixSocketPeers, which also pins it. Tests can inject the same private
+// value without weakening production validation.
 func UnixSocketConnContext(ctx context.Context, conn net.Conn) context.Context {
+	return unixSocketConnContext(ctx, conn, nil)
+}
+
+func unixSocketConnContext(
+	ctx context.Context,
+	conn net.Conn,
+	pin unixPeerPin,
+) context.Context {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok || unixConn == nil {
 		return ctx
@@ -300,7 +332,7 @@ func UnixSocketConnContext(ctx context.Context, conn net.Conn) context.Context {
 	return context.WithValue(
 		ctx,
 		ctxKeyUnixPeer,
-		unixHTTPPeer{PID: creds.PID, UID: creds.UID, Supported: true},
+		unixHTTPPeer{PID: creds.PID, UID: creds.UID, Supported: true, pin: pin},
 	)
 }
 
