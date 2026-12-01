@@ -97,6 +97,10 @@ type PrivateDirectory struct {
 	// PreserveReadOnly lists paths below Path that are bound back like
 	// Preserve and then remounted read-only.
 	PreserveReadOnly []string `json:"preserve_read_only,omitempty"`
+	// Composition lists the composition root classes (read, write, execute,
+	// list) the supervisor admitted Path to. The wrapper hands composition
+	// only rights within them.
+	Composition []string `json:"composition,omitempty"`
 }
 
 type HiddenDirectoryTree struct {

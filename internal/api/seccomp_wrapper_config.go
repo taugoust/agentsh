@@ -118,6 +118,9 @@ type commandJailPrivateDirectory struct {
 	Preserve []string `json:"preserve,omitempty"`
 	// PreserveReadOnly paths are bound back and remounted read-only.
 	PreserveReadOnly []string `json:"preserve_read_only,omitempty"`
+	// Composition lists the composition root classes (read, write, execute,
+	// list) the directory is admitted to under its own path.
+	Composition []string `json:"composition,omitempty"`
 }
 
 type commandJailDirectoryTree struct {

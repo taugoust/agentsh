@@ -78,7 +78,9 @@ type commandJailSetupOps struct {
 // procfs is installed first so replacement rules can be added to the prepared
 // Landlock ruleset. Composition then captures those exact objects and adds its
 // bounded synthetic mounts before cgroup/helper controls are masked and the
-// completed ruleset is enforced. The setup object packet is published only
+// completed ruleset is enforced. Once the private directories are mounted it
+// also captures them at their jail paths with the rights the jail holds on
+// them. The setup object packet is published only
 // after Landlock, capability drop, no_new_privs, seccomp, and descriptor
 // protection are all verified, so its authenticated sender cannot attest from
 // a partially established boundary.
@@ -260,6 +262,12 @@ func runCommandJailStage(
 				preparedLandlock,
 			); err != nil {
 				return err
+			}
+			if err := addCompositionPrivateDirectories(
+				compositionSetup, cfg.CommandJail.PrivateDirectories, preparedLandlock,
+			); err != nil {
+				compositionSetup.closeOwned()
+				return fmt.Errorf("stage=composition_setup: %w", err)
 			}
 			return restoreCommandJailWorkingDir(workingDir)
 		},

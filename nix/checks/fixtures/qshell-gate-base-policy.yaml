@@ -1,0 +1,135 @@
+# Base policy for the QShell composition release gate in this repository. It
+# is a small stand-in for nix-config's pi-supervised: the gate's project
+# overlay goes in before the boundary rules, and everything the gate does not
+# use is denied without approval, since the gate fails on an approval.
+version: 1
+name: pi-supervised
+description: Small pi-supervised stand-in for the QShell composition release gate.
+
+command_rules:
+  - name: allow-commands
+    commands: ["*"]
+    decision: allow
+    project_overlay_boundary: true
+
+file_rules:
+  - name: allow-workspace
+    paths:
+      - ${PROJECT_ROOT}
+      - ${PROJECT_ROOT}/**
+    operations: ["*"]
+    decision: allow
+    project_overlay_boundary: true
+  - name: allow-tmp
+    paths:
+      - /tmp
+      - /tmp/**
+      - /var/tmp
+      - /var/tmp/**
+      - ${AGENT_TMP:-/__agentsh_no_agent_tmp__}
+      - ${AGENT_TMP:-/__agentsh_no_agent_tmp__}/**
+    operations: ["*"]
+    decision: allow
+  - name: allow-nix-caches
+    paths:
+      - /home/theo/.config-rose/nix
+      - /home/theo/.config-rose/nix/**
+      - /home/theo/.local/share/nix
+      - /home/theo/.local/share/nix/**
+      - /scratch/theo/.cache/nix
+      - /scratch/theo/.cache/nix/**
+      - /scratch/theo/.local/share/nix
+      - /scratch/theo/.local/share/nix/**
+    operations: ["*"]
+    decision: allow
+  - name: allow-nix-read
+    paths:
+      - /nix
+      - /nix/store
+      - /nix/store/**
+      - /nix/var
+      - /nix/var/nix
+      - /nix/var/nix/**
+      - /run/current-system
+      - /run/current-system/**
+      - /etc/nix
+      - /etc/nix/**
+      - /etc/static
+      - /etc/static/**
+    operations: [read, open, stat, list, readlink, access, execute]
+    decision: allow
+  - name: allow-system-read
+    paths: ["/usr/**", "/bin/**", "/dev/**"]
+    operations: [read, open, stat, list, readlink, execute]
+    decision: allow
+  - name: allow-dev-write
+    paths:
+      - /dev/null
+      - /dev/zero
+      - /dev/tty
+      - /dev/pts/**
+      - /dev/urandom
+      - /dev/random
+      - /dev/shm/**
+    operations: [write, create, open]
+    decision: allow
+  - name: allow-etc-read
+    paths:
+      - /etc/hosts
+      - /etc/resolv.conf
+      - /etc/ssl/**
+      - /etc/localtime
+      - /etc/profile
+      - /etc/bashrc
+      - /etc/passwd
+      - /etc/group
+      - /etc/ld.so.cache
+      - /etc/ld.so.conf
+      - /etc/nsswitch.conf
+      - /etc/machine-id
+    operations: [read, open, stat, list, readlink]
+    decision: allow
+  - name: allow-proc-sys-read
+    paths: ["/proc", "/proc/**", "/sys", "/sys/**"]
+    operations: [read, open, stat, list, readlink]
+    decision: allow
+  - name: default-deny-files
+    paths: ["**"]
+    operations: ["*"]
+    decision: deny
+
+network_rules:
+  - name: default-deny-network
+    domains: ["*"]
+    decision: deny
+
+unix_socket_rules:
+  - name: deny-system-sockets
+    paths: ["/var/run/**", "/run/**"]
+    operations: [connect, bind, listen, sendto]
+    decision: deny
+
+env_policy:
+  allow:
+    - PATH
+    - LANG
+    - TERM
+    - USER
+    - LOGNAME
+    - HOME
+    - XDG_CONFIG_HOME
+    - XDG_CACHE_HOME
+    - XDG_STATE_HOME
+    - XDG_DATA_HOME
+    - TMPDIR
+    - TEMP
+    - TMP
+
+resource_limits:
+  command_timeout: 1h
+  session_timeout: 2h
+
+audit:
+  log_allowed: false
+  log_denied: true
+  log_approved: true

@@ -396,6 +396,107 @@ func prepareCompositionSetup(
 	return state, nil
 }
 
+// addCompositionPrivateDirectories publishes each private directory of the
+// command jail at its path in the jail, with the Landlock rights the jail
+// holds on the mounted directory itself. The broker resolves a bind source
+// such as /tmp in the jail, where it is the session tmp or a fresh tmpfs.
+// The rule for the shared /tmp names another inode, and the rule for the
+// session tmp names another path, so without this object composition would
+// see only the read rights of / and clone the jail's /tmp read-only. The
+// rights stay within the root classes the supervisor admitted the path to.
+// A private directory no rule names, such as the read-only /run/user, is not
+// published. It must run after the private mounts and before the setup is
+// published.
+func addCompositionPrivateDirectories(
+	state *compositionSetupState,
+	dirs []PrivateDirectory,
+	prepared *preparedLandlockRuleset,
+) error {
+	if state == nil || prepared == nil {
+		return nil
+	}
+	for _, dir := range dirs {
+		fd, err := unix.Open(
+			dir.Path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("open private directory %s for composition: %w", dir.Path, err)
+		}
+		file := os.NewFile(uintptr(fd), "agentsh-composition-private-directory")
+		if file == nil {
+			_ = unix.Close(fd)
+			return fmt.Errorf("retain private directory %s for composition", dir.Path)
+		}
+		rights, err := landlockRightsOnObject(file, prepared.objects)
+		rights &= compositionAdmittedRights(dir.Composition)
+		if err != nil || rights == 0 {
+			_ = file.Close()
+			if err != nil {
+				return fmt.Errorf("rights of private directory %s: %w", dir.Path, err)
+			}
+			continue
+		}
+		state.kinds = append(state.kinds, composition.SetupObjectPolicy)
+		state.paths = append(state.paths, dir.Path)
+		state.rights = append(state.rights, rights)
+		state.files = append(state.files, file)
+		state.owned = append(state.owned, file)
+	}
+	if len(state.files) > 240 {
+		return fmt.Errorf(
+			"composition setup requires %d descriptors, maximum 240", len(state.files))
+	}
+	return nil
+}
+
+// compositionAdmittedRights returns the rights the broker accepts on an
+// object under roots of the given classes. A write or execute root also
+// makes an object readable. A directory the supervisor admitted to no class
+// gets none, so a rights mismatch lowers its rights instead of failing the
+// whole setup.
+func compositionAdmittedRights(classes []string) uint64 {
+	const read = uint64(landlock.LANDLOCK_ACCESS_FS_READ_FILE |
+		landlock.LANDLOCK_ACCESS_FS_READ_DIR)
+	const notWrite = read | landlock.LANDLOCK_ACCESS_FS_EXECUTE |
+		landlock.LANDLOCK_ACCESS_FS_IOCTL_DEV
+	var rights uint64
+	for _, class := range classes {
+		switch class {
+		case "read":
+			rights |= read
+		case "write":
+			rights |= ^notWrite | read
+		case "execute":
+			rights |= landlock.LANDLOCK_ACCESS_FS_EXECUTE | read
+		case "list":
+			rights |= landlock.LANDLOCK_ACCESS_FS_READ_DIR
+		}
+	}
+	return rights
+}
+
+// landlockRightsOnObject returns the union of the rights of the rules whose
+// object is the same inode as file.
+func landlockRightsOnObject(file *os.File, objects []landlock.RuleObject) (uint64, error) {
+	var want unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &want); err != nil {
+		return 0, err
+	}
+	var rights uint64
+	for index := range objects {
+		if objects[index].File == nil {
+			continue
+		}
+		var got unix.Stat_t
+		if err := unix.Fstat(int(objects[index].File.Fd()), &got); err != nil {
+			return 0, err
+		}
+		if got.Dev == want.Dev && got.Ino == want.Ino {
+			rights |= objects[index].Rights
+		}
+	}
+	return rights, nil
+}
+
 func publishCompositionSetup(state *compositionSetupState) error {
 	if state == nil {
 		return nil
