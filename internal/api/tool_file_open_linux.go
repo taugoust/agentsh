@@ -106,7 +106,7 @@ func openToolFile(rp resolvedToolPath, flags int, createDirs bool) (*os.File, os
 		flags &^= unix.O_CREAT
 	}
 	toolFileBeforeOpenHook(rp.Target)
-	f, err := openToolTarget(rp.Target, flags, 0o644, createDirs)
+	f, err := openToolTargetBeneath(rp.openRoot, rp.Target, flags, 0o644, createDirs)
 	if err != nil {
 		if exclusive && errors.Is(err, fs.ErrExist) {
 			return nil, nil, errToolPathChanged
@@ -149,23 +149,38 @@ func openedIdentity(err error) fileIdentity {
 	return fileIdentity{device: st.Dev, inode: st.Ino}
 }
 
-// openToolTarget opens an absolute path that contains no symlinks. Every
-// component is opened with O_NOFOLLOW, so a symlink that appears after the
-// path was resolved fails the open instead of redirecting it. The file is
-// opened with O_NONBLOCK, which is cleared once it is known to be a regular
-// file. With createDirs, missing directories are created on the way.
-func openToolTarget(target string, flags int, perm uint32, createDirs bool) (*os.File, error) {
+// openToolTargetBeneath opens an absolute path that contains no symlinks and
+// lies below root, such as the workspace or the session temporary directory,
+// where a jailed command may rename or replace parts of the path. Every
+// component is opened with O_NOFOLLOW relative to the one before, so a
+// symlink that appears after the path was resolved fails the open instead of
+// redirecting it, and the last one is opened with openat2 beneath its
+// directory. Only the parts below root are created with createDirs. The file
+// is opened with O_NONBLOCK, which is cleared once it is known to be a
+// regular file. An empty root means "/".
+func openToolTargetBeneath(
+	root, target string,
+	flags int,
+	perm uint32,
+	createDirs bool,
+) (*os.File, error) {
+	if root == "" {
+		root = "/"
+	}
+	root = filepath.Clean(root)
 	parts := splitToolPath(target)
-	if len(parts) == 0 {
-		return nil, &os.PathError{Op: "open", Path: target, Err: errToolNotRegular}
+	rootParts := splitToolPath(root)
+	if len(parts) <= len(rootParts) || !slices.Equal(parts[:len(rootParts)], rootParts) {
+		return nil, &os.PathError{Op: "open", Path: target, Err: errToolPathChanged}
 	}
 	dir, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: "/", Err: err}
 	}
 	defer func() { _ = unix.Close(dir) }()
-	for _, name := range parts[:len(parts)-1] {
-		next, err := openToolDir(dir, name, createDirs)
+	for index, name := range parts[:len(parts)-1] {
+		// The root itself must exist. Only the parts below it are created.
+		next, err := openToolDir(dir, name, createDirs && index >= len(rootParts))
 		if err != nil {
 			return nil, toolOpenError(dir, name, target, err)
 		}
@@ -173,12 +188,7 @@ func openToolTarget(target string, flags int, perm uint32, createDirs bool) (*os
 		dir = next
 	}
 	name := parts[len(parts)-1]
-	fd, err := unix.Openat(
-		dir,
-		name,
-		flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC,
-		perm,
-	)
+	fd, err := openToolFinal(dir, name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, perm)
 	if err != nil {
 		return nil, toolOpenError(dir, name, target, err)
 	}
@@ -196,6 +206,25 @@ func openToolTarget(target string, flags int, perm uint32, createDirs bool) (*os
 		return nil, &os.PathError{Op: "fcntl", Path: target, Err: err}
 	}
 	return os.NewFile(uintptr(fd), target), nil
+}
+
+// openToolFinal opens name in dir without leaving dir and without following
+// any symlink or procfs magic link. Kernels without openat2 fall back to
+// openat with O_NOFOLLOW, which is the same for a single component.
+func openToolFinal(dir int, name string, flags int, perm uint32) (int, error) {
+	how := &unix.OpenHow{
+		Flags: uint64(flags),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
+			unix.RESOLVE_NO_MAGICLINKS,
+	}
+	if flags&(unix.O_CREAT|unix.O_TMPFILE) != 0 {
+		how.Mode = uint64(perm)
+	}
+	fd, err := unix.Openat2(dir, name, how)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.E2BIG) {
+		return unix.Openat(dir, name, flags, perm)
+	}
+	return fd, err
 }
 
 func openToolDir(dir int, name string, create bool) (int, error) {

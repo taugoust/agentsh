@@ -127,6 +127,9 @@ type resolvedToolPath struct {
 	// tmpRoot.
 	tmpRoot string
 	tmpView string
+	// openRoot is the resolved directory Target is opened beneath: the session
+	// temporary directory or the workspace mount. Empty means "/".
+	openRoot string
 }
 
 func (a *App) execBashTool(w http.ResponseWriter, r *http.Request) {
@@ -1252,6 +1255,7 @@ func resolveToolFileTarget(
 		}
 		rp.policyPaths = appendToolPolicyPath(
 			append([]string(nil), rp.policyPaths...), filepath.Join(rp.tmpView, rel))
+		rp.openRoot = rootResolved
 	} else {
 		rp.policyPaths = appendToolPolicyPath([]string{rp.Real}, target)
 	}
@@ -1263,6 +1267,8 @@ func resolveToolFileTarget(
 				return rp, http.StatusBadRequest, fmt.Errorf("resolve workspace mount: %w", err)
 			}
 			rootResolved = root
+		} else {
+			rp.openRoot = rootResolved
 		}
 		if !session.IsRealPathUnder(target, rootResolved) {
 			return rp, http.StatusBadRequest, errors.New("path symlink escapes workspace mount")

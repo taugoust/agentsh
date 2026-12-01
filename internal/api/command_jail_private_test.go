@@ -419,6 +419,49 @@ func TestFileToolsResolveTmpIntoSessionTmp(t *testing.T) {
 	}
 }
 
+// TestFileToolsTmpRaceStaysInSessionTmp swaps a directory of the session
+// tmp for a symlink out of it between the policy check and the open, as a
+// jailed command running at the same time could. The write must fail.
+func TestFileToolsTmpRaceStaysInSessionTmp(t *testing.T) {
+	base, tmp, _, _, _ := privateJailTestRoots(t)
+	st := newSQLiteStore(t)
+	sessions := session.NewManager(10)
+	workspace := filepath.Join(base, "ws")
+	sessionTmp := filepath.Join(base, "state", "tmp")
+	outside := filepath.Join(base, "outside")
+	jailTestMkdirs(t, workspace, filepath.Join(sessionTmp, "d"), outside)
+	sess, err := sessions.Create(workspace, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetRuntimePaths(filepath.Join(base, "state", "home"), sessionTmp, nil)
+	if !sess.SetRealPaths(true) {
+		t.Fatal("session cannot use host paths")
+	}
+	app := newTestApp(t, sessions, composite.New(st, st))
+	app.cfg.Sandbox.Network.EBPF.Required = true
+	h := app.Router()
+
+	dir := filepath.Join(sessionTmp, "d")
+	toolFileBeforeOpenHook = func(string) {
+		if err := os.Rename(dir, dir+".old"); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(outside, dir); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { toolFileBeforeOpenHook = func(string) {} })
+	code, result := privateTmpToolRequest(t, h, sess.ID, "write_file",
+		`{"path":"`+filepath.Join(tmp, "d", "f.txt")+`","content":"x"}`)
+	if code == http.StatusOK {
+		t.Fatalf("raced write_file succeeded: %v", result)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "f.txt")); !os.IsNotExist(err) {
+		t.Fatalf("raced write_file left the session tmp: %v", err)
+	}
+}
+
 // TestCommandWorkingDirUnderTmp covers a worktree made in /tmp by one command
 // and used as the working directory of the next.
 func TestCommandWorkingDirUnderTmp(t *testing.T) {
