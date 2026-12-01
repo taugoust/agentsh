@@ -166,6 +166,57 @@ func TestCommandTimeoutSharedAllowanceChargesPreStartApproval(t *testing.T) {
 	}
 }
 
+// A pre-start approval that used up the timeout and the allowance times the
+// command out before newCommandTimeoutExtender returns, so the runner cannot
+// start it before the timer callback runs (#64).
+func TestCommandTimeoutSharedAllowanceExpiresWhenPreStartWaitUsedDeadline(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	allowance := newCommandApprovalAllowance(0)
+	allowance.preStartAt = time.Now().Add(-2 * timeout)
+
+	ctx, extender := newCommandTimeoutExtender(
+		withCommandApprovalAllowance(context.Background(), allowance),
+		timeout,
+	)
+	defer extender.cancelContext()
+
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("command context was not cancelled when the extender was created")
+	}
+	if !commandTimedOut(ctx) {
+		t.Fatalf("command context cause = %v, want the command timeout", context.Cause(ctx))
+	}
+	if completeCommandExecution(ctx, time.Now()) {
+		t.Fatal("a command whose deadline passed before it started completed")
+	}
+	allowanceUsed := func() time.Duration {
+		allowance.mu.Lock()
+		defer allowance.mu.Unlock()
+		return allowance.used
+	}
+	used := allowanceUsed()
+	if used < 2*timeout {
+		t.Fatalf("allowance used = %s, want at least the pre-start wait %s", used, 2*timeout)
+	}
+	// The expired timer refuses a later extension and never arms a timer.
+	extender.mu.Lock()
+	deadline, maximum := extender.deadline, extender.maximumDeadline
+	extender.mu.Unlock()
+	allowance.extend(time.Second)
+	extender.mu.Lock()
+	defer extender.mu.Unlock()
+	if !extender.deadline.Equal(deadline) || !extender.maximumDeadline.Equal(maximum) ||
+		extender.timer != nil {
+		t.Fatalf("expired extender changed: deadline %v maximum %v timer %v",
+			extender.deadline, extender.maximumDeadline, extender.timer)
+	}
+	if got := allowanceUsed(); got != used {
+		t.Fatalf("allowance used = %s after expiry, want %s", got, used)
+	}
+}
+
 // Exec, network, FUSE and pre-start approvals together stay within the one
 // allowance, and a retried attempt gets nothing more.
 func TestCommandTimeoutSharedAllowanceCapsAllSourcesCombined(t *testing.T) {

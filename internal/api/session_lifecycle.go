@@ -104,6 +104,7 @@ func (a *App) ReapExpiredSessionsWithResult(
 		removed[sess] = true
 		a.closeApprovalUI(sess.ID)
 		a.revokeChildCapabilitiesForSession(sess.ID, errChildCapabilityRevoked)
+		a.endReadLeasesForSession(sess.ID)
 		a.cancelBackgroundExecs(sess.ID)
 		if a.approvals != nil {
 			a.approvals.ClearSession(clearCtx, sess.ID)
