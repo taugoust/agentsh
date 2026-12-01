@@ -17,25 +17,18 @@ import (
 // passes it on to its group. Signalling the group as well would deliver it
 // twice. Every other signal, SIGKILL in particular, goes to the whole group.
 // So does a relayed signal once the wrapper no longer leads its group as a
-// live process: it has exited or its PID was reused, so nothing would relay.
+// live process: it has exited or its PID was reused, so nothing would relay
+// (see signalrelay.SignalWrapper).
 func signalCommand(pid int, sig syscall.Signal, relaysSignals bool) error {
 	if pid <= 0 {
 		return nil
 	}
-	if relaysSignals && signalrelay.Relayed(sig) && liveGroupLeader(pid) {
-		return syscall.Kill(pid, sig)
+	if relaysSignals {
+		if sent, err := signalrelay.SignalWrapper(pid, sig); sent {
+			return err
+		}
 	}
 	return syscall.Kill(-pid, sig)
-}
-
-// liveGroupLeader reports whether pid is a running process that leads its own
-// process group. An exited process that has not been reaped yet does not.
-func liveGroupLeader(pid int) bool {
-	pgid, err := unix.Getpgid(pid)
-	if err != nil || pgid != pid {
-		return false
-	}
-	return !processExited(pid)
 }
 
 // killProcess sends SIGTERM once to every process of a command's group.

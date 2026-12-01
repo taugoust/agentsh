@@ -159,3 +159,30 @@ func TestEngine_SignalLeaderOnlyTargetsLeader(t *testing.T) {
 		})
 	}
 }
+
+// A relaying leader that has exited relays nothing, so a relayed signal goes
+// to the group member it left behind.
+func TestEngine_SignalLeaderOnlyFallsBackToGroupAfterLeaderExit(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "member.pid")
+	s := startPTYForTest(t, StartRequest{
+		Command: "sh",
+		Args: []string{
+			"-c",
+			// The member ignores the SIGHUP the terminal sends when the leader
+			// exits. The leader exits once the member has written its pid.
+			`(trap '' HUP; exec sh -c 'echo $$ > "$1"; exec sleep 30' sh "$1") &
+			while [ ! -s "$1" ]; do sleep 0.01; done`,
+			"sh",
+			pidFile,
+		},
+		SignalLeaderOnly: true,
+	})
+	member := waitForPIDFile(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(member, syscall.SIGKILL) })
+	waitUntil(t, "leader exit", func() bool { return !processAlive(s.PID()) })
+	if err := s.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "group member exit", func() bool { return !processAlive(member) })
+	_, _ = s.Wait()
+}

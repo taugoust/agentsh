@@ -110,10 +110,13 @@ func (s *Session) Signal(sig syscall.Signal) error {
 	if s == nil || s.cmd == nil || s.cmd.Process == nil {
 		return errors.New("process not started")
 	}
-	// A relaying leader passes Relayed signals on itself. Other signals,
-	// SIGKILL in particular, still go to the whole group.
-	if s.signalLeaderOnly && signalrelay.Relayed(sig) {
-		return s.cmd.Process.Signal(sig)
+	// A relaying leader passes Relayed signals on itself while it is alive.
+	// Other signals, SIGKILL in particular, and every signal once the leader
+	// has exited still go to the whole group.
+	if s.signalLeaderOnly {
+		if sent, err := signalrelay.SignalWrapper(s.cmd.Process.Pid, sig); sent {
+			return err
+		}
 	}
 	// Signal the process group for job control semantics.
 	pgid, err := syscall.Getpgid(s.cmd.Process.Pid)
