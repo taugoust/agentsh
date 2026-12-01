@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -100,6 +101,21 @@ func checkSIGSYS(err error) *SIGSYSInfo {
 		Signal: sig,
 		Comm:   getProcessComm(ps.Pid()),
 	}
+}
+
+// processExited reports whether pid has exited but not been reaped yet, or is
+// gone. It reads the state letter from /proc/<pid>/stat.
+func processExited(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return true
+	}
+	end := bytes.LastIndexByte(data, ')')
+	if end < 0 || end+2 >= len(data) {
+		return false
+	}
+	state := data[end+2]
+	return state == 'Z' || state == 'X'
 }
 
 // getProcessComm attempts to get the command name for a process.
