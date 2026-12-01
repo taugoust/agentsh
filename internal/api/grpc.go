@@ -987,6 +987,7 @@ func (s *grpcServer) DestroySession(
 	}
 	s.app.closeApprovalUI(id)
 	s.app.revokeChildCapabilitiesForSession(id, errChildCapabilityRevoked)
+	s.app.endReadLeasesForSession(id)
 	if s.app.approvals != nil {
 		s.app.approvals.ClearSession(ctx, id)
 	}

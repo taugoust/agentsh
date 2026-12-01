@@ -52,6 +52,38 @@ func markPostStartCleanupError(err error) error {
 	return &postStartCleanupError{err: err}
 }
 
+// commandLocalSetupError marks a pre-exec failure that concerns one command
+// only: the enforcement hook succeeded, a later per-command release step (such
+// as resuming the stopped child) failed, and the attempt's process, handlers
+// and cgroup/helper resources are proven gone. Unlike an enforcement failure it
+// does not mark the session's network enforcement failed, so later commands
+// are still admitted. See shouldRecordNetworkEnforcementFailure.
+type commandLocalSetupError struct {
+	err error
+}
+
+func (e *commandLocalSetupError) Error() string { return e.err.Error() }
+func (e *commandLocalSetupError) Unwrap() error { return e.err }
+
+// markCommandLocalSetupFailure returns err marked as command-local when it is
+// a release-step failure (code E_PRE_EXEC_RELEASE) and teardown is complete.
+// Enforcement-hook failures, command-jail protocol failures (which carry their
+// own cleanup evidence) and incomplete teardowns are returned unchanged.
+func markCommandLocalSetupFailure(
+	err error,
+	processReaped, handlersJoined bool,
+	cleanupErr error,
+) error {
+	if err == nil || !processReaped || !handlersJoined || cleanupErr != nil {
+		return err
+	}
+	var typed *preExecEnforcementError
+	if !errors.As(err, &typed) || typed.code != "E_PRE_EXEC_RELEASE" {
+		return err
+	}
+	return &commandLocalSetupError{err: err}
+}
+
 type preExecBarrier struct {
 	hook postStartHook
 

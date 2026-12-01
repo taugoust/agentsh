@@ -236,10 +236,11 @@ func TestReadFileByteRange_SessionMetadataAdvertisesByteRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if snapshot.ReadFile == nil || !snapshot.ReadFile.ByteRange ||
-		!snapshot.ReadFile.ExpectIdentity ||
+		!snapshot.ReadFile.ExpectIdentity || !snapshot.ReadFile.Lease ||
 		!strings.Contains(
 			recorder.Body.String(),
-			`"read_file":{"byte_range":true,"expect_identity":true}`,
+			`"read_file":{"byte_range":true,"expect_identity":true,`+
+				`"lease":true,"lease_max_ttl_ms":86400000}`,
 		) {
 		t.Fatalf("session metadata = %s", recorder.Body.String())
 	}
