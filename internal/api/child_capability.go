@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/peerns"
 	"github.com/agentsh/agentsh/internal/session"
 )
 
@@ -86,6 +87,9 @@ type childCapabilityClaim struct {
 	peerBound   bool
 	stablePID   bool
 	lifecycle   context.Context
+
+	// peerPin is the request connection's pin, or nil.
+	peerPin unixPeerPin
 }
 
 func (c *childCapabilityClaim) sharedEligible() bool {
@@ -281,13 +285,40 @@ type unixHTTPPeer struct {
 	PID       int
 	UID       uint32
 	Supported bool
+	// pin is the peer pinned when the connection was accepted, or nil.
+	pin unixPeerPin
+}
+
+// unixPeerPin confirms that the process that connected still exists.
+// *peerns.Peer implements it. Tests replace it.
+type unixPeerPin interface {
+	// Alive returns nil while the pinned process exists and
+	// peerns.ErrUnpinned when the kernel cannot pin it.
+	Alive() error
+}
+
+// pinnedPeerGone reports whether the connection pinned its peer and that
+// process no longer exists. A connection without a pin, from a kernel
+// without SO_PEERPIDFD or a listener that does not pin, reports false and is
+// judged by its PID alone.
+func (p unixHTTPPeer) pinnedPeerGone() bool {
+	return unixPeerPinGone(p.pin)
+}
+
+func unixPeerPinGone(pin unixPeerPin) bool {
+	if pin == nil {
+		return false
+	}
+	err := pin.Alive()
+	return err != nil && !errors.Is(err, peerns.ErrUnpinned)
 }
 
 const ctxKeyUnixPeer ctxKey = "unix_peer"
 
 // UnixSocketConnContext records kernel peer credentials once per accepted HTTP
-// Unix connection. The server wires it through http.Server.ConnContext; tests
-// can inject the same private value without weakening production validation.
+// Unix connection. It does not pin the peer. The supervisor's listener uses
+// UnixSocketPeers, which also pins it. Tests can inject the same private
+// value without weakening production validation.
 func UnixSocketConnContext(ctx context.Context, conn net.Conn) context.Context {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok || unixConn == nil {
@@ -396,6 +427,11 @@ func (a *App) authenticateChildCapability(
 		if !peerDerived && peer.Supported && peer.PID != pid {
 			return nil, errChildCapabilityInvalid
 		}
+		// After the /proc read above, a live pin means the PID still names
+		// the process that connected.
+		if peer.pinnedPeerGone() {
+			return nil, errChildCapabilityInvalid
+		}
 		return &childCapabilityClaim{
 			app:        a,
 			digest:     digest,
@@ -405,6 +441,7 @@ func (a *App) authenticateChildCapability(
 			depth:      depth,
 			peerPID:    peer.PID,
 			peerBound:  peer.Supported && peer.PID == pid,
+			peerPin:    peer.pin,
 			stablePID:  stableIdentity,
 			lifecycle:  lifecycle,
 		}, nil
@@ -452,13 +489,13 @@ func (a *App) authenticateChildCapabilityProcessGroup(
 	lifecycle := record.lifecycle
 	a.childCapabilityMu.Unlock()
 	if !stableIdentity || !detached.ProcessIdentityMatches(pid, startIdentity, bootID) ||
-		!childPeerInProcessGroup(peer.PID, pgid) {
+		!childPeerInProcessGroup(peer.PID, pgid) || peer.pinnedPeerGone() {
 		return nil, errChildCapabilityInvalid
 	}
 	return &childCapabilityClaim{
 		app: a, digest: digest, sessionID: sessionID, sessionRef: currentSession, laneID: laneID,
 		depth: depth, peerPID: peer.PID, peerPGID: pgid, peerBinding: childCapabilityProcessGroup,
-		peerBound: true, stablePID: true, lifecycle: lifecycle,
+		peerBound: true, peerPin: peer.pin, stablePID: true, lifecycle: lifecycle,
 	}, nil
 }
 
@@ -508,6 +545,11 @@ func (a *App) validateChildCapabilityClaim(claim *childCapabilityClaim) error {
 	if stableIdentity && !detached.ProcessIdentityMatches(pid, startIdentity, bootID) {
 		a.revokeChildCapabilityDigest(claim.digest, errChildCapabilityRevoked)
 		return errChildCapabilityRevoked
+	}
+	// The claim is checked while its request is served, so the pin is still
+	// open. A bound peer that has exited no longer owns its PID.
+	if claim.peerBound && unixPeerPinGone(claim.peerPin) {
+		return errChildCapabilityInvalid
 	}
 	select {
 	case <-claim.lifecycle.Done():
