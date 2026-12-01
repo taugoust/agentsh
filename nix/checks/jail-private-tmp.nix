@@ -230,7 +230,8 @@ pkgs.testers.runNixOSTest {
     background("alice-ssh-agent", f"/run/current-system/sw/bin/ssh-agent -D -a {AGENT}")
     background("alice-master", f"{PY} ${listener} {MASTER}")
     background("alice-allowed", f"{PY} ${listener} {ALLOWED}")
-    agent.succeed(alice("tmux -S /tmp/tmux-1000/default new-session -d -s host 'sleep 3600'"))
+    agent.succeed(alice("mkdir -p -m 0700 /tmp/tmux-1000 && "
+                        "tmux -S /tmp/tmux-1000/default new-session -d -s host 'sleep 3600'"))
     agent.succeed(alice(f"mkdir -p $(dirname {PIBG}) && "
                         f"tmux -S {PIBG} new-session -d -s pibg 'sleep 3600'"))
     for path in (AGENT, MASTER, ALLOWED, "/tmp/tmux-1000/default", PIBG):
@@ -286,7 +287,7 @@ pkgs.testers.runNixOSTest {
     with subtest("systemd-run --user and the user bus are unreachable"):
         rc, out = sx("XDG_RUNTIME_DIR=/run/user/1000 systemd-run --user --wait true")
         assert rc != 0, out
-        rc, out = sx("busctl --user list")
+        rc, out = sx("XDG_RUNTIME_DIR=/run/user/1000 busctl --user list")
         assert rc != 0, out
         # The paths are gone, not only denied by the unix socket policy.
         rc, out = sx("for p in /run/user/1000/bus /run/user/1000/systemd/private; do "
@@ -310,10 +311,13 @@ pkgs.testers.runNixOSTest {
 
     with subtest("an ssh ControlMaster socket in the host /tmp is unreachable"):
         rc, out = sx(f"test -e {MASTER} && echo VISIBLE || echo HIDDEN; "
-                     f"{PY} ${probe} {MASTER}; ls -A /tmp")
+                     f"{PY} ${probe} {MASTER}; echo LS $(ls -A /tmp)")
         assert rc == 0 and f"REFUSED {MASTER}" in out, out
         assert "HIDDEN" in out and "VISIBLE" not in out, out
-        assert "agentsh-nethelper" not in out and "host-marker" not in out, out
+        listing = re.search(r"^LS (.*)$", out, re.M)
+        assert listing is not None, out
+        assert "agentsh-nethelper" not in listing.group(1), out
+        assert "host-marker" not in listing.group(1), out
 
     with subtest("allowed sockets stay reachable"):
         rc, out = sx(f"SSH_AUTH_SOCK={AGENT} ssh-add -l")
