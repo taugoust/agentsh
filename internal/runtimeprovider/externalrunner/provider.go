@@ -76,7 +76,7 @@ func (p *Provider) CanResumeStopped(manifest runtimeprovider.Manifest) bool {
 }
 
 func (p *Provider) Preflight(
-	_ context.Context,
+	ctx context.Context,
 	request runtimeprovider.Request,
 ) (runtimeprovider.Capabilities, error) {
 	if err := request.Validate(); err != nil {
@@ -101,7 +101,7 @@ func (p *Provider) Preflight(
 	}
 	if request.Provider != ProviderName || request.Session.Policy != profile.Guest.Policy ||
 		request.Session.WorkspaceMode != string(types.WorkspaceModeShadow) ||
-		len(request.Session.WorkspaceRoots) > 1 {
+		(profile.Schema == ProfileSchemaV1 && len(request.Session.WorkspaceRoots) > 1) {
 		return runtimeprovider.Capabilities{}, fmt.Errorf(
 			"external runner requires one isolated shadow workspace and its fixed guest policy",
 		)
@@ -110,6 +110,11 @@ func (p *Provider) Preflight(
 		return runtimeprovider.Capabilities{}, fmt.Errorf(
 			"only external runner v2 accepts and requires a Git input artifact",
 		)
+	}
+	if request.InputArtifact != nil {
+		if err := validateGitSourceRoots(ctx, request); err != nil {
+			return runtimeprovider.Capabilities{}, err
+		}
 	}
 	return runtimeprovider.Capabilities{
 		ContractVersion: runtimeprovider.ContractVersion,

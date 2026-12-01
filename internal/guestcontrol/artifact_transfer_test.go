@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,8 @@ func (h *artifactTestHandler) ImportArtifact(
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) != transfer.Size || artifactTestTransfer(transfer.Kind, data) != transfer {
+	if int64(len(data)) != transfer.Size ||
+		!reflect.DeepEqual(artifactTestTransfer(transfer.Kind, data), transfer) {
 		return ErrArtifactTestIdentity
 	}
 	h.imported = data
@@ -92,7 +94,10 @@ func TestClientTransfersAuthenticatedProtocolV3Artifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resultTransfer != artifactTestTransfer(ArtifactKindGitResultBundle, handler.exported) ||
+	if !reflect.DeepEqual(
+		resultTransfer,
+		artifactTestTransfer(ArtifactKindGitResultBundle, handler.exported),
+	) ||
 		!bytes.Equal(result.Bytes(), handler.exported) {
 		t.Fatalf("export = %+v %q", resultTransfer, result.Bytes())
 	}

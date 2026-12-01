@@ -19,7 +19,7 @@ import (
 const (
 	baselineRef = "refs/pi-auto/baseline"
 	resultRef   = "refs/pi-auto/result"
-	stateSchema = 1
+	stateSchema = 2
 )
 
 type GuestWorkspace struct {
@@ -30,14 +30,24 @@ type GuestWorkspace struct {
 }
 
 type state struct {
-	SchemaVersion int    `json:"schema_version"`
-	SessionID     string `json:"session_id"`
-	InputSHA256   string `json:"input_sha256"`
-	Baseline      string `json:"baseline"`
-	Sealing       bool   `json:"sealing,omitempty"`
-	Result        string `json:"result,omitempty"`
-	ResultSHA256  string `json:"result_sha256,omitempty"`
-	ResultSize    int64  `json:"result_size,omitempty"`
+	SchemaVersion int                    `json:"schema_version"`
+	SessionID     string                 `json:"session_id"`
+	InputSHA256   string                 `json:"input_sha256"`
+	Baseline      string                 `json:"baseline"`
+	Repositories  []guestRepositoryState `json:"repositories"`
+	Sealing       bool                   `json:"sealing,omitempty"`
+}
+
+type guestRepositoryState struct {
+	Name         string `json:"name"`
+	Branch       string `json:"branch"`
+	Baseline     string `json:"baseline"`
+	Store        string `json:"store"`
+	Workspace    string `json:"workspace"`
+	Result       string `json:"result,omitempty"`
+	ResultSHA256 string `json:"result_sha256,omitempty"`
+	ResultSize   int64  `json:"result_size,omitempty"`
+	Changed      bool   `json:"changed,omitempty"`
 }
 
 func (g GuestWorkspace) Import(
@@ -65,7 +75,7 @@ func (g GuestWorkspace) Import(
 	}
 	if existing, err := g.readState(); err == nil {
 		if existing.InputSHA256 == transfer.SHA256 && existing.SessionID == g.SessionID {
-			return g.verifyRepository(ctx, existing.Baseline)
+			return g.verifyState(ctx, existing)
 		}
 		return fmt.Errorf("Git Draft volume already contains a different input")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -103,62 +113,14 @@ func (g GuestWorkspace) Import(
 	if err := syncDir(controlDir); err != nil {
 		return err
 	}
-
-	baseline, err := g.bundleBaseline(ctx, bundlePath)
+	imported, err := g.importMultiBundle(ctx, transfer, bundlePath)
 	if err != nil {
 		return err
 	}
-	if entries, err := os.ReadDir(g.Workspace); err != nil {
-		return err
-	} else if len(entries) != 0 {
-		return fmt.Errorf("Git Draft workspace is not empty before initialization")
+	if !imported {
+		return fmt.Errorf("Git Draft input must use the version 2 repository envelope")
 	}
-	if _, err := g.git(ctx, g.Workspace, "init", "--quiet"); err != nil {
-		return err
-	}
-	if _, err := g.git(
-		ctx,
-		g.Workspace,
-		"fetch",
-		"--quiet",
-		"--no-tags",
-		bundlePath,
-		baselineRef+":"+baselineRef,
-	); err != nil {
-		return err
-	}
-	if _, err := g.git(
-		ctx,
-		g.Workspace,
-		"checkout",
-		"--quiet",
-		"-b",
-		"pi-auto-draft",
-		baseline,
-	); err != nil {
-		return err
-	}
-	if _, err := g.git(ctx, g.Workspace, "reset", "--hard", "--quiet", baseline); err != nil {
-		return err
-	}
-	for key, value := range map[string]string{
-		"user.name": "Pi Auto", "user.email": "pi-auto@localhost", "commit.gpgSign": "false",
-		"core.hooksPath": "/dev/null",
-	} {
-		if _, err := g.git(ctx, g.Workspace, "config", "--local", key, value); err != nil {
-			return err
-		}
-	}
-	record := state{
-		SchemaVersion: stateSchema,
-		SessionID:     g.SessionID,
-		InputSHA256:   transfer.SHA256,
-		Baseline:      baseline,
-	}
-	if err := writeState(filepath.Join(controlDir, "state.json"), record); err != nil {
-		return err
-	}
-	return g.verifyRepository(ctx, baseline)
+	return nil
 }
 
 func (g GuestWorkspace) BeginSeal() error {
@@ -197,146 +159,12 @@ func (g GuestWorkspace) Seal(ctx context.Context) (guestcontrol.ArtifactTransfer
 			"Git Draft sealing intent is not durable",
 		)
 	}
-	resultPath := filepath.Join(g.VolumeRoot, ".agentsh-draft", "result.bundle")
-	if record.Result != "" {
-		file, err := os.Open(resultPath)
-		if err != nil {
-			return guestcontrol.ArtifactTransfer{}, nil, err
-		}
-		transfer := guestcontrol.ArtifactTransfer{
-			Kind:           guestcontrol.ArtifactKindGitResultBundle,
-			SHA256:         record.ResultSHA256,
-			Size:           record.ResultSize,
-			BaselineCommit: record.Baseline,
-			ResultCommit:   record.Result,
-		}
-		if err := verifyFile(file, transfer); err != nil {
-			_ = file.Close()
-			return guestcontrol.ArtifactTransfer{}, nil, err
-		}
-		return transfer, file, nil
-	}
-	if err := g.verifyRepository(ctx, record.Baseline); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	head, err := g.git(ctx, g.Workspace, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	head = strings.TrimSpace(head)
-	if !validOID(head) {
+	if len(record.Repositories) == 0 {
 		return guestcontrol.ArtifactTransfer{}, nil, fmt.Errorf(
-			"Git Draft HEAD object ID is invalid",
+			"Git Draft repository state is unsupported",
 		)
 	}
-	if _, err := g.git(
-		ctx,
-		g.Workspace,
-		"merge-base",
-		"--is-ancestor",
-		record.Baseline,
-		head,
-	); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, fmt.Errorf(
-			"Git Draft history no longer descends from its baseline: %w",
-			err,
-		)
-	}
-	if _, err := g.git(ctx, g.Workspace, "add", "-A", "--", "."); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	tree, err := g.git(ctx, g.Workspace, "write-tree")
-	if err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	commitEnv := []string{
-		"GIT_AUTHOR_NAME=AgentSH", "GIT_AUTHOR_EMAIL=agentsh@localhost",
-		"GIT_COMMITTER_NAME=AgentSH", "GIT_COMMITTER_EMAIL=agentsh@localhost",
-	}
-	result, err := g.gitEnv(
-		ctx,
-		g.Workspace,
-		commitEnv,
-		"commit-tree",
-		strings.TrimSpace(tree),
-		"-p",
-		head,
-		"-m",
-		"pi-auto result "+g.SessionID,
-	)
-	if err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	result = strings.TrimSpace(result)
-	if !validOID(result) {
-		return guestcontrol.ArtifactTransfer{}, nil, fmt.Errorf(
-			"Git Draft result object ID is invalid",
-		)
-	}
-	if _, err := g.git(ctx, g.Workspace, "update-ref", resultRef, result); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	temporary := resultPath + ".tmp"
-	_ = os.Remove(temporary)
-	if _, err := g.git(
-		ctx,
-		g.Workspace,
-		"bundle",
-		"create",
-		temporary,
-		resultRef,
-		"^"+record.Baseline,
-	); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	file, err := os.Open(temporary)
-	if err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	transfer, err := describeFile(file, guestcontrol.ArtifactKindGitResultBundle)
-	_ = file.Close()
-	if err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	transfer.BaselineCommit = record.Baseline
-	transfer.ResultCommit = result
-	if err := os.Rename(temporary, resultPath); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	record.Sealing = true
-	record.Result, record.ResultSHA256, record.ResultSize = result, transfer.SHA256, transfer.Size
-	if err := writeState(
-		filepath.Join(g.VolumeRoot, ".agentsh-draft", "state.json"),
-		record,
-	); err != nil {
-		return guestcontrol.ArtifactTransfer{}, nil, err
-	}
-	file, err = os.Open(resultPath)
-	return transfer, file, err
-}
-
-func (g GuestWorkspace) bundleBaseline(ctx context.Context, path string) (string, error) {
-	output, err := g.git(ctx, g.Workspace, "bundle", "list-heads", path)
-	if err != nil {
-		return "", err
-	}
-	lines := strings.Split(strings.TrimSpace(output), "\n")
-	if len(lines) != 1 {
-		return "", fmt.Errorf("Git Draft input must contain exactly one baseline ref")
-	}
-	fields := strings.Fields(lines[0])
-	if len(fields) != 2 || fields[1] != baselineRef || !validOID(fields[0]) {
-		return "", fmt.Errorf("Git Draft input baseline ref is invalid")
-	}
-	return fields[0], nil
-}
-
-func (g GuestWorkspace) verifyRepository(ctx context.Context, baseline string) error {
-	got, err := g.git(ctx, g.Workspace, "rev-parse", "--verify", baseline+"^{commit}")
-	if err != nil || strings.TrimSpace(got) != baseline {
-		return fmt.Errorf("Git Draft baseline repository verification failed: %w", err)
-	}
-	return nil
+	return g.sealMulti(ctx, record)
 }
 
 func (g GuestWorkspace) validate() error {
@@ -374,25 +202,53 @@ func (g GuestWorkspace) readState() (state, error) {
 	if err != nil {
 		return state{}, err
 	}
+	if err := rejectDuplicateJSONKeys(data); err != nil {
+		return state{}, fmt.Errorf("Git Draft state is invalid at %s", path)
+	}
+	var schema struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		return state{}, fmt.Errorf("Git Draft state is invalid at %s", path)
+	}
+	if schema.SchemaVersion != stateSchema {
+		return state{}, fmt.Errorf("unsupported Git Draft state schema at %s", path)
+	}
 	var record state
 	decoder := json.NewDecoder(strings.NewReader(string(data)))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(
-		&record,
-	); err != nil || record.SchemaVersion != stateSchema || record.SessionID != g.SessionID ||
-		!validOID(record.Baseline) {
-		return state{}, fmt.Errorf("Git Draft state is invalid")
+	if err := decoder.Decode(&record); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return state{}, fmt.Errorf("Git Draft state is invalid at %s", path)
 	}
-	resultPresent := record.Result != "" || record.ResultSHA256 != "" || record.ResultSize != 0
-	if resultPresent &&
-		(!record.Sealing ||
-			!validOID(record.Result) ||
-			record.Result == record.Baseline ||
-			!validSHA256(record.ResultSHA256) ||
-			record.ResultSize <= 0) {
-		return state{}, fmt.Errorf("Git Draft result state is invalid")
+	if record.SessionID != g.SessionID || !validOID(record.Baseline) ||
+		len(record.Repositories) == 0 || len(record.Repositories) > MaxDraftRepositories {
+		return state{}, fmt.Errorf("Git Draft state identity is invalid at %s", path)
 	}
-	return record, nil
+	if len(record.Repositories) > 0 {
+		if !validOID(record.Baseline) || len(record.Repositories) > MaxDraftRepositories {
+			return state{}, fmt.Errorf("Git Draft repository state is invalid")
+		}
+		lastName := ""
+		for _, repository := range record.Repositories {
+			if !validRepositoryName(repository.Name) || repository.Name <= lastName ||
+				!validGitBranch(repository.Branch) || !validOID(repository.Baseline) ||
+				!cleanAbsolute(repository.Store) || !cleanAbsolute(repository.Workspace) {
+				return state{}, fmt.Errorf("Git Draft repository state entry is invalid")
+			}
+			resultPresent := repository.Result != "" || repository.ResultSHA256 != "" ||
+				repository.ResultSize != 0
+			if resultPresent && (!record.Sealing || !validOID(repository.Result) ||
+				(repository.Changed && (!validSHA256(repository.ResultSHA256) ||
+					repository.ResultSize <= 0)) ||
+				(!repository.Changed && (repository.Result != repository.Baseline ||
+					repository.ResultSHA256 != "" || repository.ResultSize != 0))) {
+				return state{}, fmt.Errorf("Git Draft repository result state is invalid")
+			}
+			lastName = repository.Name
+		}
+		return record, nil
+	}
+	return state{}, fmt.Errorf("Git Draft repository state is invalid at %s", path)
 }
 
 func (g GuestWorkspace) git(ctx context.Context, directory string, args ...string) (string, error) {
@@ -465,16 +321,6 @@ func describeFile(file *os.File, kind string) (guestcontrol.ArtifactTransfer, er
 		SHA256: "sha256:" + hex.EncodeToString(hasher.Sum(nil)),
 		Size:   size,
 	}, nil
-}
-
-func verifyFile(file *os.File, transfer guestcontrol.ArtifactTransfer) error {
-	got, err := describeFile(file, transfer.Kind)
-	if err != nil || got.Kind != transfer.Kind || got.SHA256 != transfer.SHA256 ||
-		got.Size != transfer.Size ||
-		transfer.Validate() != nil {
-		return fmt.Errorf("Git Draft result artifact integrity check failed")
-	}
-	return nil
 }
 
 func syncDir(path string) error {

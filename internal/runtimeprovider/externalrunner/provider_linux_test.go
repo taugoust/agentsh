@@ -122,23 +122,11 @@ func testProviderV2Request(t *testing.T, profile Profile) runtimeprovider.Reques
 	if err := os.Mkdir(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	descriptor := artifact.Descriptor{
-		SchemaVersion: artifact.SchemaVersion,
-		ArtifactID:    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-		SessionID:     sessionID,
-		Kind:          artifact.KindGitInputBundle,
-		MediaType:     artifact.MediaTypeGitBundle,
-		SHA256:        digest([]byte("input")),
-		Size:          5,
-		Complete:      true,
-		CreatedAt:     time.Now().UTC(),
-	}
-	return runtimeprovider.Request{
-		SessionID:     sessionID,
-		Provider:      ProviderName,
-		Profile:       profile.Name,
-		StateDir:      stateDir,
-		InputArtifact: &descriptor,
+	request := runtimeprovider.Request{
+		SessionID: sessionID,
+		Provider:  ProviderName,
+		Profile:   profile.Name,
+		StateDir:  stateDir,
 		Session: types.CreateSessionRequest{
 			ID:            sessionID,
 			Workspace:     t.TempDir(),
@@ -146,6 +134,8 @@ func testProviderV2Request(t *testing.T, profile Profile) runtimeprovider.Reques
 			Policy:        profile.Guest.Policy,
 		},
 	}
+	request.InputArtifact = testGitSourceArtifact(t, request, []string{request.Session.Workspace})
+	return request
 }
 
 func TestProviderPreflightAdmitsV2WithExactGitInputArtifact(t *testing.T) {
