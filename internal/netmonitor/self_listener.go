@@ -8,11 +8,16 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/agentsh/agentsh/internal/session"
 )
 
 // ErrSupervisorListenerTarget reports a proxy dial that would reach a TCP
@@ -41,13 +46,28 @@ var (
 	// exemptTestListeners holds listeners that tests run inside the test
 	// process as stand-ins for external upstreams.
 	exemptTestListeners = map[tcpListenEndpoint]int{}
+	// interfaceAddrs lists local interface addresses; tests replace it.
+	interfaceAddrs = net.InterfaceAddrs
+	// runningTests reports whether this is a test binary; tests replace it to
+	// check the production behavior of ExemptListenerForTesting.
+	runningTests = testing.Testing
+)
+
+// errExemptOutsideTests is the panic value of ExemptListenerForTesting when
+// it is called outside a test binary.
+var errExemptOutsideTests = errors.New(
+	"netmonitor.ExemptListenerForTesting called outside a test binary",
 )
 
 // ExemptListenerForTesting tells the proxy that a TCP listener opened by a
 // test stands in for an external upstream rather than a supervisor listener,
 // even though it lives in the same process. It returns a function that
-// removes the exemption. Production code must not call it.
+// removes the exemption. Outside a test binary it panics, so production code
+// cannot switch the supervisor listener guard off.
 func ExemptListenerForTesting(addr net.Addr) func() {
+	if !runningTests() {
+		panic(errExemptOutsideTests)
+	}
 	tcpAddr, ok := addr.(*net.TCPAddr)
 	if !ok {
 		return func() {}
@@ -98,8 +118,12 @@ func currentSupervisorListeners() ([]tcpListenEndpoint, error) {
 func checkSupervisorListenerTarget(target netip.AddrPort) error {
 	ip := target.Addr().Unmap().WithZone("")
 	local := ip.IsLoopback() || ip.IsUnspecified()
-	if !local && !isLocalInterfaceAddr(ip) {
-		return nil
+	if !local {
+		// If the interfaces cannot be listed, the destination may be local:
+		// fail closed and check it against the supervisor's listeners.
+		if isLocal, err := isLocalInterfaceAddr(ip); err == nil && !isLocal {
+			return nil
+		}
 	}
 	listeners, err := currentSupervisorListeners()
 	if err != nil {
@@ -125,10 +149,55 @@ func checkSupervisorListenerTarget(target netip.AddrPort) error {
 	return nil
 }
 
-func isLocalInterfaceAddr(ip netip.Addr) bool {
-	addrs, err := net.InterfaceAddrs()
+// refuseSupervisorListenerDialFor is the net.Dialer Control hook for proxy
+// upstream dials. It runs for every connection attempt with the exact
+// resolved address, so redirects, hostnames and every proxy code path go
+// through it. The session's own LLM proxy is the one supervisor listener a
+// sandboxed command may already reach directly, so reaching it through a
+// proxy grants nothing new and stays allowed.
+func refuseSupervisorListenerDialFor(
+	sess *session.Session,
+	network string,
+	address string,
+	_ syscall.RawConn,
+) error {
+	if !strings.HasPrefix(network, "tcp") {
+		return nil
+	}
+	target, err := netip.ParseAddrPort(address)
 	if err != nil {
-		return false
+		return fmt.Errorf("%w: unparseable dial address %q", ErrSupervisorListenerTarget, address)
+	}
+	if llm, ok := sessionLLMProxyEndpoint(sess); ok &&
+		target.Addr().Unmap() == llm.Addr().Unmap() && target.Port() == llm.Port() {
+		return nil
+	}
+	return checkSupervisorListenerTarget(target)
+}
+
+func sessionLLMProxyEndpoint(sess *session.Session) (netip.AddrPort, bool) {
+	if sess == nil {
+		return netip.AddrPort{}, false
+	}
+	raw := strings.TrimSpace(sess.LLMProxyURL())
+	if raw == "" {
+		return netip.AddrPort{}, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(u.Host)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return ap, true
+}
+
+func isLocalInterfaceAddr(ip netip.Addr) (bool, error) {
+	addrs, err := interfaceAddrs()
+	if err != nil {
+		return false, err
 	}
 	for _, a := range addrs {
 		prefix, perr := netip.ParsePrefix(a.String())
@@ -136,10 +205,10 @@ func isLocalInterfaceAddr(ip netip.Addr) bool {
 			continue
 		}
 		if prefix.Addr().Unmap().WithZone("") == ip {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // procSelfTCPListeners lists TCP sockets in LISTEN state whose file

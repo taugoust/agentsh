@@ -479,47 +479,17 @@ func (p *Proxy) dial(ctx context.Context, network string, address string) (net.C
 }
 
 // refuseSupervisorListenerDial is the net.Dialer Control hook for upstream
-// dials. It runs for every connection attempt with the exact resolved
-// address, so redirects, hostnames and every proxy code path go through it.
-// The session's own LLM proxy is the one supervisor listener a sandboxed
-// command may already reach directly, so reaching it through this proxy
-// grants nothing new and stays allowed.
+// dials; see refuseSupervisorListenerDialFor.
 func (p *Proxy) refuseSupervisorListenerDial(
 	network string,
 	address string,
-	_ syscall.RawConn,
+	c syscall.RawConn,
 ) error {
-	if !strings.HasPrefix(network, "tcp") {
-		return nil
+	var sess *session.Session
+	if p != nil {
+		sess = p.sess
 	}
-	target, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return fmt.Errorf("%w: unparseable dial address %q", ErrSupervisorListenerTarget, address)
-	}
-	if llm, ok := p.sessionLLMProxyEndpoint(); ok &&
-		target.Addr().Unmap() == llm.Addr().Unmap() && target.Port() == llm.Port() {
-		return nil
-	}
-	return checkSupervisorListenerTarget(target)
-}
-
-func (p *Proxy) sessionLLMProxyEndpoint() (netip.AddrPort, bool) {
-	if p == nil || p.sess == nil {
-		return netip.AddrPort{}, false
-	}
-	raw := strings.TrimSpace(p.sess.LLMProxyURL())
-	if raw == "" {
-		return netip.AddrPort{}, false
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(u.Host)
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return ap, true
+	return refuseSupervisorListenerDialFor(sess, network, address, c)
 }
 
 // refuseSupervisorListener reports a dial refused by the supervisor listener

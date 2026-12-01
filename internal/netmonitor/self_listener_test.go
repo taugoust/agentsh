@@ -54,7 +54,7 @@ func startLoopbackAllowingSessionProxy(
 		Version: 1,
 		NetworkRules: []policy.NetworkRule{{
 			Name:     "allow-localhost",
-			CIDRs:    []string{"127.0.0.0/8", "0.0.0.0/32"},
+			CIDRs:    []string{"127.0.0.0/8", "0.0.0.0/32", "::1/128"},
 			Decision: "allow",
 		}},
 	}, false, true)
