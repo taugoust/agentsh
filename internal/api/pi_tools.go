@@ -1416,7 +1416,7 @@ func (a *App) enforceFilePolicyPaths(
 		}
 		pending = append(pending, pathApproval{path: path, decision: dec})
 	}
-	pending = collapseTargetApprovals(pending, target)
+	pending, covered := collapseTargetApprovals(pending, target)
 	if len(pending) == 0 {
 		return http.StatusOK, nil
 	}
@@ -1424,6 +1424,18 @@ func (a *App) enforceFilePolicyPaths(
 		return http.StatusForbidden, errors.New(
 			"operation requires approval but approvals are not enabled",
 		)
+	}
+	// The target's approval covers the paths matching its rule, but a
+	// stored deny of one of them still refuses the request.
+	for _, approval := range covered {
+		scope, ok, _ := fileApprovalScopeOptions(operation, approval.path, approval.decision.Rule)
+		if !ok {
+			continue
+		}
+		if cached, ok := a.approvals.CheckScoped(ctx, s.ID, "", scope); ok && !cached.Approved {
+			readLeaseStoredDeny(ctx)
+			return http.StatusForbidden, errors.New("operation denied by scoped approval")
+		}
 	}
 	// Stored decisions answer first, for every path, so that a stored deny
 	// refuses the read and ends a presented lease.
@@ -1471,18 +1483,28 @@ func (a *App) enforceFilePolicyPaths(
 }
 
 // collapseTargetApprovals drops the approvals of paths that match the same
-// approve rule as target. They all name the file that is opened, so one
-// approval, scoped to the rule, the operation and target, covers them, and
-// a stored approval of target answers them all on later requests.
-func collapseTargetApprovals(pending []pathApproval, target string) []pathApproval {
+// approve rule as target, and returns them as covered. They all name the
+// file that is opened, so one approval, scoped to the rule, the operation
+// and target, covers them, and a stored approval of target answers them all
+// on later requests. Rules are told apart by identity, not by name.
+func collapseTargetApprovals(
+	pending []pathApproval,
+	target string,
+) (kept, covered []pathApproval) {
 	i := slices.IndexFunc(pending, func(p pathApproval) bool { return p.path == target })
 	if i < 0 {
-		return pending
+		return pending, nil
 	}
-	rule := pending[i].decision.Rule
-	return slices.DeleteFunc(pending, func(p pathApproval) bool {
-		return p.path != target && p.decision.Rule == rule
-	})
+	want := pending[i].decision
+	for _, p := range pending {
+		if p.path != target && p.decision.Rule == want.Rule &&
+			p.decision.FileRuleIndex == want.FileRuleIndex {
+			covered = append(covered, p)
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return kept, covered
 }
 
 // requestToolFileApproval asks for approval of one path.

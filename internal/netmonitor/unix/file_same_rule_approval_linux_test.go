@@ -38,6 +38,7 @@ func (p *cachingApprovalPolicy) CheckFile(
 		Rule:              dec.Rule,
 		Message:           dec.Message,
 		CacheOutcome:      FileApprovalCacheNotApplicable,
+		RuleIndex:         dec.FileRuleIndex,
 	}
 	if out.Decision != "approve" || out.EffectiveDecision != "approve" {
 		return out
@@ -157,4 +158,53 @@ func TestFileHandler_CoveredPathTakesTargetResult(t *testing.T) {
 	require.Equal(t, "deny", obligations[0].EffectiveDecision)
 	require.Empty(t, obligations[2].CoveredBy, "a different rule must not cover")
 	require.Equal(t, "approve", obligations[2].EffectiveDecision)
+}
+
+// Rule names need not be unique in a base policy. A path and its target
+// matching two rules of the same name are approved each.
+func TestFileHandler_SameNameDifferentRulesApproveEach(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	real := filepath.Join(base, "real")
+	require.NoError(t, os.MkdirAll(real, 0o700))
+	target := filepath.Join(real, "f")
+	require.NoError(t, os.WriteFile(target, []byte("x"), 0o600))
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(real, link))
+
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "duplicate-names",
+		FileRules: []policy.FileRule{
+			{
+				Name:       "approve-gated",
+				Paths:      []string{filepath.Join(real, "**")},
+				Operations: []string{"*"},
+				Decision:   "approve",
+			},
+			{
+				Name:       "approve-gated",
+				Paths:      []string{filepath.Join(link, "**")},
+				Operations: []string{"*"},
+				Decision:   "approve",
+			},
+		},
+	}, true, false)
+	require.NoError(t, err)
+	pol := &cachingApprovalPolicy{engine: engine, approved: map[string]bool{}}
+	visible := filepath.Join(link, "f")
+	call := SyscallArgs{
+		Nr: unix.SYS_OPENAT, Arg0: atFDCWD, Arg1: cstr(visible), Arg2: unix.O_RDONLY,
+	}
+	request, err := fileNotificationRequest(
+		os.Getpid(), unix.SYS_OPENAT, extractFileArgs(call), "s",
+	)
+	require.NoError(t, err)
+	result, _ := NewFileHandler(pol, nil, nil, true).Handle(context.Background(), request)
+	requireAllowed(t, result)
+	require.ElementsMatch(t, []string{
+		"approve-gated " + visible,
+		"approve-gated " + target,
+	}, pol.asked)
+	runtime.KeepAlive(pinnedPathnames)
 }

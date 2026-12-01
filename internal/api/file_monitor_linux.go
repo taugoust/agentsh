@@ -46,6 +46,7 @@ func (w *filePolicyEngineWrapper) CheckFile(
 		Decision:          string(dec.PolicyDecision),
 		EffectiveDecision: string(dec.EffectiveDecision),
 		Rule:              dec.Rule,
+		RuleIndex:         dec.FileRuleIndex,
 		Message:           dec.Message,
 		CacheOutcome:      unixmon.FileApprovalCacheNotApplicable,
 		ApprovalTimeout:   dec.ApprovalTimeout,

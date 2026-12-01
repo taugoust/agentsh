@@ -65,6 +65,10 @@ type FilePolicyDecision struct {
 	// ApprovalTimeout is the matched rule's approval timeout. Zero lets the
 	// approval manager apply its default.
 	ApprovalTimeout time.Duration
+
+	// RuleIndex identifies the matched rule when names are not unique, as
+	// policy.Decision.FileRuleIndex does. Zero means it is not known.
+	RuleIndex int
 }
 
 // FilePolicyAttribution identifies the independent path obligation represented
@@ -955,7 +959,8 @@ var coveredAttribution = map[FilePolicyAttribution]FilePolicyAttribution{
 // operation. The path's obligation is covered by the target's: only the
 // target is approved, scoped to the rule, the operation and the resolved
 // target, and the path takes the target's result. A cached approval of the
-// target therefore answers both on later accesses.
+// target therefore answers both on later accesses. Rules with the same name
+// but a different index are different rules.
 func coverSameRuleApprovals(obligations []FilePolicyObligation) {
 	for i := range obligations {
 		obligation := &obligations[i]
@@ -967,7 +972,8 @@ func coverSameRuleApprovals(obligations []FilePolicyObligation) {
 		for j, target := range obligations {
 			if target.Attribution != want || target.LoaderSafeOverride ||
 				!strings.EqualFold(target.Decision, "approve") ||
-				target.Rule != obligation.Rule || target.Operation != obligation.Operation {
+				target.Rule != obligation.Rule || target.RuleIndex != obligation.RuleIndex ||
+				target.Operation != obligation.Operation {
 				continue
 			}
 			obligation.CoveredBy = target.Attribution

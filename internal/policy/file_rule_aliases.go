@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -26,27 +27,83 @@ var linkMutatingOps = []string{
 	"link", "symlink", "mknod", "write",
 }
 
-// fileRuleAliasGlobs compiles the resolved-prefix aliases of a file rule's
-// patterns. They become extra patterns of the same rule, so a match through
-// an alias keeps the rule's name, order and approval scope. Aliases that
-// duplicate a pattern of the rule, or that do not compile, are left out.
+// fileRuleAlias is a compiled resolved-prefix alias of a rule pattern.
+type fileRuleAlias struct {
+	pattern, written string
+	glob             glob.Glob
+	// links are the symlinks followed to resolve the alias.
+	links []string
+}
+
+// addFileRuleAliases adds the resolved-prefix aliases of each file rule's
+// patterns as extra patterns of the same rule, so a match through an alias
+// keeps the rule's name, order and approval scope.
 //
-// It must run while e holds only the written patterns. A deny or approve
-// rule is aliased through any link. Any other rule widens access, so its
-// alias is left out when the written policy lets the session replace one of
-// the links or a directory above one: the agent could otherwise point the
-// rule at a directory of its choice and have the next engine build allow it.
-func (e *Engine) fileRuleAliasGlobs(r FileRule) []glob.Glob {
-	restrictive := false
-	switch types.Decision(strings.ToLower(r.Decision)) {
-	case types.DecisionDeny, types.DecisionApprove:
-		restrictive = true
+// A rule that denies, or requires an enforced approval, only narrows access
+// and is aliased through any link. Any other rule widens access, so its
+// alias is left out when the session may replace one of its links or a
+// directory above one: the agent could otherwise point the rule at a
+// directory of its choice and have the next engine build allow it. The
+// links are checked against the written patterns plus every alias, since
+// any alias kept may make a link writable at runtime and every alias that
+// is dropped only removes access.
+func (e *Engine) addFileRuleAliases() {
+	aliases := make([][]fileRuleAlias, len(e.compiledFileRules))
+	all := make([]compiledFileRule, len(e.compiledFileRules))
+	for i, cr := range e.compiledFileRules {
+		aliases[i] = e.fileRuleAliases(cr.rule)
+		all[i] = cr
+		all[i].globs = slices.Clone(cr.globs)
+		for _, a := range aliases[i] {
+			all[i].globs = append(all[i].globs, a.glob)
+		}
 	}
+	widest := &Engine{
+		enforceApprovals:  e.enforceApprovals,
+		enforceRedirects:  e.enforceRedirects,
+		compiledFileRules: all,
+		messageTemplates:  e.messageTemplates,
+	}
+	for i := range e.compiledFileRules {
+		r := e.compiledFileRules[i].rule
+		restrictive := e.restrictsFileAccess(r.Decision)
+		for _, a := range aliases[i] {
+			if !restrictive {
+				if w, ok := widest.sessionWritableLink(a.links); ok {
+					slog.Warn("policy: file rule alias skipped, a link in its prefix "+
+						"is writable by the session",
+						"rule", r.Name, "pattern", a.written, "alias", a.pattern,
+						"path", w.path, "operation", w.op, "allowed_by", w.rule)
+					continue
+				}
+			}
+			e.compiledFileRules[i].globs = append(e.compiledFileRules[i].globs, a.glob)
+		}
+	}
+}
+
+// restrictsFileAccess reports whether a file rule decision only narrows
+// access: a deny, or an approve while approvals are enforced.
+func (e *Engine) restrictsFileAccess(decision string) bool {
+	switch types.Decision(strings.ToLower(decision)) {
+	case types.DecisionDeny:
+		return true
+	case types.DecisionApprove:
+		return e.enforceApprovals
+	}
+	return false
+}
+
+// fileRuleAliases compiles the resolved-prefix aliases of a file rule's
+// patterns. Aliases that duplicate a pattern of the rule, or that do not
+// compile, are left out. Failures are logged for restrictive rules only.
+func (e *Engine) fileRuleAliases(r FileRule) []fileRuleAlias {
+	restrictive := e.restrictsFileAccess(r.Decision)
 	seen := make(map[string]bool, len(r.Paths))
 	for _, pat := range r.Paths {
 		seen[pat] = true
 	}
-	var globs []glob.Glob
+	var aliases []fileRuleAlias
 	for _, pat := range r.Paths {
 		alias, ok, err := fileRulePatternAlias(pat)
 		if err != nil && restrictive {
@@ -55,15 +112,6 @@ func (e *Engine) fileRuleAliasGlobs(r FileRule) []glob.Glob {
 		}
 		if !ok || seen[alias.pattern] {
 			continue
-		}
-		if !restrictive {
-			if w, ok := e.sessionWritableLink(alias.links); ok {
-				slog.Warn("policy: file rule alias skipped, a link in its prefix "+
-					"is writable by the session",
-					"rule", r.Name, "pattern", pat, "alias", alias.pattern,
-					"path", w.path, "operation", w.op, "allowed_by", w.rule)
-				continue
-			}
 		}
 		seen[alias.pattern] = true
 		g, err := glob.Compile(alias.pattern, '/')
@@ -75,9 +123,11 @@ func (e *Engine) fileRuleAliasGlobs(r FileRule) []glob.Glob {
 			}
 			continue
 		}
-		globs = append(globs, g)
+		aliases = append(aliases, fileRuleAlias{
+			pattern: alias.pattern, written: pat, glob: g, links: alias.links,
+		})
 	}
-	return globs
+	return aliases
 }
 
 // writableLink names a path the session may change and the rule that lets it.
@@ -86,8 +136,16 @@ type writableLink struct {
 }
 
 // sessionWritableLink reports the first of the links, or a directory above
-// one, on which e allows an operation in linkMutatingOps. Only deny and
-// approve count as protected.
+// one, on which e allows an operation in linkMutatingOps. Only an effective
+// deny or approve counts as protected, so an approve does not while
+// approvals are not enforced.
+//
+// Only real names are checked. A FUSE workspace mount does not add other
+// names: the session engine is built before the mount, so PROJECT_ROOT is
+// the real workspace, and the FUSE layer resolves each virtual path to its
+// real name before it checks policy (fsmonitor/fuse.go checkWithExist). If
+// FUSE starts checking mount or virtual names, this guard must check them
+// too.
 func (e *Engine) sessionWritableLink(links []string) (writableLink, bool) {
 	seen := make(map[string]bool)
 	for _, link := range links {
@@ -95,7 +153,7 @@ func (e *Engine) sessionWritableLink(links []string) (writableLink, bool) {
 			seen[p] = true
 			for _, op := range linkMutatingOps {
 				dec := e.CheckFile(p, op)
-				switch dec.PolicyDecision {
+				switch dec.EffectiveDecision {
 				case types.DecisionDeny, types.DecisionApprove:
 					continue
 				}

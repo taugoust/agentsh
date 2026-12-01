@@ -216,3 +216,92 @@ func TestPiToolFileSymlink_SameRulePathAndTargetApproveOnce(t *testing.T) {
 		}
 	}
 }
+
+// A stored deny of the requested path refuses the read even though the
+// target's approval covers the path.
+func TestPiToolFileSymlink_StoredDenyOfCoveredPathRefuses(t *testing.T) {
+	h := newSymlinkedHome(t)
+	visible := filepath.Join(h.home, "gated", "f")
+	scope, ok, _ := fileApprovalScopeOptions("read", visible, "approve-gated")
+	if !ok {
+		t.Fatal("no approval scope for the requested path")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !h.app.approvals.SetScoped(ctx, h.sess.ID, "", scope, false, "no", "approve-gated") {
+		t.Fatal("store deny failed")
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- h.post("read_file", map[string]any{"path": visible}) }()
+	select {
+	case rr := <-done:
+		wantToolStatus(t, rr, http.StatusForbidden, "gated content")
+	case req := <-pendingToolFileApproval(ctx, h.app.approvals, h.sess.ID):
+		t.Fatalf("read asked %q for %q despite the stored deny", req.Rule, req.Target)
+	}
+}
+
+// Rules are told apart by identity: a path and its target matching two
+// rules that share a name are each approved.
+func TestPiToolFileSymlink_SameNameDifferentRulesApproveEach(t *testing.T) {
+	h := newSymlinkedHome(t)
+	visible := filepath.Join(h.home, "gated", "f")
+	target := filepath.Join(h.realHome, "gated", "f")
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "duplicate-names",
+		FileRules: []policy.FileRule{
+			{
+				Name:       "approve-gated",
+				Paths:      []string{filepath.Join(h.realHome, "gated", "**")},
+				Operations: []string{"read"},
+				Decision:   string(types.DecisionApprove),
+			},
+			{
+				Name:       "approve-gated",
+				Paths:      []string{filepath.Join(h.home, "gated", "**")},
+				Operations: []string{"read"},
+				Decision:   string(types.DecisionApprove),
+			},
+		},
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.sess.SetPolicyEngine(engine)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- h.post("read_file", map[string]any{"path": visible}) }()
+	asked := map[string]bool{}
+	for len(asked) < 2 {
+		select {
+		case rr := <-done:
+			t.Fatalf("read finished after approvals for %v: %d %s",
+				asked, rr.Code, rr.Body.String())
+		case <-ctx.Done():
+			t.Fatalf("no approval after %v", asked)
+		case <-time.After(10 * time.Millisecond):
+		}
+		for _, req := range h.app.approvals.ListPendingForSession(h.sess.ID) {
+			if asked[req.Target] {
+				continue
+			}
+			asked[req.Target] = true
+			if !h.app.approvals.ResolveForSession(h.sess.ID, req.ID, true, "ok") {
+				t.Fatal("resolve approval failed")
+			}
+		}
+	}
+	if !asked[visible] || !asked[target] {
+		t.Fatalf("approvals for %v, want %q and %q", asked, visible, target)
+	}
+	select {
+	case rr := <-done:
+		wantToolStatus(t, rr, http.StatusOK, "")
+	case <-ctx.Done():
+		t.Fatal("read did not finish after approvals")
+	}
+}
