@@ -494,9 +494,11 @@ func TestDefaultWrapCgroupSetup_Unavailable_Required_HardFails(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error under ebpf.required=true, got nil")
 	}
+	// Strict wrap setup passes the network readiness gate first; without a
+	// proven session it fails closed there, before cgroup setup is tried.
 	var unavailErr *limits.CgroupUnavailableError
-	if !errors.As(err, &unavailErr) {
-		t.Errorf("error type: got %T, want *CgroupUnavailableError", err)
+	if !errors.As(err, &unavailErr) && !errors.Is(err, errNetworkNotReadyForCommand) {
+		t.Errorf("error type: got %T, want a cgroup or readiness hard failure", err)
 	}
 }
 
