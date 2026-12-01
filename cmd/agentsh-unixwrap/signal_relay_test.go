@@ -24,8 +24,18 @@ const (
 // signalRelayScript traps $TRAPSIG, counts every delivery and records the
 // count until the test creates the stop file. With EXIT_ON_TRAP it exits on
 // the first delivery; with SELF_KILL it signals its own process group once
-// the test creates the fire file.
+// the test creates the fire file. With LEAVE_MEMBER it exits at once and
+// leaves a counting member in the wrapper's group.
 const signalRelayScript = `n=0
+if [ -n "$LEAVE_MEMBER" ]; then
+  (
+    trap 'n=$((n+1)); echo "$n" > "$DIR/count"' "$TRAPSIG"
+    : > "$DIR/ready"
+    while [ ! -e "$DIR/stop" ]; do sleep 0.02; done
+  ) &
+  while [ ! -e "$DIR/ready" ]; do sleep 0.01; done
+  exit 0
+fi
 if [ -n "$EXIT_ON_TRAP" ]; then
   trap 'echo 1 > "$DIR/count"; exit 0' "$TRAPSIG"
 else
@@ -55,7 +65,9 @@ type signalRelayOptions struct {
 	selfKill   bool
 	exitOnTrap bool
 	delayStart bool
-	terminal   *os.File
+	// leaveMember makes the command exit and leave a member in the group.
+	leaveMember bool
+	terminal    *os.File
 }
 
 // startSignalRelayWrapper re-executes the test binary as a wrapper that, like
@@ -90,6 +102,9 @@ func startSignalRelayWrapper(t *testing.T, opts signalRelayOptions) *signalRelay
 	}
 	if opts.delayStart {
 		cmd.Env = append(cmd.Env, "DELAY_START=1")
+	}
+	if opts.leaveMember {
+		cmd.Env = append(cmd.Env, "LEAVE_MEMBER=1")
 	}
 	output := &strings.Builder{}
 	cmd.Stdout, cmd.Stderr = output, output
@@ -261,6 +276,18 @@ func TestSignalRelay_HelperProcess(t *testing.T) {
 	if err != nil {
 		os.Exit(2)
 	}
+	if os.Getenv("LEAVE_MEMBER") != "" {
+		// Stay alive with relaying stopped, like a wrapper about to report
+		// its command's status.
+		dir := os.Getenv("DIR")
+		_ = os.WriteFile(filepath.Join(dir, "relay-stopped"), nil, 0o600)
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "stop")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	os.Exit(processExitCode(state))
 }
 
@@ -286,6 +313,20 @@ func TestSignalRelay_DirectSignalReachesCommandOnce(t *testing.T) {
 				t.Fatalf("SIGINT deliveries = %s, want 1", got)
 			}
 		})
+	}
+}
+
+// After the command has exited and relaying to it stopped, a signal sent to
+// the wrapper alone still reaches the member the command left in the
+// wrapper's group, once.
+func TestSignalRelay_SignalAfterCommandExitReachesGroupOnce(t *testing.T) {
+	run := startSignalRelayWrapper(t, signalRelayOptions{signal: "TERM", leaveMember: true})
+	run.waitFile("relay-stopped")
+	if err := syscall.Kill(run.cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if got := run.finish(); got != "1" {
+		t.Fatalf("SIGTERM deliveries = %s, want 1", got)
 	}
 }
 

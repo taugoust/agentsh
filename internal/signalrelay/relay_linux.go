@@ -27,6 +27,9 @@
 //     to the session leader only, is relayed to the wrapper's process group
 //     with kill(0); the wrapper's own copy is then discarded by the sender
 //     rule. A wrapper that does not lead its group relays to the child alone.
+//   - Once the command has exited or SetChild stopped relaying, the same rules
+//     pass a signal on to the members the command left in the wrapper's
+//     group, if the wrapper leads it.
 //
 // A signal sent to the wrapper's whole group from outside it (for example
 // kill(-pgid) by a user) is indistinguishable from one sent to the wrapper
@@ -73,6 +76,25 @@ static int agentsh_relay_user_code(int code) {
 	return code == SI_USER || code == SI_QUEUE || code == SI_TKILL;
 }
 
+// agentsh_relay_group_has_it reports whether sig already reached the wrapper's
+// whole group: a terminal signal, or one sent by a member of the group.
+static int agentsh_relay_group_has_it(int sig, const siginfo_t *info, pid_t self_group) {
+	if (info->si_code == SI_KERNEL && agentsh_relay_terminal_signal(sig)) {
+		return 1;
+	}
+	return agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
+	       getpgid(info->si_pid) == self_group;
+}
+
+// agentsh_relay_to_group passes sig on to the members left in the wrapper's
+// group once its command is gone.
+static void agentsh_relay_to_group(int sig, const siginfo_t *info, pid_t self,
+                                   pid_t self_group) {
+	if (self_group == self && !agentsh_relay_group_has_it(sig, info, self_group)) {
+		(void)kill(0, sig);
+	}
+}
+
 // agentsh_relay_deliver relays sig to the command: to the child's group if it
 // left the wrapper's group, else to the wrapper's group when the wrapper leads
 // it (its own copy is then dropped by the sender rule), else to the child.
@@ -101,7 +123,11 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	pid_t child_group;
 
 	// A forked child keeps this handler until it execs; it never relays.
-	if (info == NULL || self != agentsh_relay_self || child < 0) {
+	if (info == NULL || self != agentsh_relay_self) {
+		goto out;
+	}
+	if (child < 0) {
+		agentsh_relay_to_group(sig, info, self, self_group);
 		goto out;
 	}
 	if (child == 0) {
@@ -123,17 +149,13 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	}
 	child_group = getpgid(child);
 	if (child_group <= 0) {
+		// The child has been reaped.
+		agentsh_relay_to_group(sig, info, self, self_group);
 		goto out;
 	}
-	if (child_group == self_group) {
-		// The child shares the group: drop what the group already received.
-		if (info->si_code == SI_KERNEL && agentsh_relay_terminal_signal(sig)) {
-			goto out;
-		}
-		if (agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
-		    getpgid(info->si_pid) == self_group) {
-			goto out;
-		}
+	// A child that shares the group already received what the group did.
+	if (child_group == self_group && agentsh_relay_group_has_it(sig, info, self_group)) {
+		goto out;
 	}
 	agentsh_relay_deliver(child, sig);
 out:
@@ -196,7 +218,8 @@ func Install() error {
 }
 
 // SetChild names the wrapper's direct child as the relay target and delivers
-// any signal kept since Install. Zero or a negative pid stops relaying.
+// any signal kept since Install. Zero or a negative pid stops relaying to the
+// child. Signals are then passed on to what is left in the wrapper's group.
 func SetChild(pid int) {
 	C.agentsh_relay_set_child(C.pid_t(pid))
 }
