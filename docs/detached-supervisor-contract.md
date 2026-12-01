@@ -584,6 +584,33 @@ Clients that legitimately run in a nested pid namespace, such as an agentsh CLI 
 
 These layers cover AgentSH's own sockets. They do not cover forwarders outside AgentSH that reach a supervisor socket, such as an `ssh -L` tunnel socket in `/tmp`. Such a socket must live under the agentsh state root, where the jail hides it, or the forwarder must refuse jailed peers itself. A TCP listener for the API is a separate boundary (agentsh#66).
 
+### Private /tmp and /run/user in strict jails
+
+The user's other sockets are not AgentSH's to guard, but a jailed command must not reach them either: the systemd user manager and the user bus (`systemd-run --user` runs anything outside the jail), tmux servers and ssh ControlMaster sockets. A strict jail therefore replaces the shared directories they live in (agentsh#83):
+
+- `/tmp` and `/var/tmp` are the session's runtime temporary directory, the same directory as `TMPDIR` and `AGENT_TMP` (`<workspaces>/<session>/tmp` under the session state, hidden from other sessions with the state root). Both names show the same directory. Files persist from one command to the next for the session's lifetime. A session without a runtime temporary directory gets an empty tmpfs per command instead.
+- `/run/user` is an empty read-only tmpfs. `/run/user/<uid>`, and the supervisor's `XDG_RUNTIME_DIR` when it lies elsewhere, is an empty writable tmpfs of 16 MiB that lasts for one command.
+- Bound back at their own paths: every socket below a replaced directory that the session policy lets a command connect to (exact `unix_socket_rules` paths and globs expanded at launch, owned by the user, not a symlink, not denied by an earlier rule or the session Nix daemon guard, at most 64), the directories and files that an allowing `file_rules` pattern names below a replaced directory (the part before its first glob, so `${PI_CODING_AGENT_DIR}/skills/**` brings back the skills directory but `/tmp/**` brings back nothing), and the session's workspace, homes and runtime directories when they lie below one. Mountpoints for sockets and files in `/tmp` are created as empty files in the session temporary directory and stay there.
+
+The AgentSH file tools (`read_file`, `write_file`, `edit_file`) resolve a `/tmp` or `/var/tmp` path outside the workspace into the session temporary directory when the strict jail is on, so they see the files the session's commands see. The policy judges the path as `/tmp/...`, and a symlink out of the session temporary directory is refused. The command's working directory is not mapped: a command started in a directory below `/tmp` fails closed when the jail re-enters it.
+
+What Pi and its wrappers keep in these directories, and how it stays working:
+
+| Path | Written by | Read by | In a strict jail |
+| --- | --- | --- | --- |
+| `$XDG_RUNTIME_DIR/agentsh-pi-supervised.*` (`PI_CODING_AGENT_DIR`: settings, auth, retarget request) | pi-supervised wrapper | host Pi, supervisor | hidden |
+| `.../agentsh-pi-supervised.*/skills`, `.../ssh-config` (`SSH_CONFIG_FILE`) | pi-supervised wrapper | jailed commands (skill scripts, supervised ssh/git) | bound back, named by the nix-config file policy |
+| `$XDG_RUNTIME_DIR/agentsh-pi-lifecycle.*` | pi-supervised, pi-auto | wrappers on the host | hidden |
+| `$XDG_RUNTIME_DIR/pi-bg-<uid>-<key>/tmux.sock` (background_job tmux) and the job logs under the agent dir | host Pi background_job | host Pi | hidden, Pi runs them on the host and the command runs through `exec_bash` |
+| logs a job or watch follows, adopted logs | jailed commands | host Pi through `read_file` byte ranges | `/tmp/...` resolves into the session temporary directory |
+| adopted tmux panes | user's tmux | host Pi after approval | hidden, Pi reads panes on the host |
+| `/tmp/agentsh-approval-ui-*/approval-ui.sock` | supervisor | wrapped agents | bound back when the policy allows it, the variable is still scrubbed |
+| `SSH_AUTH_SOCK` (for example `/tmp/ssh-agent.<user>` or a forwarded `/tmp/ssh-*/agent.*`) | ssh-agent | jailed ssh/git | bound back by the `${SSH_AUTH_SOCK}` socket rule |
+| `/tmp/agentsh-nethelper-<user>.*/master.sock` (ssh ControlMaster) | remote helper wrapper | wrapper on the host | hidden |
+| `/nix/var/nix/agentsh/<uid>/<key>/socket` (session Nix daemon) | nethelper | jailed nix | not below a replaced directory, unchanged |
+| `$TMPDIR` files of Pi tools (`pi-fetch-*`, `pi-guidance-*`, `pi-subagent-*`, `pi-slow-mode-*`) | host Pi | host Pi | not shared with jailed commands, unchanged |
+| files Pi writes with `write_file` to `/tmp/...` | host Pi through the supervisor | jailed commands | written into the session temporary directory |
+
 ## Known unsupported / partial features
 
 Unsupported or partial by design in the current detached supervisor:

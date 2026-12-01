@@ -87,5 +87,8 @@ pkgs.lib.mergeAttrsList [
     jail-supervisor-socket-isolation = onLinux "agentsh-jail-supervisor-socket-isolation" (
       import ./jail-supervisor-socket-isolation.nix { inherit pkgs self; }
     );
+    jail-private-tmp = onLinux "agentsh-jail-private-tmp" (
+      import ./jail-private-tmp.nix { inherit pkgs self; }
+    );
   }
 ]

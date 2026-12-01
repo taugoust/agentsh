@@ -650,6 +650,11 @@ func (a *App) wrapInitCore(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
+		seccompCfg.CommandJail.PrivateDirectories = a.commandJailPrivateDirectories(
+			seccompCfg.CommandJail,
+			s,
+			a.detachedCommandJailStateDir(),
+		)
 	}
 
 	// Ensure the parent directory of the about-to-be-execed command is

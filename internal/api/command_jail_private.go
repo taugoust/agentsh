@@ -1,0 +1,491 @@
+package api
+
+import (
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/pkg/types"
+)
+
+const (
+	// maxCommandJailSockets bounds the sockets bound back into one jail.
+	maxCommandJailSockets = 64
+	// maxCommandJailSocketScan bounds the directory entries read while
+	// expanding socket globs for one command.
+	maxCommandJailSocketScan = 4096
+	// maxCommandJailSocketDepth bounds how deep a "**" glob is expanded.
+	maxCommandJailSocketDepth = 8
+)
+
+// Tests replace these.
+var (
+	// commandJailTmpDirs are the shared temporary directories a strict jail
+	// replaces with the session's temporary directory.
+	commandJailTmpDirs = []string{
+		filepath.Join(string(filepath.Separator), "tmp"),
+		filepath.Join(string(filepath.Separator), "var", "tmp"),
+	}
+	// commandJailRunUserDir holds every user's XDG_RUNTIME_DIR, with the
+	// systemd user manager, the user bus and other per-user sockets.
+	commandJailRunUserDir = filepath.Join(string(filepath.Separator), "run", "user")
+	// commandJailRuntimeDirEnv reads the supervisor's XDG_RUNTIME_DIR.
+	commandJailRuntimeDirEnv = func() string { return os.Getenv("XDG_RUNTIME_DIR") }
+)
+
+// existingJailDirectory returns path with symlinks resolved when it names a
+// directory, and "" otherwise.
+func existingJailDirectory(path string) string {
+	resolved := resolveJailPath(path)
+	info, err := os.Lstat(resolved)
+	if err != nil || !info.IsDir() || resolved == string(filepath.Separator) {
+		return ""
+	}
+	return resolved
+}
+
+// sessionPrivateTmp returns the directory a strict jail binds at /tmp and
+// /var/tmp for this session, and the directories it is bound at. The source
+// is the session's runtime temporary directory, which is also its TMPDIR.
+// It is "" when the session has none, and then each jail gets an empty
+// tmpfs instead.
+func sessionPrivateTmp(s *session.Session) (string, []string) {
+	var targets []string
+	for _, dir := range commandJailTmpDirs {
+		if target := existingJailDirectory(dir); target != "" {
+			targets = append(targets, target)
+		}
+	}
+	targets = cleanUniqueAbsolutePaths(targets)
+	if s == nil {
+		return "", targets
+	}
+	tmp := strings.TrimSpace(s.RuntimeTmpPath())
+	if tmp == "" || !filepath.IsAbs(tmp) {
+		return "", targets
+	}
+	return existingJailDirectory(tmp), targets
+}
+
+// commandJailPrivateDirectories gives a strict jail its own /tmp, /var/tmp
+// and /run/user. /tmp and /var/tmp are the session's temporary directory, so
+// files persist from one command to the next and the agentsh file tools see
+// them (see privateTmpToolPath). /run/user is an empty read-only tmpfs and
+// the jail's own XDG_RUNTIME_DIR an empty writable one, so the systemd user
+// manager, the user bus, tmux servers and ssh control sockets are gone, not
+// merely denied by the racy unix socket policy. The sockets the session
+// policy lets a command connect to are bound back at their paths, and so
+// are the paths its file rules name for reading and this session's
+// directories that lie below a replaced directory.
+func (a *App) commandJailPrivateDirectories(
+	jail *commandJailConfig,
+	s *session.Session,
+	detachedStateDir string,
+) []commandJailPrivateDirectory {
+	if jail == nil {
+		return nil
+	}
+	source, tmpTargets := sessionPrivateTmp(s)
+	var dirs []commandJailPrivateDirectory
+	for _, target := range tmpTargets {
+		dirs = append(dirs, commandJailPrivateDirectory{
+			Path:     target,
+			Source:   source,
+			Writable: source == "",
+		})
+	}
+	if runUser := existingJailDirectory(commandJailRunUserDir); runUser != "" {
+		dirs = append(dirs, commandJailPrivateDirectory{Path: runUser})
+		own := existingJailDirectory(filepath.Join(runUser, strconv.Itoa(os.Getuid())))
+		if own != "" && pathWithinRoot(own, runUser) {
+			dirs = append(dirs, commandJailPrivateDirectory{Path: own, Writable: true})
+		}
+	}
+	if runtimeDir := strings.TrimSpace(commandJailRuntimeDirEnv()); filepath.IsAbs(runtimeDir) {
+		if dir := existingJailDirectory(runtimeDir); dir != "" && !privateDirCovers(dirs, dir) {
+			if info, err := os.Lstat(dir); err == nil && helperPathOwnedByCurrentUser(info) {
+				dirs = append(dirs, commandJailPrivateDirectory{Path: dir, Writable: true})
+			}
+		}
+	}
+
+	var cfgPreserve []string
+	if a != nil && a.cfg != nil {
+		cfgPreserve = commandJailStatePreserve(
+			a.cfg, s, strings.TrimSpace(detachedStateDir) != "")
+	}
+	// A private directory cannot replace a directory the session works in,
+	// or one inside it. A directory the session works in below a private
+	// directory is bound back instead.
+	kept := dirs[:0]
+	for _, dir := range dirs {
+		conflict := false
+		for _, preserved := range cfgPreserve {
+			if dir.Path == preserved || pathWithinRoot(dir.Path, preserved) {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			kept = append(kept, dir)
+		}
+	}
+	dirs = kept
+	if len(dirs) == 0 {
+		return nil
+	}
+	targets := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		targets = append(targets, dir.Path)
+	}
+
+	preserve := append([]string(nil), cfgPreserve...)
+	if source != "" {
+		preserve = append(preserve, source)
+	}
+	var engine *policy.Engine
+	if a != nil {
+		engine = a.policyEngineFor(s)
+	}
+	allowed := append(
+		commandJailAllowedSockets(engine, targets),
+		commandJailAllowedFiles(engine, targets)...,
+	)
+	allowed = filterPathsOutsideHiddenTrees(allowed, jail.HideDirectoryTrees)
+	preserve = append(preserve, filterPathsOutsideHiddenPaths(allowed, jail)...)
+
+	for _, path := range cleanUniqueAbsolutePaths(preserve) {
+		if privateDirCoversExactly(dirs, path) {
+			// Binding the real directory back would undo its replacement.
+			continue
+		}
+		owner := -1
+		for index, target := range targets {
+			if !pathWithinRoot(path, target) {
+				continue
+			}
+			if owner < 0 || len(target) > len(targets[owner]) {
+				owner = index
+			}
+		}
+		if owner >= 0 {
+			dirs[owner].Preserve = append(dirs[owner].Preserve, path)
+		}
+	}
+	for index := range dirs {
+		sort.Strings(dirs[index].Preserve)
+	}
+	return dirs
+}
+
+func privateDirCoversExactly(dirs []commandJailPrivateDirectory, path string) bool {
+	for _, dir := range dirs {
+		if path == dir.Path {
+			return true
+		}
+	}
+	return false
+}
+
+func privateDirCovers(dirs []commandJailPrivateDirectory, path string) bool {
+	for _, dir := range dirs {
+		if path == dir.Path || pathWithinRoot(path, dir.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterPathsOutsideHiddenPaths drops paths the jail hides with a directory
+// or file mask. Binding one back would undo the mask.
+func filterPathsOutsideHiddenPaths(paths []string, jail *commandJailConfig) []string {
+	var out []string
+	for _, path := range paths {
+		hidden := false
+		for _, dir := range jail.HideDirectories {
+			if path == dir || pathWithinRoot(path, dir) {
+				hidden = true
+				break
+			}
+		}
+		for _, file := range jail.HidePaths {
+			if path == file {
+				hidden = true
+			}
+		}
+		if !hidden {
+			out = append(out, path)
+		}
+	}
+	return out
+}
+
+// commandJailAllowedSockets returns the sockets below roots that the policy
+// lets a command connect to. Exact rule paths are taken as they are and
+// globs are expanded below the roots. Each socket must belong to this user,
+// must not be reached through a symlink, and the policy, including the
+// session Nix daemon guard, must not deny connecting to it.
+func commandJailAllowedSockets(engine *policy.Engine, roots []string) []string {
+	if engine == nil || len(roots) == 0 {
+		return nil
+	}
+	candidates := map[string]struct{}{}
+	budget := maxCommandJailSocketScan
+	for _, pattern := range engine.UnixSocketConnectPatterns() {
+		prefix, rest, ok := globStaticPrefix(pattern)
+		if !ok {
+			continue
+		}
+		if len(rest) == 0 {
+			candidates[prefix] = struct{}{}
+			continue
+		}
+		for _, root := range roots {
+			switch {
+			case prefix == root || pathWithinRoot(prefix, root):
+				expandSocketGlob(prefix, rest, candidates, &budget)
+			case pathWithinRoot(root, prefix):
+				// Walk only below the root, matching the components the
+				// root already consumed against the pattern.
+				rel := strings.Split(strings.TrimPrefix(root, prefix+"/"), "/")
+				remaining, ok := consumeGlobParts(rest, rel)
+				if ok {
+					expandSocketGlob(root, remaining, candidates, &budget)
+				}
+			}
+		}
+	}
+	var sockets []string
+	for path := range candidates {
+		covered := false
+		for _, root := range roots {
+			if pathWithinRoot(path, root) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSocket == 0 || !helperPathOwnedByCurrentUser(info) {
+			continue
+		}
+		if resolveJailPath(path) != path {
+			continue
+		}
+		decision := engine.CheckUnixSocketTarget(path, info, nil, "connect")
+		if decision.EffectiveDecision == types.DecisionDeny {
+			continue
+		}
+		sockets = append(sockets, path)
+	}
+	sort.Strings(sockets)
+	if len(sockets) > maxCommandJailSockets {
+		sockets = sockets[:maxCommandJailSockets]
+	}
+	return sockets
+}
+
+// globStaticPrefix splits an absolute policy glob into its leading path
+// without glob syntax and the remaining components.
+func globStaticPrefix(pattern string) (string, []string, bool) {
+	pattern = strings.TrimSpace(pattern)
+	if !filepath.IsAbs(pattern) {
+		return "", nil, false
+	}
+	var parts []string
+	for _, part := range strings.Split(pattern, "/") {
+		if part != "" && part != "." {
+			parts = append(parts, part)
+		}
+	}
+	static := 0
+	for static < len(parts) && !strings.ContainsAny(parts[static], "*?[{\\") {
+		if parts[static] == ".." {
+			return "", nil, false
+		}
+		static++
+	}
+	prefix := filepath.Join(append([]string{string(filepath.Separator)}, parts[:static]...)...)
+	return prefix, parts[static:], true
+}
+
+// commandJailAllowedFiles returns the directories and files below roots
+// that the file policy names for reading, such as a skills directory or an
+// ssh config in XDG_RUNTIME_DIR. Each one is the part of an allowing rule's
+// pattern before its first glob, strictly below a root. A pattern over a
+// whole root, such as /tmp/**, brings back nothing. The jail's own file
+// enforcement still judges every access below a bound path.
+func commandJailAllowedFiles(engine *policy.Engine, roots []string) []string {
+	if engine == nil || len(roots) == 0 {
+		return nil
+	}
+	var paths []string
+	for _, pattern := range engine.FileReadPatterns() {
+		prefix, _, ok := globStaticPrefix(pattern)
+		if !ok {
+			continue
+		}
+		below, onRoot := false, false
+		for _, root := range roots {
+			if prefix == root {
+				onRoot = true
+			}
+			if pathWithinRoot(prefix, root) {
+				below = true
+			}
+		}
+		if !below || onRoot {
+			continue
+		}
+		info, err := os.Lstat(prefix)
+		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
+			continue
+		}
+		if resolveJailPath(prefix) != prefix {
+			continue
+		}
+		paths = append(paths, prefix)
+	}
+	paths = cleanUniqueAbsolutePaths(paths)
+	sort.Strings(paths)
+	if len(paths) > maxCommandJailSockets {
+		paths = paths[:maxCommandJailSockets]
+	}
+	return paths
+}
+
+// consumeGlobParts matches the leading pattern components against names
+// that are already fixed and returns the rest of the pattern. A "**"
+// component stays in the pattern because it may match more names below.
+func consumeGlobParts(pattern, names []string) ([]string, bool) {
+	for _, name := range names {
+		if len(pattern) == 0 {
+			return nil, false
+		}
+		if pattern[0] == "**" {
+			return pattern, true
+		}
+		if !globComponentMayMatch(pattern[0], name) {
+			return nil, false
+		}
+		pattern = pattern[1:]
+	}
+	return pattern, true
+}
+
+// globComponentMayMatch prunes the expansion. It may say yes to a name the
+// policy glob would not match, never the other way round. The policy check
+// on every candidate decides.
+func globComponentMayMatch(component, name string) bool {
+	if strings.Contains(component, "**") || strings.ContainsAny(component, "[{\\") {
+		return true
+	}
+	matched, err := filepath.Match(component, name)
+	return err != nil || matched
+}
+
+func expandSocketGlob(dir string, pattern []string, out map[string]struct{}, budget *int) {
+	expandSocketGlobDepth(dir, pattern, out, budget, 0)
+}
+
+func expandSocketGlobDepth(
+	dir string,
+	pattern []string,
+	out map[string]struct{},
+	budget *int,
+	depth int,
+) {
+	if len(pattern) == 0 || depth >= maxCommandJailSocketDepth || *budget <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	// Below a "**" component every socket is a candidate.
+	recursive := pattern[0] == "**"
+	for _, entry := range entries {
+		if *budget <= 0 {
+			return
+		}
+		*budget--
+		path := filepath.Join(dir, entry.Name())
+		if recursive {
+			if entry.Type()&os.ModeSocket != 0 {
+				out[path] = struct{}{}
+			}
+			if entry.IsDir() {
+				expandSocketGlobDepth(path, pattern, out, budget, depth+1)
+			}
+			continue
+		}
+		if !globComponentMayMatch(pattern[0], entry.Name()) {
+			continue
+		}
+		if len(pattern) == 1 {
+			if entry.Type()&os.ModeSocket != 0 {
+				out[path] = struct{}{}
+			}
+			continue
+		}
+		if entry.IsDir() {
+			expandSocketGlobDepth(path, pattern[1:], out, budget, depth+1)
+		}
+	}
+}
+
+// privateTmpToolPath maps a /tmp or /var/tmp path of a file tool request to
+// the session temporary directory that strict jails see there. Paths in the
+// workspace or another directory a jail keeps at its real path are left
+// alone. The policy judges the path as the request and the jail name it.
+func (a *App) privateTmpToolPath(
+	s *session.Session,
+	virtual string,
+) (resolvedToolPath, bool, error) {
+	if a == nil || s == nil || !commandJailRequired(a.cfg) {
+		return resolvedToolPath{}, false, nil
+	}
+	source, targets := sessionPrivateTmp(s)
+	if source == "" {
+		return resolvedToolPath{}, false, nil
+	}
+	clean := filepath.Clean(filepath.FromSlash(virtual))
+	if !filepath.IsAbs(clean) {
+		return resolvedToolPath{}, false, nil
+	}
+	// The jail keeps these at their real paths, also below /tmp.
+	kept := append([]string{source}, commandJailStatePreserve(a.cfg, s, false)...)
+	for _, path := range kept {
+		if clean == path || pathWithinRoot(clean, path) {
+			return resolvedToolPath{}, false, nil
+		}
+	}
+	for _, target := range append(append([]string(nil), commandJailTmpDirs...), targets...) {
+		if clean != target && !pathWithinRoot(clean, target) {
+			continue
+		}
+		rel, err := filepath.Rel(target, clean)
+		if err != nil {
+			return resolvedToolPath{}, false, err
+		}
+		real := filepath.Clean(filepath.Join(source, rel))
+		if real != source && !pathWithinRoot(real, source) {
+			return resolvedToolPath{}, false, nil
+		}
+		if err := ensureToolPathNoSymlinkEscape(real, source); err != nil {
+			return resolvedToolPath{}, false, err
+		}
+		return resolvedToolPath{
+			Real:       real,
+			Virtual:    filepath.ToSlash(clean),
+			PolicyPath: clean,
+		}, true, nil
+	}
+	return resolvedToolPath{}, false, nil
+}

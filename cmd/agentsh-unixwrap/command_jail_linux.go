@@ -434,7 +434,7 @@ func validateCommandJailHideTargets(cfg *CommandJailConfig) error {
 			return fmt.Errorf("invalid hidden path %s: %w", target, err)
 		}
 	}
-	return nil
+	return validateCommandJailPrivateDirectories(cfg.PrivateDirectories)
 }
 
 func loadCommandJailMountInventory() ([]mountedFilesystem, error) {
@@ -510,6 +510,14 @@ func installCommandJailRemainingMounts(
 	mounts []mountedFilesystem,
 	hiddenRoots []string,
 ) error {
+	// The private directories replace /tmp and /run/user, which hold the
+	// sockets and directories they bring back. Pin those before any mask.
+	privateDirs, err := pinCommandJailPrivateDirectories(cfg.PrivateDirectories)
+	if err != nil {
+		return fmt.Errorf("stage=private_directory: %w", err)
+	}
+	defer privateDirs.close()
+
 	for _, mount := range mounts {
 		if (mount.FSType != "cgroup" && mount.FSType != "cgroup2") ||
 			pathCoveredByRoot(mount.Path, hiddenRoots) {
@@ -557,7 +565,7 @@ func installCommandJailRemainingMounts(
 			return fmt.Errorf("hide control path %s: %w", path, err)
 		}
 	}
-	return nil
+	return installCommandJailPrivateDirectories(privateDirs)
 }
 
 func pathHiddenByDirectoryTrees(path string, trees []HiddenDirectoryTree) bool {

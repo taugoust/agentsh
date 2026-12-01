@@ -1,0 +1,345 @@
+package api
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/agentsh/agentsh/internal/config"
+	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/internal/store/composite"
+)
+
+// privateJailTestRoots replaces /tmp, /var/tmp and /run/user with
+// directories below a fresh test directory and returns them.
+func privateJailTestRoots(t *testing.T) (base, tmp, varTmp, runUser, own string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = dir
+	tmp = filepath.Join(base, "tmp")
+	varTmp = filepath.Join(base, "var", "tmp")
+	runUser = filepath.Join(base, "run", "user")
+	own = filepath.Join(runUser, strconv.Itoa(os.Getuid()))
+	jailTestMkdirs(t, tmp, varTmp, own, filepath.Join(runUser, "4242"))
+
+	oldTmp, oldRunUser, oldEnv := commandJailTmpDirs, commandJailRunUserDir,
+		commandJailRuntimeDirEnv
+	commandJailTmpDirs = []string{tmp, varTmp}
+	commandJailRunUserDir = runUser
+	commandJailRuntimeDirEnv = func() string { return "" }
+	t.Cleanup(func() {
+		commandJailTmpDirs, commandJailRunUserDir, commandJailRuntimeDirEnv =
+			oldTmp, oldRunUser, oldEnv
+	})
+	return base, tmp, varTmp, runUser, own
+}
+
+func privateJailTestSocket(t *testing.T, path string) {
+	t.Helper()
+	jailTestMkdirs(t, filepath.Dir(path))
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+}
+
+func privateJailTestEngine(t *testing.T, rules []policy.UnixSocketRule) *policy.Engine {
+	t.Helper()
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version:   1,
+		Name:      "private-jail",
+		UnixRules: rules,
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
+}
+
+// TestJailPrivateDirs covers #83: a strict jail saw the supervisor's /tmp
+// and every socket under /run/user. The jail now gets the session temporary
+// directory at /tmp and /var/tmp, an empty /run/user and its own runtime
+// dir, with only allowed sockets bound back. Socket paths must stay short,
+// so the test names are short too.
+func TestJailPrivateDirs(t *testing.T) {
+	base, tmp, varTmp, runUser, own := privateJailTestRoots(t)
+	workspace := filepath.Join(base, "work")
+	sessionTmp := filepath.Join(base, "state", "s1", "tmp")
+	home := filepath.Join(base, "state", "s1", "home")
+	jailTestMkdirs(t, workspace, sessionTmp, home)
+
+	agent := filepath.Join(tmp, "ssh-x", "agent.1")
+	master := filepath.Join(tmp, "nethelper", "master.sock")
+	tmux := filepath.Join(tmp, "tmux-1", "default")
+	bus := filepath.Join(own, "bus")
+	allowed := filepath.Join(own, "ok", "a.sock")
+	shadowed := filepath.Join(own, "ok", "no.sock")
+	for _, path := range []string{agent, master, tmux, bus, allowed, shadowed} {
+		privateJailTestSocket(t, path)
+	}
+	// A regular file and a symlink matched by an allowed glob are no sockets.
+	jailTestTouch(t, filepath.Join(own, "ok", "file.sock"))
+	if err := os.Symlink(bus, filepath.Join(own, "ok", "link.sock")); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := privateJailTestEngine(t, []policy.UnixSocketRule{
+		{Name: "deny-shadowed", Paths: []string{shadowed}, Decision: "deny"},
+		{
+			Name:       "allow-agent",
+			Paths:      []string{agent},
+			Operations: []string{"connect"},
+			Decision:   "allow",
+		},
+		{
+			Name:       "allow-ok",
+			Paths:      []string{filepath.Join(runUser, "*", "ok", "*.sock")},
+			Operations: []string{"connect"},
+			Decision:   "allow",
+		},
+		{
+			Name:       "bind-only",
+			Paths:      []string{tmux},
+			Operations: []string{"bind"},
+			Decision:   "allow",
+		},
+		{Name: "deny-run", Paths: []string{filepath.Join(base, "run", "**")}, Decision: "deny"},
+	})
+	sess := &session.Session{Workspace: workspace, WorkspaceMount: workspace}
+	sess.SetRuntimePaths(home, sessionTmp, func() error { return nil })
+	sess.SetPolicyEngine(engine)
+	app := &App{cfg: &config.Config{}}
+
+	got := app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, sess, "")
+	want := []commandJailPrivateDirectory{
+		{Path: tmp, Source: sessionTmp, Preserve: []string{agent}},
+		{Path: varTmp, Source: sessionTmp},
+		{Path: runUser},
+		{Path: own, Writable: true, Preserve: []string{allowed}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("private directories =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestJailPrivateKeepsSessionDirs(t *testing.T) {
+	_, tmp, varTmp, runUser, own := privateJailTestRoots(t)
+	// The workspace lies below /tmp and the session has no temporary
+	// directory, so each jail gets an empty writable /tmp with the
+	// workspace bound back.
+	workspace := filepath.Join(tmp, "work")
+	jailTestMkdirs(t, workspace)
+	masked := filepath.Join(tmp, "masked", "a.sock")
+	privateJailTestSocket(t, masked)
+	engine := privateJailTestEngine(t, []policy.UnixSocketRule{{
+		Name:     "allow-tmp",
+		Paths:    []string{filepath.Join(tmp, "**")},
+		Decision: "allow",
+	}})
+	sess := &session.Session{Workspace: workspace, WorkspaceMount: workspace}
+	sess.SetPolicyEngine(engine)
+	app := &App{cfg: &config.Config{}}
+	jail := &commandJailConfig{
+		Required:        true,
+		HideDirectories: []string{filepath.Dir(masked)},
+	}
+
+	got := app.commandJailPrivateDirectories(jail, sess, "")
+	want := []commandJailPrivateDirectory{
+		{Path: tmp, Writable: true, Preserve: []string{workspace}},
+		{Path: varTmp, Writable: true},
+		{Path: runUser},
+		{Path: own, Writable: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("private directories =\n%+v\nwant\n%+v", got, want)
+	}
+
+	// A workspace that is a shared directory itself keeps it shared.
+	sess = &session.Session{Workspace: varTmp, WorkspaceMount: varTmp}
+	sess.SetPolicyEngine(engine)
+	got = app.commandJailPrivateDirectories(&commandJailConfig{Required: true}, sess, "")
+	for _, dir := range got {
+		if dir.Path == varTmp {
+			t.Fatalf("workspace %s was replaced: %+v", varTmp, got)
+		}
+	}
+}
+
+func TestJailSocketGlobs(t *testing.T) {
+	_, tmp, _, _, _ := privateJailTestRoots(t)
+	approval := filepath.Join(tmp, "agentsh-approval-ui-a1", "approval-ui.sock")
+	other := filepath.Join(tmp, "agentsh-other-a1", "approval-ui.sock")
+	privateJailTestSocket(t, approval)
+	privateJailTestSocket(t, other)
+	engine := privateJailTestEngine(t, []policy.UnixSocketRule{{
+		Name:       "approval",
+		Paths:      []string{filepath.Join(tmp, "agentsh-approval-ui-*", "approval-ui.sock")},
+		Operations: []string{"connect"},
+		Decision:   "allow",
+	}})
+	got := commandJailAllowedSockets(engine, []string{tmp})
+	if !reflect.DeepEqual(got, []string{approval}) {
+		t.Fatalf("allowed sockets = %v, want %v", got, []string{approval})
+	}
+	elsewhere := []string{filepath.Join(tmp, "elsewhere")}
+	if got := commandJailAllowedSockets(engine, elsewhere); got != nil {
+		t.Fatalf("sockets outside the roots = %v", got)
+	}
+}
+
+// TestCommandJailAllowedFilesBindBackNamedPaths covers pi-supervised's
+// agent dir in XDG_RUNTIME_DIR. Its skills and ssh config are named by the
+// file policy and must stay readable while the rest of it is hidden.
+func TestCommandJailAllowedFilesBindBackNamedPaths(t *testing.T) {
+	_, tmp, _, runUser, own := privateJailTestRoots(t)
+	agentDir := filepath.Join(own, "agentsh-pi-supervised.X")
+	skills := filepath.Join(agentDir, "skills")
+	sshConfig := filepath.Join(agentDir, "ssh-config")
+	jailTestMkdirs(t, skills)
+	jailTestTouch(t, sshConfig, filepath.Join(agentDir, "auth.json"))
+	if err := os.Symlink(skills, filepath.Join(agentDir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "files",
+		FileRules: []policy.FileRule{
+			{
+				Name:       "deny-auth",
+				Paths:      []string{filepath.Join(agentDir, "auth.json")},
+				Operations: []string{"*"},
+				Decision:   "deny",
+			},
+			{
+				Name: "skills",
+				Paths: []string{
+					skills, filepath.Join(skills, "**"), sshConfig,
+					filepath.Join(agentDir, "link", "**"),
+					filepath.Join(agentDir, "missing", "**"),
+				},
+				Operations: []string{"read", "open", "stat"},
+				Decision:   "allow",
+			},
+			{
+				Name: "whole-roots",
+				Paths: []string{
+					filepath.Join(tmp, "**"),
+					filepath.Join(runUser, "**"),
+					filepath.Join(own, "**"),
+				},
+				Operations: []string{"*"},
+				Decision:   "allow",
+			},
+			{
+				Name:       "write-only",
+				Paths:      []string{filepath.Join(agentDir, "auth.json")},
+				Operations: []string{"write"},
+				Decision:   "allow",
+			},
+		},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := commandJailAllowedFiles(engine, []string{tmp, runUser, own})
+	want := []string{skills, sshConfig}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("allowed files = %v, want %v", got, want)
+	}
+}
+
+func privateTmpToolRequest(
+	t *testing.T,
+	h http.Handler,
+	sessionID, tool, body string,
+) (int, map[string]any) {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/sessions/"+sessionID+"/tools/"+tool,
+		strings.NewReader(body),
+	))
+	var resp toolResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	result, _ := resp.Result.(map[string]any)
+	if result == nil {
+		result = map[string]any{"error": resp.Error}
+	}
+	return rr.Code, result
+}
+
+// TestFileToolsResolveTmpIntoSessionTmp checks that the agentsh file tools
+// see the same /tmp as the session's strict-jailed commands.
+func TestFileToolsResolveTmpIntoSessionTmp(t *testing.T) {
+	base, tmp, varTmp, _, _ := privateJailTestRoots(t)
+	st := newSQLiteStore(t)
+	sessions := session.NewManager(10)
+	workspace := filepath.Join(base, "ws")
+	sessionTmp := filepath.Join(base, "state", "tmp")
+	jailTestMkdirs(t, workspace, sessionTmp)
+	sess, err := sessions.Create(workspace, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetRuntimePaths(filepath.Join(base, "state", "home"), sessionTmp, nil)
+	app := newTestApp(t, sessions, composite.New(st, st))
+	h := app.Router()
+
+	note := filepath.Join(tmp, "note.txt")
+	code, result := privateTmpToolRequest(t, h, sess.ID, "write_file",
+		`{"path":"`+note+`","content":"strict"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("without a strict jail /tmp stays outside the workspace: %d %v", code, result)
+	}
+
+	app.cfg.Sandbox.Network.EBPF.Required = true
+	code, result = privateTmpToolRequest(t, h, sess.ID, "write_file",
+		`{"path":"`+note+`","content":"strict"}`)
+	if code != http.StatusOK || result["path"] != note ||
+		result["real_path"] != filepath.Join(sessionTmp, "note.txt") {
+		t.Fatalf("write_file = %d %v", code, result)
+	}
+	if _, err := os.Stat(note); !os.IsNotExist(err) {
+		t.Fatalf("write_file reached the shared /tmp: %v", err)
+	}
+	code, result = privateTmpToolRequest(t, h, sess.ID, "read_file",
+		`{"path":"`+filepath.Join(varTmp, "note.txt")+`"}`)
+	if code != http.StatusOK || result["content"] != "strict" {
+		t.Fatalf("read_file through /var/tmp = %d %v", code, result)
+	}
+	code, result = privateTmpToolRequest(t, h, sess.ID, "edit_file",
+		`{"path":"`+note+`","oldText":"strict","newText":"edited"}`)
+	if code != http.StatusOK {
+		t.Fatalf("edit_file = %d %v", code, result)
+	}
+	if data, _ := os.ReadFile(filepath.Join(sessionTmp, "note.txt")); string(data) != "edited" {
+		t.Fatalf("session tmp file = %q", data)
+	}
+
+	// A symlink a jailed command left in its /tmp must not lead the tools
+	// out of the session temporary directory.
+	secretDir := filepath.Join(base, "secret")
+	jailTestTouch(t, filepath.Join(secretDir, "key"))
+	if err := os.Symlink(secretDir, filepath.Join(sessionTmp, "link")); err != nil {
+		t.Fatal(err)
+	}
+	code, result = privateTmpToolRequest(t, h, sess.ID, "read_file",
+		`{"path":"`+filepath.Join(tmp, "link", "key")+`"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("read through an escaping symlink = %d %v", code, result)
+	}
+}

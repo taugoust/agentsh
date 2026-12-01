@@ -285,6 +285,11 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			a.nethelperRecoveryTokenFile,
 			seccompCfg.CompositionScratchRoot,
 		)
+		seccompCfg.CommandJail.PrivateDirectories = a.commandJailPrivateDirectories(
+			seccompCfg.CommandJail,
+			s,
+			a.detachedCommandJailStateDir(),
+		)
 	}
 	cfgJSON, marshalErr := json.Marshal(seccompCfg)
 	if marshalErr != nil {

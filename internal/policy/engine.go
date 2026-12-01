@@ -1253,6 +1253,50 @@ func (e *Engine) CheckUnixSocket(path string, operation string) Decision {
 	return e.wrapDecision(string(types.DecisionDeny), "default-deny-unix", "", nil)
 }
 
+// UnixSocketConnectPatterns returns the path patterns of the
+// unix_socket_rules that may let a connect through, that is every rule
+// covering connect whose decision is not deny. An earlier rule can still
+// deny a path such a pattern matches, so callers check each path with
+// CheckUnixSocket.
+func (e *Engine) UnixSocketConnectPatterns() []string {
+	if e == nil {
+		return nil
+	}
+	var patterns []string
+	for _, r := range e.compiledUnixRules {
+		if !matchOp(r.ops, "connect") {
+			continue
+		}
+		if types.Decision(strings.ToLower(strings.TrimSpace(r.rule.Decision))) ==
+			types.DecisionDeny {
+			continue
+		}
+		patterns = append(patterns, r.rule.Paths...)
+	}
+	return patterns
+}
+
+// FileReadPatterns returns the path patterns of the file_rules that may let
+// a read or open through, that is every such rule whose decision is not
+// deny.
+func (e *Engine) FileReadPatterns() []string {
+	if e == nil {
+		return nil
+	}
+	var patterns []string
+	for _, r := range e.compiledFileRules {
+		if !matchOp(r.ops, "read") && !matchOp(r.ops, "open") {
+			continue
+		}
+		if types.Decision(strings.ToLower(strings.TrimSpace(r.rule.Decision))) ==
+			types.DecisionDeny {
+			continue
+		}
+		patterns = append(patterns, r.rule.Paths...)
+	}
+	return patterns
+}
+
 // CheckRegistry evaluates registry_rules against a path and operation.
 func (e *Engine) CheckRegistry(path string, operation string) Decision {
 	if e.policy == nil {
