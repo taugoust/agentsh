@@ -313,13 +313,7 @@ func (b *lookupBrokerState) attestPayload(
 		MaxPacketBytes:  lookupproto.MaxPacketBytes,
 		WorkerTimeoutMS: uint32(lookupWorkerTimeout / time.Millisecond),
 	})
-	if n, err := unix.SendmsgN(
-		int(b.brokerEndpoint.Fd()),
-		hello,
-		nil,
-		nil,
-		unix.MSG_NOSIGNAL,
-	); err != nil ||
+	if n, err := sendLookupPacket(int(b.brokerEndpoint.Fd()), hello); err != nil ||
 		n != len(hello) {
 		b.unsupportedReason = lookupproto.ReasonProtocol
 		return errors.New("queue lookup broker capability hello")
@@ -667,7 +661,7 @@ func (b *lookupBrokerState) serveOne() error {
 		b.disabled.Store(true)
 		return encodeErr
 	}
-	written, err := unix.SendmsgN(int(b.brokerEndpoint.Fd()), response, nil, nil, unix.MSG_NOSIGNAL)
+	written, err := sendLookupPacket(int(b.brokerEndpoint.Fd()), response)
 	if err != nil || written != len(response) {
 		b.disabled.Store(true)
 		if err == nil {
@@ -868,13 +862,7 @@ func (b *lookupBrokerState) runWorker(
 		return unknown(lookupproto.ReasonWorkerUnavailable)
 	}
 	pid := process.Pid
-	if n, sendErr := unix.SendmsgN(
-		int(parent.Fd()),
-		request,
-		nil,
-		nil,
-		unix.MSG_NOSIGNAL,
-	); sendErr != nil ||
+	if n, sendErr := sendLookupPacket(int(parent.Fd()), request); sendErr != nil ||
 		n != len(request) {
 		_ = process.Kill()
 		_ = waitExactChild(pid, lookupWorkerTimeout)
@@ -924,6 +912,20 @@ func (b *lookupBrokerState) runWorker(
 	}
 	_ = process.Release()
 	return unknown(lookupproto.ReasonTimeout)
+}
+
+// sendLookupPacket sends one SOCK_SEQPACKET packet. The trusted parent catches
+// the relayed signals (see internal/signalrelay), and a send blocked on a full
+// socket buffer returns EINTR when one arrives; nothing was sent then, so the
+// packet is sent again.
+func sendLookupPacket(fd int, packet []byte) (int, error) {
+	for {
+		n, err := unix.SendmsgN(fd, packet, nil, nil, unix.MSG_NOSIGNAL)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return n, err
+	}
 }
 
 func waitExactChild(pid int, timeout time.Duration) bool {

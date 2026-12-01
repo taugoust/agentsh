@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -23,6 +25,21 @@ func getSysProcAttrStopped() *syscall.SysProcAttr {
 		Setpgid: true,
 		Ptrace:  true, // Process will stop at first instruction
 	}
+}
+
+// lockThreadForStoppedStart pins the calling goroutine to its OS thread when
+// attr starts the child ptrace-stopped. The child is traced by the thread that
+// forked it, and Linux accepts ptrace requests only from that thread, so
+// resumeTracedProcess fails with ESRCH if the goroutine moved to another thread
+// while the pre-exec hook blocked. Call the returned function, which is safe
+// to call more than once, after the child is resumed.
+func lockThreadForStoppedStart(attr *syscall.SysProcAttr) (unlock func()) {
+	if attr == nil || !attr.Ptrace {
+		return func() {}
+	}
+	runtime.LockOSThread()
+	var once sync.Once
+	return func() { once.Do(runtime.UnlockOSThread) }
 }
 
 // resumeTracedProcess resumes a process that was started with Ptrace=true.

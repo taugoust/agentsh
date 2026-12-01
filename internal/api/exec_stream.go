@@ -341,7 +341,7 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 				envPolicy,
 				timeoutResolution.Duration,
 				emit,
-				a.cgroupHook(id, cmdID, reserveLineagePIDs(limits, extraCfg)),
+				a.cgroupHook(id, cmdID, reserveLineagePIDs(limits, extraCfg), extraCfg),
 				extraCfg,
 				a.ptraceTracer,
 				id,
@@ -735,6 +735,9 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 		}
 	}()
 
+	// Only the forking thread may resume a ptrace-stopped child.
+	unlockTracerThread := lockThreadForStoppedStart(cmd.SysProcAttr)
+	defer unlockTracerThread()
 	if err := cmd.Start(); err != nil {
 		extra.closeWrapperLogPipe()
 		if stdoutPipeR != nil {
@@ -1111,6 +1114,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				return 127, nil, nil, 0, 0, false, false, types.ExecResources{}, releaseErr
 			}
 		}
+		unlockTracerThread()
 
 		notifyStarted()
 		if !wrapperHandlersStarted {

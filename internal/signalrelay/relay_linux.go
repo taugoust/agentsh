@@ -12,7 +12,9 @@
 // relay decides from siginfo:
 //
 //   - Before the command has been registered, every signal except those sent
-//     from inside the wrapper's group is kept and delivered once it is.
+//     from inside the wrapper's group is kept and delivered once it is. Once
+//     the wrapper starts the command in its own group (Starting), terminal
+//     signals are not kept either: the command receives them itself.
 //   - If the child has left the wrapper's process group, nothing sent to the
 //     wrapper or its group reached the child: the signal is relayed to the
 //     child's process group.
@@ -50,7 +52,9 @@ package signalrelay
 #include <unistd.h>
 
 static volatile pid_t agentsh_relay_self;
-// 0: no child yet, relayable signals are kept pending; >0: the child; -1: done.
+// 0: no child yet, relayable signals are kept pending; AGENTSH_RELAY_STARTING:
+// the child is being started in this group; >0: the child; -1: done.
+#define AGENTSH_RELAY_STARTING ((pid_t)-2)
 static pid_t agentsh_relay_child;
 static int agentsh_relay_pending[NSIG];
 
@@ -122,19 +126,40 @@ static void agentsh_relay_handler(int sig, siginfo_t *info, void *context) {
 	pid_t child = __atomic_load_n(&agentsh_relay_child, __ATOMIC_SEQ_CST);
 	pid_t child_group;
 
-	// A forked child keeps this handler until it execs; it never relays.
-	if (info == NULL || self != agentsh_relay_self) {
+	// A forked child keeps this handler until it execs when Go did not reset
+	// it: Go resets only signals its runtime handles, not SIGHUP or SIGINT
+	// inherited as ignored. Take the default action, as after Go's reset;
+	// swallowing a terminal signal here would lose it for the command.
+	if (self != agentsh_relay_self) {
+		struct sigaction dfl;
+		memset(&dfl, 0, sizeof(dfl));
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		if (sigaction(sig, &dfl, NULL) == 0) {
+			(void)kill(self, sig);
+		}
 		goto out;
 	}
-	if (child < 0) {
+	if (info == NULL) {
+		goto out;
+	}
+	if (child == -1) {
+		// The command is gone: pass the signal on to what it left behind.
 		agentsh_relay_to_group(sig, info, self, self_group);
 		goto out;
 	}
-	if (child == 0) {
+	if (child == 0 || child == AGENTSH_RELAY_STARTING) {
 		// A sender in this group (the relay itself, or the command already
 		// forked but not yet registered) signalled the whole group.
 		if (agentsh_relay_user_code(info->si_code) && info->si_pid > 0 &&
 		    getpgid(info->si_pid) == self_group) {
+			goto out;
+		}
+		// The command being started in this group receives a terminal
+		// signal itself (before its exec, Go's forked child has the default
+		// action). Keeping it for SetChild would deliver it a second time.
+		if (child == AGENTSH_RELAY_STARTING && info->si_code == SI_KERNEL &&
+		    agentsh_relay_terminal_signal(sig)) {
 			goto out;
 		}
 		// No command yet: keep the signal for the command once it starts. If
@@ -181,6 +206,13 @@ static int agentsh_relay_install(void) {
 	return 0;
 }
 
+static void agentsh_relay_starting(void) {
+	pid_t expected = 0;
+	(void)__atomic_compare_exchange_n(&agentsh_relay_child, &expected,
+	                                  AGENTSH_RELAY_STARTING, 0,
+	                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
 static void agentsh_relay_set_child(pid_t pid) {
 	size_t count = sizeof(agentsh_relay_signals) / sizeof(agentsh_relay_signals[0]);
 	if (pid <= 0) {
@@ -215,6 +247,22 @@ func Install() error {
 		return fmt.Errorf("install signal relay: %w", syscall.Errno(errno))
 	}
 	return nil
+}
+
+// Starting tells the relay that the wrapper is about to start its command in
+// the wrapper's own process group with os/exec or os.StartProcess. Call it
+// immediately before the start, with its arguments already built. From then
+// on a terminal signal (SIGINT, SIGQUIT or SIGWINCH from the kernel) reaches
+// the command directly, before or after its exec, so the relay stops keeping
+// it for SetChild; other signals are still kept. Without this, a terminal
+// signal between the command's exec and SetChild reached the command twice.
+// A terminal signal that arrives after Starting but before the start forks
+// (os.StartProcess's own preparation, including waiting for
+// syscall.ForkLock) is dropped while no command exists to receive it and is
+// lost; the API offers no hook at the fork itself. Do not call it when the
+// command leaves the wrapper's group or catches signals before its exec.
+func Starting() {
+	C.agentsh_relay_starting()
 }
 
 // SetChild names the wrapper's direct child as the relay target and delivers

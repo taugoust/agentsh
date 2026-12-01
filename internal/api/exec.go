@@ -47,6 +47,12 @@ type extraProcConfig struct {
 	notifyPolicy           *policy.Engine     // Policy engine for notify handler
 	notifyApprovals        *approvals.Manager // Approval manager for notify handler
 	notifySession          *session.Session   // Session for notify handler context
+	// jailBinding is the nethelper binding instance whose control paths the
+	// command jail hides; jailBindingKnown is set when a jail was built. A
+	// strict network hook refuses a command whose jail was built for a
+	// binding that a rebind has since replaced.
+	jailBinding      nethelperBindingIdentity
+	jailBindingKnown bool
 	// Per-command attribution; Session on exclusive paths
 	commandState  session.CommandRuntimeState
 	execveHandler any // Execve handler (*unixmon.ExecveHandler on Linux, nil otherwise)
@@ -596,6 +602,9 @@ func runCommandWithResourcesResolvedTimeout(
 		}
 	}()
 
+	// Only the forking thread may resume a ptrace-stopped child.
+	unlockTracerThread := lockThreadForStoppedStart(cmd.SysProcAttr)
+	defer unlockTracerThread()
 	if err := cmd.Start(); err != nil {
 		slog.Debug("exec command start failed", "command", req.Command, "error", err)
 		extra.closeWrapperLogPipe()
@@ -994,6 +1003,7 @@ func runCommandWithResourcesResolvedTimeout(
 				return 127, nil, nil, 0, 0, false, false, types.ExecResources{}, releaseErr
 			}
 		}
+		unlockTracerThread()
 
 		notifyStarted()
 

@@ -746,6 +746,7 @@ func (s *grpcServer) ExecStream(in *structpb.Struct, stream grpc.ServerStream) e
 					req.SessionID,
 					cmdID,
 					reserveLineagePIDs(limits, extraCfg),
+					extraCfg,
 				),
 				extraCfg,
 				s.app.ptraceTracer,
@@ -986,6 +987,7 @@ func (s *grpcServer) DestroySession(
 	}
 	s.app.closeApprovalUI(id)
 	s.app.revokeChildCapabilitiesForSession(id, errChildCapabilityRevoked)
+	s.app.endReadLeasesForSession(id)
 	if s.app.approvals != nil {
 		s.app.approvals.ClearSession(ctx, id)
 	}
@@ -1097,7 +1099,9 @@ func (s *grpcServer) PreflightNetworkEnforcement(
 	if !ok {
 		return nil, status.Error(codes.NotFound, "session not found")
 	}
-	if sess.Snapshot().State == types.SessionStateBusy {
+	// Background lanes keep running across a preflight; only foreground, child
+	// and workspace activity make the session busy here.
+	if sess.BusyIgnoringBackground() {
 		return nil, status.Error(
 			codes.FailedPrecondition,
 			"network enforcement preflight requires an idle session",

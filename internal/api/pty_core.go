@@ -63,7 +63,14 @@ func (a *App) startPTY(
 
 	cmdID := "cmd-" + uuid.NewString()
 	start := time.Now().UTC()
-	unlock, admissionErr := sess.LockExecContext(ctx)
+	// Like foreground exec_bash, a PTY stays exclusive against other foreground
+	// commands and child lanes but never waits behind background lanes when
+	// the session's backends attribute shared leases per command.
+	lockExec := sess.LockExecContext
+	if sharedSupported, _ := a.sessionSharedExecutionSupport(sess); sharedSupported {
+		lockExec = sess.LockExecIgnoringBackground
+	}
+	unlock, admissionErr := lockExec(ctx)
 	if admissionErr != nil {
 		return nil, http.StatusRequestTimeout, fmt.Errorf(
 			"PTY execution admission cancelled before dispatch: %w",
@@ -230,7 +237,12 @@ func (a *App) startPTY(
 			)
 		}
 
-		hook := a.cgroupHook(sessionID, cmdID, reserveLineagePIDs(limits, extraCfg))
+		hook := a.cgroupHook(
+			sessionID,
+			cmdID,
+			reserveLineagePIDs(limits, extraCfg),
+			extraCfg,
+		)
 		if barrierErr := validatePreExecBarrierPath(hook, nil, extraCfg); barrierErr != nil {
 			a.recordNetworkEnforcementFailure(sessionID, cmdID, barrierErr)
 			defer unlock()
