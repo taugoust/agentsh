@@ -630,9 +630,15 @@ func TestHandleConnectDefaultModeKeepsBestEffortAudit(t *testing.T) {
 		return nil, errors.New("dial stopped by test")
 	}
 
-	_ = runStrictProxyRequest(t, p, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+	// A remote address: the session listener guard refuses local targets
+	// that no session command listens on before the dial is attempted.
+	_ = runStrictProxyRequest(
+		t,
+		p,
+		"CONNECT 203.0.113.10:443 HTTP/1.1\r\nHost: 203.0.113.10:443\r\n\r\n",
+	)
 	calls, _ := emitter.snapshot()
-	want := []string{"append:net_connect", "publish:net_connect", "dial:tcp:127.0.0.1:443"}
+	want := []string{"append:net_connect", "publish:net_connect", "dial:tcp:203.0.113.10:443"}
 	if strings.Join(calls, "|") != strings.Join(want, "|") {
 		t.Fatalf("default-mode calls = %v, want legacy best-effort order %v", calls, want)
 	}

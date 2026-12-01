@@ -246,6 +246,11 @@ func rejectProjectOverlayBoundaries(o PolicyOverlay) error {
 				rule.Name,
 			)
 		}
+		// Project files must not open host services to the sandbox. Only
+		// the operator's policy may opt one in.
+		if rule.HostService {
+			return fmt.Errorf("network_rules rule %q must not set host_service", rule.Name)
+		}
 	}
 	for _, rule := range o.CommandRules {
 		if rule.ProjectOverlayBoundary {

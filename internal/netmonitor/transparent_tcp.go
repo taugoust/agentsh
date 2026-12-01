@@ -6,13 +6,11 @@ package netmonitor
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -200,11 +198,11 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 		Redirect:         redirectResult,
 	})
 	up, err := t.dialUpstream(dialTarget.Network, dialTarget.Address)
-	if errors.Is(err, ErrSupervisorListenerTarget) {
+	if rule, message, refused := listenerGuardRefusal(err); refused {
 		denied := dec
 		denied.EffectiveDecision = types.DecisionDeny
-		denied.Rule = supervisorListenerRule
-		denied.Message = ErrSupervisorListenerTarget.Error()
+		denied.Rule = rule
+		denied.Message = message
 		eventFields["proxy_error"] = err.Error()
 		deniedEv := t.netEvent(
 			"net_connect",
@@ -215,7 +213,9 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 			denied,
 			eventFields,
 		)
-		_ = t.emit.AppendEvent(context.Background(), deniedEv)
+		if appendErr := t.emit.AppendEvent(context.Background(), deniedEv); appendErr != nil {
+			logListenerRefusalAuditError(t.sessionID, remote, rule, appendErr)
+		}
 		t.emit.Publish(deniedEv)
 		return nil
 	}
@@ -254,15 +254,18 @@ func (t *TransparentTCP) handle(conn net.Conn) error {
 }
 
 // dialUpstream connects to the original or redirected destination. Like the
-// explicit proxy, it refuses listeners owned by the supervisor process.
+// explicit proxy, it refuses listeners owned by the supervisor process. The
+// transparent proxy is the redirect target of the session's network
+// namespace, its commands' only path off it, so it always refuses local
+// listeners that the session does not own.
 func (t *TransparentTCP) dialUpstream(network, address string) (net.Conn, error) {
-	dialer := &net.Dialer{
-		Timeout: 20 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return refuseSupervisorListenerDialFor(t.sess, network, address, c)
-		},
-	}
-	return dialer.Dial(network, address)
+	guard := listenerGuard{sess: t.sess, engine: t.policyEngine(), enforce: true}
+	return guard.dial(
+		context.Background(),
+		&net.Dialer{Timeout: 20 * time.Second},
+		network,
+		address,
+	)
 }
 
 func (t *TransparentTCP) policyDecision(domain string, ip net.IP, port int) policy.Decision {
