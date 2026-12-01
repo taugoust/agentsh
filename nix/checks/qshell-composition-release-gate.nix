@@ -88,7 +88,8 @@ let
       test -d /tmp/.X11-unix
       # The strict jail's private /tmp and /dev/shm stay private in the
       # composed root, and its /tmp, the session tmp, stays writable.
-      if test -e /tmp/agentsh-release-gate-host-tmp || test -e /dev/shm/agentsh-release-gate-host-shm; then
+      if test -e /tmp/agentsh-release-gate-host-tmp ||
+        test -e /dev/shm/agentsh-release-gate-host-shm; then
         echo "the host /tmp or /dev/shm leaked into the composed root" >&2
         exit 1
       fi
@@ -964,7 +965,10 @@ pkgs.testers.runNixOSTest {
         return int(machine.succeed("grep -c '\"type\":\"composition_plan\"' /var/lib/agentsh-release/audit.jsonl || true").strip())
 
     machine.succeed("install -d -m 0755 /scratch/theo/outside && printf denied > /scratch/theo/outside/agentsh-release-gate-secret && printf denied > /mnt/agentsh-release-gate-secret && printf denied > /home/theo/agentsh-release-gate-secret")
-    machine.succeed("printf host > /tmp/agentsh-release-gate-host-tmp && printf host > /dev/shm/agentsh-release-gate-host-shm")
+    machine.succeed(
+        "printf host > /tmp/agentsh-release-gate-host-tmp && "
+        "printf host > /dev/shm/agentsh-release-gate-host-shm"
+    )
     install_project("${projectRoot}")
     ordinary = create_session("${projectRoot}", "${projectRoot}")
 
