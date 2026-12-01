@@ -105,5 +105,16 @@ pkgs.lib.mergeAttrsList [
         landlock = true;
       }
     );
+    # nix-config runs the same gate with its pi-supervised policy. This one
+    # runs it with a small stand-in, so composition under the strict jail's
+    # private /tmp is checked here too (agentsh#105).
+    qshell-composition-release-gate = onLinux "agentsh-qshell-composition-release-gate" (
+      import ./qshell-composition-release-gate.nix {
+        inherit pkgs;
+        agentshPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        agentshSource = self;
+        basePolicy = ./fixtures/qshell-gate-base-policy.yaml;
+      }
+    );
   }
 ]
