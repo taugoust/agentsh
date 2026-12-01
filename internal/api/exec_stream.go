@@ -341,7 +341,7 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 				envPolicy,
 				timeoutResolution.Duration,
 				emit,
-				a.cgroupHook(id, cmdID, reserveLineagePIDs(limits, extraCfg)),
+				a.cgroupHook(id, cmdID, reserveLineagePIDs(limits, extraCfg), extraCfg),
 				extraCfg,
 				a.ptraceTracer,
 				id,
