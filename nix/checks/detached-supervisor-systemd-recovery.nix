@@ -98,6 +98,7 @@ pkgs.testers.runNixOSTest {
     in
     ''
       import json
+      import os
       import shlex
 
       machine.start()
@@ -143,8 +144,13 @@ pkgs.testers.runNixOSTest {
           # The supervisor runs without API auth, so its only transport is the
           # owner-only Unix socket. No TCP listener may expose it to other
           # local users or sandboxed commands.
-          listeners = machine.succeed("ss -Hltnp")
           marker = "pid=" + str(owner_pid) + ","
+          # Positive control: ss must attribute the supervisor's own Unix
+          # socket to this PID, or an empty TCP result proves nothing.
+          unix_listeners = machine.succeed("ss -Hlxp")
+          owned_unix = [line for line in unix_listeners.splitlines() if marker in line]
+          assert any("supervisor.sock" in line for line in owned_unix), unix_listeners
+          listeners = machine.succeed("ss -Hltnp")
           owned = [line for line in listeners.splitlines() if marker in line]
           assert owned == [], owned
 
@@ -336,5 +342,20 @@ pkgs.testers.runNixOSTest {
       assert json.loads(machine.succeed("cat " + shlex.quote(direct_state_dir + "/recovery.json")))["session_id"] == direct_session_id
       machine.succeed("test -f " + shlex.quote(direct_worktree + "/explicit-recovery.txt"))
       machine.succeed("test ! -e /home/alice/direct-work/explicit-recovery.txt")
+
+      # Another local user cannot use the owner-only socket, even with every
+      # parent directory made traversable so only the socket mode decides.
+      owner_mode = machine.succeed("stat -c '%a %U' " + shlex.quote(socket_path)).strip()
+      assert owner_mode == "600 alice", owner_mode
+      parent = os.path.dirname(socket_path)
+      while parent not in ("/", "/home"):
+          machine.succeed("chmod o+x " + shlex.quote(parent))
+          parent = os.path.dirname(parent)
+      machine.succeed("runuser -u nobody -- test -S " + shlex.quote(socket_path))
+      machine.fail(
+          "runuser -u nobody -- ${curlExe} --fail --silent --show-error --unix-socket " +
+          shlex.quote(socket_path) + " http://localhost/api/v1/detached/status"
+      )
+      api("GET", "/api/v1/detached/status")
     '';
 }
