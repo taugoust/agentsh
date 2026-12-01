@@ -673,6 +673,7 @@ func (a *App) wrapInitCore(
 			return types.WrapInitResponse{}, http.StatusServiceUnavailable, privateErr
 		}
 		seccompCfg.CommandJail.PrivateDirectories = privateDirs
+		admitCompositionPrivateDirectories(&seccompCfg)
 		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 

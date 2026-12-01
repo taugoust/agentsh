@@ -658,3 +658,78 @@ func TestCommandWorkingDirUnderTmp(t *testing.T) {
 		t.Fatalf("shadow session working dir under /tmp = %q", got)
 	}
 }
+
+// The wrapper publishes the session tmp at /tmp and /var/tmp, and each
+// writable private tmpfs, with the rights the jail holds on it. Composition
+// admits them at those paths as it admits the session tmp. The read-only
+// /run/user gets no root, and a list root of / admits nothing.
+func TestAdmitCompositionPrivateDirectories(t *testing.T) {
+	const sessionTmp = "/var/lib/agentsh/sessions/s1/tmp"
+	cfg := seccompWrapperConfig{
+		SandboxComposition:      bubblewrapCompositionMode,
+		Workspace:               "/work",
+		CompositionAllowRead:    []string{"/nix/store", sessionTmp},
+		CompositionAllowWrite:   []string{"/var/lib/agentsh/sessions/**"},
+		CompositionAllowExecute: []string{"/nix/store"},
+		CompositionAllowList:    []string{"/"},
+		CommandJail: &commandJailConfig{
+			Required: true,
+			PrivateDirectories: []commandJailPrivateDirectory{
+				{Path: "/tmp", Source: sessionTmp},
+				{Path: "/var/tmp", Source: sessionTmp},
+				{Path: "/dev/shm", Writable: true},
+				{Path: "/run/user"},
+				{Path: "/run/user/1000", Writable: true},
+			},
+		},
+	}
+	admitCompositionPrivateDirectories(&cfg)
+	for _, check := range []struct {
+		name      string
+		got, want []string
+	}{
+		{"read", cfg.CompositionAllowRead, []string{"/nix/store", sessionTmp, "/tmp", "/var/tmp"}},
+		{"write", cfg.CompositionAllowWrite, []string{
+			"/var/lib/agentsh/sessions/**", "/tmp", "/var/tmp", "/dev/shm", "/run/user/1000",
+		}},
+		{"execute", cfg.CompositionAllowExecute, []string{"/nix/store"}},
+		{"list", cfg.CompositionAllowList, []string{"/"}},
+	} {
+		if !reflect.DeepEqual(check.got, check.want) {
+			t.Errorf("%s roots = %v, want %v", check.name, check.got, check.want)
+		}
+	}
+
+	// A session tmp in the workspace is covered by the workspace root.
+	cfg = seccompWrapperConfig{
+		SandboxComposition: bubblewrapCompositionMode,
+		Workspace:          "/work",
+		CommandJail: &commandJailConfig{
+			Required: true,
+			PrivateDirectories: []commandJailPrivateDirectory{
+				{Path: "/tmp", Source: "/work/.tmp"},
+			},
+		},
+	}
+	admitCompositionPrivateDirectories(&cfg)
+	for name, got := range map[string][]string{
+		"read": cfg.CompositionAllowRead, "write": cfg.CompositionAllowWrite,
+		"execute": cfg.CompositionAllowExecute,
+	} {
+		if !reflect.DeepEqual(got, []string{"/tmp"}) {
+			t.Errorf("workspace %s roots = %v, want [/tmp]", name, got)
+		}
+	}
+	if len(cfg.CompositionAllowList) != 0 {
+		t.Errorf("workspace list roots = %v, want none", cfg.CompositionAllowList)
+	}
+
+	// Without composition nothing changes.
+	cfg = seccompWrapperConfig{CommandJail: &commandJailConfig{
+		PrivateDirectories: []commandJailPrivateDirectory{{Path: "/dev/shm", Writable: true}},
+	}}
+	admitCompositionPrivateDirectories(&cfg)
+	if len(cfg.CompositionAllowWrite) != 0 {
+		t.Errorf("roots without composition = %v", cfg.CompositionAllowWrite)
+	}
+}

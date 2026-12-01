@@ -308,6 +308,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			return &wrapperSetupResult{wrappedReq: req, setupErr: privateErr}
 		}
 		seccompCfg.CommandJail.PrivateDirectories = privateDirs
+		admitCompositionPrivateDirectories(&seccompCfg)
 		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
 	cfgJSON, marshalErr := json.Marshal(seccompCfg)

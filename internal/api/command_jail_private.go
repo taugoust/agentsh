@@ -217,6 +217,79 @@ func (a *App) commandJailPrivateDirectories(
 	return dirs, nil
 }
 
+// admitCompositionPrivateDirectories lets composition use the jail's
+// private directories as a jailed command can. The wrapper publishes each
+// one at its path in the jail, with the Landlock rights the jail holds on
+// the mounted directory, and the broker refuses rights outside its roots.
+// A directory bound from a source, such as the session tmp at /tmp, gets
+// the roots that cover its source. A writable tmpfs, which the jail gives
+// a Landlock write rule, gets a write root.
+func admitCompositionPrivateDirectories(cfg *seccompWrapperConfig) {
+	if cfg == nil || cfg.SandboxComposition == "" || cfg.CommandJail == nil {
+		return
+	}
+	for _, dir := range cfg.CommandJail.PrivateDirectories {
+		if dir.Source == "" {
+			if dir.Writable {
+				cfg.CompositionAllowWrite = appendCompositionRoot(
+					cfg.CompositionAllowWrite, dir.Path)
+			}
+			continue
+		}
+		// The broker adds the workspace to every root list but the list one,
+		// and a list root of / admits no source.
+		for _, class := range []struct {
+			roots *[]string
+			list  bool
+		}{
+			{&cfg.CompositionAllowRead, false},
+			{&cfg.CompositionAllowWrite, false},
+			{&cfg.CompositionAllowExecute, false},
+			{&cfg.CompositionAllowList, true},
+		} {
+			roots := *class.roots
+			if !class.list && cfg.Workspace != "" {
+				roots = append([]string{cfg.Workspace}, roots...)
+			}
+			if compositionRootsCover(roots, dir.Source, class.list) {
+				*class.roots = appendCompositionRoot(*class.roots, dir.Path)
+			}
+		}
+	}
+}
+
+// compositionRootsCover reports whether path is one of roots or below one.
+// A root that is a glob counts from its static prefix, as the broker reads
+// it. skipSlash leaves out a root of /.
+func compositionRootsCover(roots []string, path string, skipSlash bool) bool {
+	for _, root := range roots {
+		if index := strings.IndexAny(root, "*?["); index >= 0 {
+			root = strings.TrimSuffix(root[:index], string(filepath.Separator))
+			if root == "" {
+				root = string(filepath.Separator)
+			}
+		}
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		root = filepath.Clean(root)
+		if skipSlash && root == string(filepath.Separator) {
+			continue
+		}
+		if path == root || pathWithinRoot(path, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendCompositionRoot(roots []string, path string) []string {
+	if slices.Contains(roots, path) {
+		return roots
+	}
+	return append(roots, path)
+}
+
 // commandJailWritableWithoutApproval reports whether the file policy lets a
 // command write path, and for a directory create and delete in it, without
 // approval.
