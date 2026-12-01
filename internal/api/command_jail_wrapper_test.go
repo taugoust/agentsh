@@ -140,6 +140,8 @@ func TestRequireCommandJailWrapperProbesOncePerBinary(t *testing.T) {
 // TestStrictJailRefusesOldWrapper checks both strict launch paths: commands
 // the supervisor starts and client-spawned agent wraps.
 func TestStrictJailRefusesOldWrapper(t *testing.T) {
+	// The wrapper log lives in the state dir. Keep it out of the build HOME.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	old := oldTestWrapper(t)
 	enabled := true
 	cfg := &config.Config{}
