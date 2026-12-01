@@ -166,6 +166,21 @@ func extractLegacyFileArgs(args SyscallArgs) FileArgs {
 	}
 }
 
+// legacyFollowsFinalSymlink reports whether a legacy file syscall follows a
+// symlink in the last component of its primary path.
+func legacyFollowsFinalSymlink(nr int32, args FileArgs) bool {
+	switch nr {
+	case unix.SYS_OPEN:
+		return opensFollowFinalSymlink(args.Flags)
+	case unix.SYS_CREAT, unix.SYS_CHMOD, unix.SYS_CHOWN:
+		return true
+	default:
+		// mkdir, rmdir, unlink, rename, link and symlink act on the last
+		// component itself.
+		return false
+	}
+}
+
 // legacySyscallToOperation maps a legacy file syscall to a policy operation string.
 func legacySyscallToOperation(nr int32, flags uint32) string {
 	switch nr {

@@ -448,27 +448,26 @@ func expandSocketGlobDepth(
 // privateTmpToolPath maps a /tmp or /var/tmp path of a file tool request to
 // the session temporary directory that strict jails see there. Paths in the
 // workspace or another directory a jail keeps at its real path are left
-// alone. The policy judges the path as the request and the jail name it.
-func (a *App) privateTmpToolPath(
-	s *session.Session,
-	virtual string,
-) (resolvedToolPath, bool, error) {
+// alone. The policy judges the path both as the request and the jail name
+// it and as the session directory it is. resolveToolFileTarget refuses a
+// target that leaves the session temporary directory.
+func (a *App) privateTmpToolPath(s *session.Session, virtual string) (resolvedToolPath, bool) {
 	if a == nil || s == nil || !commandJailRequired(a.cfg) {
-		return resolvedToolPath{}, false, nil
+		return resolvedToolPath{}, false
 	}
 	source, targets := sessionPrivateTmp(s)
 	if source == "" {
-		return resolvedToolPath{}, false, nil
+		return resolvedToolPath{}, false
 	}
 	clean := filepath.Clean(filepath.FromSlash(virtual))
 	if !filepath.IsAbs(clean) {
-		return resolvedToolPath{}, false, nil
+		return resolvedToolPath{}, false
 	}
 	// The jail keeps these at their real paths, also below /tmp.
 	kept := append([]string{source}, commandJailStatePreserve(a.cfg, s, false)...)
 	for _, path := range kept {
 		if clean == path || pathWithinRoot(clean, path) {
-			return resolvedToolPath{}, false, nil
+			return resolvedToolPath{}, false
 		}
 	}
 	for _, target := range append(append([]string(nil), commandJailTmpDirs...), targets...) {
@@ -477,20 +476,18 @@ func (a *App) privateTmpToolPath(
 		}
 		rel, err := filepath.Rel(target, clean)
 		if err != nil {
-			return resolvedToolPath{}, false, err
+			return resolvedToolPath{}, false
 		}
 		real := filepath.Clean(filepath.Join(source, rel))
 		if real != source && !pathWithinRoot(real, source) {
-			return resolvedToolPath{}, false, nil
-		}
-		if err := ensureToolPathNoSymlinkEscape(real, source); err != nil {
-			return resolvedToolPath{}, false, err
+			return resolvedToolPath{}, false
 		}
 		return resolvedToolPath{
-			Real:       real,
-			Virtual:    filepath.ToSlash(clean),
-			PolicyPath: clean,
-		}, true, nil
+			Real:        real,
+			Virtual:     filepath.ToSlash(clean),
+			policyPaths: []string{clean},
+			tmpRoot:     source,
+		}, true
 	}
-	return resolvedToolPath{}, false, nil
+	return resolvedToolPath{}, false
 }

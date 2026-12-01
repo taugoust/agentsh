@@ -42,41 +42,12 @@ var errNoNSpid = errors.New("no NSpid entry")
 // that exits and leaves its pid to another process is refused instead of
 // being judged by the new process.
 func ClassifyConn(conn net.Conn, opts Options) Verdict {
-	unixConn, ok := conn.(*net.UnixConn)
-	if !ok || unixConn == nil {
-		return refused("connection is not a unix socket")
-	}
-	raw, err := unixConn.SyscallConn()
+	peer, err := Pin(conn)
 	if err != nil {
-		return refused("read peer socket: " + err.Error())
+		return refused(err.Error())
 	}
-	pid, pidfd := 0, -1
-	var credErr, pidfdErr error
-	if err := raw.Control(func(fd uintptr) {
-		ucred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-		if err != nil {
-			credErr = err
-			return
-		}
-		pid = int(ucred.Pid)
-		if peerPIDFDDisabled {
-			pidfdErr = unix.ENOPROTOOPT
-			return
-		}
-		pidfd, pidfdErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
-	}); err != nil {
-		return refused("read peer socket: " + err.Error())
-	}
-	if pidfdErr != nil {
-		pidfd = -1
-	}
-	if pidfd >= 0 {
-		defer unix.Close(pidfd)
-	}
-	if credErr != nil {
-		return refused("read peer credentials: " + credErr.Error())
-	}
-	return classify(procRoot, pid, pidfd, pidfdErr, opts)
+	defer peer.Close()
+	return peer.Classify(opts)
 }
 
 // classify decides from procfs whether peer pid runs in a deeper pid
@@ -166,6 +137,25 @@ func readNSpidDepth(path string) (int, error) {
 		}
 	}
 	return 0, errNoNSpid
+}
+
+// readPIDFDPid returns the Pid line of a pidfd's fdinfo. It is -1 once the
+// process has been reaped and 0 when it is outside procfs's pid namespace.
+func readPIDFDPid(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Pid:"); ok {
+			pid, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err != nil {
+				return 0, fmt.Errorf("parse pidfd pid: %w", err)
+			}
+			return pid, nil
+		}
+	}
+	return 0, errors.New("not a pidfd")
 }
 
 // readPIDFDInfo returns the pid and NSpid depth from a pidfd's fdinfo. Pid is

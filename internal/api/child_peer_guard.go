@@ -29,13 +29,21 @@ import (
 // parent, so the group and ancestry matches are safe against reuse too. Revoked
 // records are ignored.
 //
+// The peer is pinned when its connection is accepted. Where the kernel offers
+// SO_PEERPIDFD the pin holds a pidfd for the process that connected. After
+// reading /proc the guard confirms through the pin that this process still
+// exists. A peer that exited and left its PID to another process is then
+// refused like a peer whose /proc entry is gone, instead of being judged as
+// the new process. Kernels before 6.5 have no SO_PEERPIDFD, and there the
+// guard goes by the PID alone.
+//
 // The guard fails closed. While any child record exists, a peer whose /proc
 // entry cannot be read (it exited after connecting, or it is hidden) is
-// refused. So is a peer with an unreadable ancestor that could hide a child
-// above it. Other users' processes, such as sudo or a root sshd, are
-// unreadable only when /proc is mounted with hidepid. Such an
-// ancestor X, reached from the readable process Y just below it, cannot hide
-// a child when
+// refused. So is a pinned peer that no longer exists, and so is a peer with
+// an unreadable ancestor that could hide a child above it. Other users'
+// processes, such as sudo or a root sshd, are unreadable only when /proc is
+// mounted with hidepid. Such an ancestor X, reached from the readable
+// process Y just below it, cannot hide a child when
 //   - X is an ancestor of this supervisor. Every child is below the
 //     supervisor, so no child is X or above it.
 //   - Y started before every child's process. A descendant is always
@@ -264,7 +272,7 @@ func (a *App) childPeerGuard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		matches, err := a.childPeerMatches(r.Context(), peer.PID)
+		matches, err := a.childPeerMatches(r.Context(), peer)
 		if err != nil {
 			writeChildPeerLookupError(w, err)
 			return
@@ -364,9 +372,13 @@ func childPeerIdentityFromRequest(r *http.Request) (childPeerIdentity, bool) {
 	return identity, ok
 }
 
-// childPeerMatches returns the active child capability records peerPID
-// belongs to.
-func (a *App) childPeerMatches(ctx context.Context, peerPID int) ([]childPeerIdentity, error) {
+// childPeerMatches returns the active child capability records peer belongs
+// to.
+func (a *App) childPeerMatches(
+	ctx context.Context,
+	peer unixHTTPPeer,
+) ([]childPeerIdentity, error) {
+	peerPID := peer.PID
 	deadline := time.Now().Add(childPeerReadyWait)
 	for {
 		candidates, pending := a.childPeerCandidates()
@@ -375,6 +387,12 @@ func (a *App) childPeerMatches(ctx context.Context, peerPID int) ([]childPeerIde
 		}
 		lineage, ok := readProcessLineage(peerPID, childPeerMaxAncestors)
 		if !ok {
+			return nil, errChildPeerUnidentified
+		}
+		// The PID is not reused while the pinned process exists, even as a
+		// zombie. So if it still exists now, everything read above about
+		// peerPID belongs to it.
+		if peer.pinnedPeerGone() {
 			return nil, errChildPeerUnidentified
 		}
 		// A child is started before its capability is bound to its PID. Any

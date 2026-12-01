@@ -82,7 +82,8 @@ func runOwnedSubagentProcessWithStart(
 	}
 
 	pid := cmd.Process.Pid
-	_ = killProcess(pid)
+	// The subagent Pi process is not an agentsh-unixwrap wrapper.
+	_ = killProcess(pid, false)
 	if gracePeriod <= 0 {
 		gracePeriod = subagentTerminationGracePeriod
 	}
