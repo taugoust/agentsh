@@ -214,6 +214,15 @@ func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine
 		}
 		e.compiledFileRules = append(e.compiledFileRules, cr)
 	}
+	// Aliases are judged against the written patterns alone, so compute
+	// them all before adding any.
+	aliases := make([][]glob.Glob, len(e.compiledFileRules))
+	for i, cr := range e.compiledFileRules {
+		aliases[i] = e.fileRuleAliasGlobs(cr.rule)
+	}
+	for i := range e.compiledFileRules {
+		e.compiledFileRules[i].globs = append(e.compiledFileRules[i].globs, aliases[i]...)
+	}
 
 	for _, r := range p.NetworkRules {
 		cr := compiledNetworkRule{

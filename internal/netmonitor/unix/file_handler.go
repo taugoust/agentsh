@@ -96,6 +96,11 @@ type FilePolicyObligation struct {
 	CompositionSource  bool
 	LoaderSafeOverride bool
 	ResolutionError    string
+	// CoveredBy names the resolved-target obligation whose approval stands
+	// for this one. See coverSameRuleApprovals.
+	CoveredBy FilePolicyAttribution
+	// coveredBy is the index of that obligation plus one, or zero.
+	coveredBy int
 }
 
 // PreparedFileDecision is the nonblocking result of FileHandler.Prepare.
@@ -120,7 +125,7 @@ func (p PreparedFileDecision) HasUnresolvedApprovals() bool {
 		return false
 	}
 	for _, obligation := range p.Obligations {
-		if !obligation.LoaderSafeOverride &&
+		if !obligation.LoaderSafeOverride && obligation.coveredBy == 0 &&
 			fileDecisionNeedsApproval(obligation.FilePolicyDecision) {
 			return true
 		}
@@ -567,6 +572,8 @@ func (h *FileHandler) Prepare(ctx context.Context, req FileRequest) PreparedFile
 		}
 	}
 
+	coverSameRuleApprovals(obligations)
+
 	prepared := PreparedFileDecision{
 		Request:     req,
 		Obligations: obligations,
@@ -639,7 +646,7 @@ func (h *FileHandler) Resolve(
 	var resolutionErr error
 	for i := range prepared.Obligations {
 		obligation := &prepared.Obligations[i]
-		if obligation.LoaderSafeOverride ||
+		if obligation.LoaderSafeOverride || obligation.coveredBy != 0 ||
 			!fileDecisionNeedsApproval(obligation.FilePolicyDecision) {
 			continue
 		}
@@ -696,6 +703,19 @@ func (h *FileHandler) Resolve(
 		}
 	}
 
+	for i := range prepared.Obligations {
+		obligation := &prepared.Obligations[i]
+		if obligation.coveredBy == 0 ||
+			!fileDecisionNeedsApproval(obligation.FilePolicyDecision) {
+			continue
+		}
+		obligation.EffectiveDecision = "deny"
+		if strings.EqualFold(
+			prepared.Obligations[obligation.coveredBy-1].EffectiveDecision, "allow",
+		) {
+			obligation.EffectiveDecision = "allow"
+		}
+	}
 	prepared.eventDecision = dominantFilePolicyDecision(prepared.Obligations)
 	if resolutionFailed {
 		prepared.result = FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}
@@ -921,6 +941,48 @@ func newFilePolicyObligation(
 	}
 }
 
+// coveredAttribution pairs each request path with the resolved target that
+// names the file it reaches.
+var coveredAttribution = map[FilePolicyAttribution]FilePolicyAttribution{
+	FilePolicyVisiblePath:             FilePolicyResolvedTarget,
+	FilePolicySecondPath:              FilePolicyResolvedTargetSecond,
+	FilePolicyCompositionSource:       FilePolicyResolvedTargetSource,
+	FilePolicyCompositionSourceSecond: FilePolicyResolvedTargetSourceSecond,
+}
+
+// coverSameRuleApprovals collapses the approvals of a path and its resolved
+// target into one when both match the same approve rule for the same
+// operation. The path's obligation is covered by the target's: only the
+// target is approved, scoped to the rule, the operation and the resolved
+// target, and the path takes the target's result. A cached approval of the
+// target therefore answers both on later accesses.
+func coverSameRuleApprovals(obligations []FilePolicyObligation) {
+	for i := range obligations {
+		obligation := &obligations[i]
+		want, ok := coveredAttribution[obligation.Attribution]
+		if !ok || obligation.LoaderSafeOverride ||
+			!fileDecisionNeedsApproval(obligation.FilePolicyDecision) {
+			continue
+		}
+		for j, target := range obligations {
+			if target.Attribution != want || target.LoaderSafeOverride ||
+				!strings.EqualFold(target.Decision, "approve") ||
+				target.Rule != obligation.Rule || target.Operation != obligation.Operation {
+				continue
+			}
+			obligation.CoveredBy = target.Attribution
+			obligation.coveredBy = j + 1
+			if !fileDecisionNeedsApproval(target.FilePolicyDecision) {
+				obligation.EffectiveDecision = "deny"
+				if strings.EqualFold(target.EffectiveDecision, "allow") {
+					obligation.EffectiveDecision = "allow"
+				}
+			}
+			break
+		}
+	}
+}
+
 func fileDecisionNeedsApproval(dec FilePolicyDecision) bool {
 	return strings.EqualFold(dec.Decision, "approve") &&
 		strings.EqualFold(dec.EffectiveDecision, "approve")
@@ -990,6 +1052,9 @@ func filePolicyObligationAuditFields(obligations []FilePolicyObligation) []map[s
 		}
 		if obligation.LoaderSafeOverride {
 			entry["loader_safe_override"] = true
+		}
+		if obligation.CoveredBy != "" {
+			entry["covered_by"] = string(obligation.CoveredBy)
 		}
 		if obligation.ResolutionError != "" {
 			entry["resolution_error"] = obligation.ResolutionError
