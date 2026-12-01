@@ -2,6 +2,7 @@ package pty
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +31,25 @@ func startPTYForTest(t *testing.T, req StartRequest) *Session {
 		}
 	}()
 	return s
+}
+
+// Once Wait has reaped the leader, its PID may belong to another process, so
+// Signal sends nothing and drops the leader's pidfd.
+func TestEngine_SignalAfterWaitSendsNothing(t *testing.T) {
+	for _, leaderOnly := range []bool{false, true} {
+		s := startPTYForTest(t, StartRequest{Command: "true", SignalLeaderOnly: leaderOnly})
+		if s.pidfd < 0 {
+			t.Log("no pidfd support, checking the waited flag only")
+		}
+		_, _ = s.Wait()
+		if err := s.Signal(syscall.SIGTERM); !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("leaderOnly=%t: Signal after Wait = %v, want ErrProcessDone",
+				leaderOnly, err)
+		}
+		if s.pidfd != -1 {
+			t.Fatalf("leaderOnly=%t: pidfd = %d after Wait, want closed", leaderOnly, s.pidfd)
+		}
+	}
 }
 
 func TestEngine_SignalledExitReportsShellStatus(t *testing.T) {

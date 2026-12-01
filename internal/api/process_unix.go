@@ -16,19 +16,15 @@ import (
 // (agentsh-unixwrap, see internal/signalrelay) gets a relayed signal alone and
 // passes it on to its group. Signalling the group as well would deliver it
 // twice. Every other signal, SIGKILL in particular, goes to the whole group.
-// So does a relayed signal once the wrapper no longer leads its group as a
-// live process: it has exited or its PID was reused, so nothing would relay
-// (see signalrelay.SignalWrapper).
+// So does a relayed signal once the wrapper has exited or ignores it, so
+// nothing would relay. The process is pinned with a pidfd, so a reused PID is
+// never signalled, and a process that is already gone is not signalled at all
+// (see signalrelay.SignalCommandPID).
 func signalCommand(pid int, sig syscall.Signal, relaysSignals bool) error {
 	if pid <= 0 {
 		return nil
 	}
-	if relaysSignals {
-		if sent, err := signalrelay.SignalWrapper(pid, sig); sent {
-			return err
-		}
-	}
-	return syscall.Kill(-pid, sig)
+	return signalrelay.SignalCommandPID(pid, sig, relaysSignals)
 }
 
 // killProcess sends SIGTERM once to every process of a command's group.

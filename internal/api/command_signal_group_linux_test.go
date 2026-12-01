@@ -3,6 +3,7 @@
 package api
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,29 +106,32 @@ func TestSignalCommand_PlainCommandGroupGetsSIGTERM(t *testing.T) {
 }
 
 // Once a relaying wrapper has exited, nothing relays a signal sent to it
-// alone. Its group members still get SIGTERM, whether the wrapper's PID is
-// still recorded because it is not reaped yet or it has been reaped.
+// alone. While its PID is still recorded because it is not reaped yet, its
+// group members get SIGTERM through the group.
 func TestSignalCommand_ExitedWrapperFallsBackToGroup(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		reaped bool
-	}{
-		{name: "unreaped"},
-		{name: "reaped", reaped: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			group := startPlainGroup(t, true)
-			group.waitLeaderExited()
-			pid := group.cmd.Process.Pid
-			if tc.reaped {
-				_ = group.cmd.Wait()
-			}
-			if err := signalCommand(pid, syscall.SIGTERM, true); err != nil {
-				t.Fatal(err)
-			}
-			if got := group.memberSIGTERMs(); got != "1" {
-				t.Fatalf("member SIGTERM deliveries = %s, want 1", got)
-			}
-		})
+	group := startPlainGroup(t, true)
+	group.waitLeaderExited()
+	if err := signalCommand(group.cmd.Process.Pid, syscall.SIGTERM, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := group.memberSIGTERMs(); got != "1" {
+		t.Fatalf("member SIGTERM deliveries = %s, want 1", got)
+	}
+}
+
+// A reaped wrapper's PID may already belong to another process, so nothing
+// is signalled by that number and the result is ESRCH, which exec_bash signal
+// reports as a finished command.
+func TestSignalCommand_ReapedWrapperIsNotSignalledByNumber(t *testing.T) {
+	group := startPlainGroup(t, true)
+	group.waitLeaderExited()
+	pid := group.cmd.Process.Pid
+	_ = group.cmd.Wait()
+	if err := signalCommand(pid, syscall.SIGTERM, true); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("err = %v, want ESRCH", err)
+	}
+	settle()
+	if _, err := os.Stat(filepath.Join(group.dir, "count")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("member was signalled: %v", err)
 	}
 }
