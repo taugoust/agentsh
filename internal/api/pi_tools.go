@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -1435,7 +1436,8 @@ type pathApproval struct {
 
 // enforceFilePolicyPaths checks file policy for paths that all name target,
 // and applies the strictest decision: a deny for any path wins. Otherwise each
-// path that needs approval is approved on its own, the requested path first;
+// path that needs approval is approved on its own, the requested path first,
+// except that the paths matching the same rule as target share its approval;
 // the approval for target names the file that is actually opened.
 func (a *App) enforceFilePolicyPaths(
 	ctx context.Context,
@@ -1468,15 +1470,9 @@ func (a *App) enforceFilePolicyPaths(
 			dec.EffectiveDecision != types.DecisionApprove {
 			continue
 		}
-		// Besides the requested path and the target, a path names the target
-		// under the unresolved workspace mount path. One approval covers both.
-		if path != paths[0] && path != target && len(pending) > 0 &&
-			pending[len(pending)-1].path == target &&
-			pending[len(pending)-1].decision.Rule == dec.Rule {
-			continue
-		}
 		pending = append(pending, pathApproval{path: path, decision: dec})
 	}
+	pending = collapseTargetApprovals(pending, target)
 	if len(pending) == 0 {
 		return http.StatusOK, nil
 	}
@@ -1528,6 +1524,21 @@ func (a *App) enforceFilePolicyPaths(
 		}
 	}
 	return http.StatusOK, nil
+}
+
+// collapseTargetApprovals drops the approvals of paths that match the same
+// approve rule as target. They all name the file that is opened, so one
+// approval, scoped to the rule, the operation and target, covers them, and
+// a stored approval of target answers them all on later requests.
+func collapseTargetApprovals(pending []pathApproval, target string) []pathApproval {
+	i := slices.IndexFunc(pending, func(p pathApproval) bool { return p.path == target })
+	if i < 0 {
+		return pending
+	}
+	rule := pending[i].decision.Rule
+	return slices.DeleteFunc(pending, func(p pathApproval) bool {
+		return p.path != target && p.decision.Rule == rule
+	})
 }
 
 // requestToolFileApproval asks for approval of one path.

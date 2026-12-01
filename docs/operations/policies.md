@@ -83,6 +83,42 @@ file_rules:
     decision: deny
 ```
 
+### Symlinks in Rule Paths
+
+File policy is checked on the path a command uses and on the symlink target
+it reaches. A rule path written through a symlinked directory therefore also
+matches under its resolved name. When the literal part of a pattern (after
+variable expansion and up to the first glob character) contains a symlink,
+the pattern with that part resolved is added to the same rule. For example,
+with `/scratch -> /zroot/scratch-real` and `HOME=/scratch/theo`, the rule
+`${HOME}/.ssh/**` also matches `/zroot/scratch-real/theo/.ssh/**`. A match
+through the resolved name reports the same rule. Directories below the
+deepest existing one are kept as written. Links are resolved when the policy
+is loaded or reloaded and when a session compiles its policy, as the server
+sees them.
+
+Deny and approve rules get the resolved pattern through any link, so they
+cannot be bypassed through the resolved name. Other rules, such as allow,
+redirect, soft_delete and audit, widen access, so they get it only when the
+session cannot replace the links. The resolved pattern is left out, with a
+warning in the server log, when the written policy (without any resolved
+patterns) gives anything but deny or approve for creating, deleting,
+renaming, linking or writing one of the links in the prefix or a directory
+above one. Otherwise an agent could delete an allowed directory, put a link
+to a protected directory in its place and have the next policy build allow
+the protected directory. A root-owned link such as `/scratch` qualifies
+because the policy protects it, not because of its owner.
+
+If the links cannot be resolved, for example because of a permission error,
+the rule keeps only its written paths; for deny and approve rules this is
+logged as a warning.
+
+When the path a command uses and the target it reaches match the same
+approve rule, one approval is requested, scoped to the rule, the operation
+and the resolved target. A remembered approval of the target answers later
+accesses through either name. When they match different rules, each is
+approved.
+
 ## Server Configuration
 
 ### Project Root Detection Settings
