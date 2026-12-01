@@ -155,15 +155,15 @@ func settle() { time.Sleep(300 * time.Millisecond) }
 // Bash runs a pending trap once however often the signal arrived, so a copy
 // sent to the whole group and the relayed copy could merge into one count.
 // Holding the relay keeps them apart.
-func (r *relayingCommand) holdRelay() {
-	r.t.Helper()
-	if err := syscall.Kill(r.pid, syscall.SIGSTOP); err != nil {
-		r.t.Fatal(err)
+func holdRelay(t *testing.T, wrapperPID int) {
+	t.Helper()
+	if err := syscall.Kill(wrapperPID, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for processState(r.pid) != 'T' {
+	for processState(wrapperPID) != 'T' {
 		if time.Now().After(deadline) {
-			r.t.Fatal("wrapper did not stop")
+			t.Fatal("wrapper did not stop")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -171,12 +171,22 @@ func (r *relayingCommand) holdRelay() {
 
 // releaseRelay lets a signal sent to the whole group reach the command first,
 // then resumes the wrapper so it relays what it received.
+func releaseRelay(t *testing.T, wrapperPID int) {
+	t.Helper()
+	settle()
+	if err := syscall.Kill(wrapperPID, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *relayingCommand) holdRelay() {
+	r.t.Helper()
+	holdRelay(r.t, r.pid)
+}
+
 func (r *relayingCommand) releaseRelay() {
 	r.t.Helper()
-	settle()
-	if err := syscall.Kill(r.pid, syscall.SIGCONT); err != nil {
-		r.t.Fatal(err)
-	}
+	releaseRelay(r.t, r.pid)
 }
 
 // processState returns the state letter from /proc/<pid>/stat, or 0.

@@ -102,9 +102,13 @@ func TestExecBashSignal_RelayingWrapperDeliversOnce(t *testing.T) {
 	entry.setCommandID("cmd-relay")
 	entry.markStarted(true)
 
+	// Hold the relay so that a copy sent to the whole group would be counted
+	// apart from the relayed one (see holdRelay).
+	holdRelay(t, wrapper.Process.Pid)
 	if response := f.sendSignal(t, backgroundRequestB, "SIGINT"); !response.Signalled {
 		t.Fatalf("signal response = %+v", response)
 	}
+	releaseRelay(t, wrapper.Process.Pid)
 	waitForChildLanePath(t, filepath.Join(dir, "count"))
 	time.Sleep(300 * time.Millisecond)
 	if err := os.WriteFile(filepath.Join(dir, "stop"), nil, 0o600); err != nil {

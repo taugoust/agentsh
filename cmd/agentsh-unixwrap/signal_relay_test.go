@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,7 +23,8 @@ const (
 
 // signalRelayScript traps $TRAPSIG, counts every delivery and records the
 // count until the test creates the stop file. With EXIT_ON_TRAP it exits on
-// the first delivery; with SELF_KILL it signals its own process group once.
+// the first delivery; with SELF_KILL it signals its own process group once
+// the test creates the fire file.
 const signalRelayScript = `n=0
 if [ -n "$EXIT_ON_TRAP" ]; then
   trap 'echo 1 > "$DIR/count"; exit 0' "$TRAPSIG"
@@ -30,7 +32,10 @@ else
   trap 'n=$((n+1)); echo "$n" > "$DIR/count"' "$TRAPSIG"
 fi
 : > "$DIR/ready"
-if [ -n "$SELF_KILL" ]; then kill -s "$TRAPSIG" 0; fi
+if [ -n "$SELF_KILL" ]; then
+  while [ ! -e "$DIR/fire" ]; do sleep 0.02; done
+  kill -s "$TRAPSIG" 0
+fi
 while [ ! -e "$DIR/stop" ]; do sleep 0.02; done
 echo "$n" > "$DIR/count"
 `
@@ -142,6 +147,50 @@ func (r *signalRelayRun) waitFile(name string) {
 	}
 }
 
+// holdRelay stops the wrapper so that it relays nothing until releaseRelay.
+// Bash runs a pending trap once however often the signal arrived, so a copy
+// that reached the whole group and a wrongly relayed copy could merge into
+// one count. Holding the relay keeps them apart.
+func (r *signalRelayRun) holdRelay() {
+	r.t.Helper()
+	pid := r.cmd.Process.Pid
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		r.t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for processState(pid) != 'T' {
+		if time.Now().After(deadline) {
+			r.t.Fatal("wrapper did not stop")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// releaseRelay lets the group's own copy reach the command first, then
+// resumes the wrapper so it handles what it received.
+func (r *signalRelayRun) releaseRelay() {
+	r.t.Helper()
+	r.waitFile("count")
+	time.Sleep(300 * time.Millisecond)
+	if err := syscall.Kill(r.cmd.Process.Pid, syscall.SIGCONT); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// processState returns the state letter from /proc/<pid>/stat, or 0.
+func processState(pid int) byte {
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0
+	}
+	stat := string(raw)
+	end := strings.LastIndexByte(stat, ')')
+	if end < 0 || end+2 >= len(stat) {
+		return 0
+	}
+	return stat[end+2]
+}
+
 // finish leaves room for a duplicate delivery, stops the command and returns
 // the number of trapped deliveries.
 func (r *signalRelayRun) finish() string {
@@ -244,6 +293,11 @@ func TestSignalRelay_DirectSignalReachesCommandOnce(t *testing.T) {
 // the wrapper does not relay it again.
 func TestSignalRelay_GroupSignalFromMemberIsNotRelayed(t *testing.T) {
 	run := startSignalRelayWrapper(t, signalRelayOptions{signal: "INT", selfKill: true})
+	run.holdRelay()
+	if err := os.WriteFile(filepath.Join(run.dir, "fire"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run.releaseRelay()
 	if got := run.finish(); got != "1" {
 		t.Fatalf("SIGINT deliveries = %s, want 1", got)
 	}
@@ -267,9 +321,11 @@ func TestSignalRelay_TerminalInterruptReachesCommandOnce(t *testing.T) {
 		}
 	}()
 	run := startSignalRelayWrapper(t, signalRelayOptions{signal: "INT", terminal: slave})
+	run.holdRelay()
 	if _, err := master.Write([]byte{0x03}); err != nil {
 		t.Fatal(err)
 	}
+	run.releaseRelay()
 	if got := run.finish(); got != "1" {
 		t.Fatalf("SIGINT deliveries = %s, want 1", got)
 	}
