@@ -86,7 +86,8 @@ func TestJailPrivateDirs(t *testing.T) {
 	bus := filepath.Join(own, "bus")
 	allowed := filepath.Join(own, "ok", "a.sock")
 	shadowed := filepath.Join(own, "ok", "no.sock")
-	for _, path := range []string{agent, master, tmux, bus, allowed, shadowed} {
+	manager := filepath.Join(own, "systemd", "private")
+	for _, path := range []string{agent, master, tmux, bus, allowed, shadowed, manager} {
 		privateJailTestSocket(t, path)
 	}
 	// A regular file and a symlink matched by an allowed glob are no sockets.
@@ -96,7 +97,15 @@ func TestJailPrivateDirs(t *testing.T) {
 	}
 
 	engine := privateJailTestEngine(t, []policy.UnixSocketRule{
-		{Name: "deny-shadowed", Paths: []string{shadowed}, Decision: "deny"},
+		// Same as base.yaml: an approval could be raced from an allowed path,
+		// so the systemd manager must stay hidden.
+		{
+			Name:       "base-systemd-private-sockets",
+			Paths:      []string{filepath.Join(runUser, "*", "systemd", "private")},
+			Operations: []string{"connect", "sendto"},
+			Decision:   "approve",
+		},
+		{Name: "deny-shadowed", Paths: []string{shadowed, bus}, Decision: "deny"},
 		{
 			Name:       "allow-agent",
 			Paths:      []string{agent},
@@ -114,6 +123,12 @@ func TestJailPrivateDirs(t *testing.T) {
 			Paths:      []string{tmux},
 			Operations: []string{"bind"},
 			Decision:   "allow",
+		},
+		{
+			Name:       "allow-run-later",
+			Paths:      []string{filepath.Join(runUser, "**")},
+			Operations: []string{"connect"},
+			Decision:   "audit",
 		},
 		{Name: "deny-run", Paths: []string{filepath.Join(base, "run", "**")}, Decision: "deny"},
 	})

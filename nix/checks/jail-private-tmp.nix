@@ -47,6 +47,13 @@ let
         decision: deny
 
     unix_socket_rules:
+      # Same as the base policy: approval could be raced from an allowed
+      # path, so this socket must stay hidden.
+      - name: base-systemd-private-sockets
+        paths: ["/run/user/*/systemd/private", "/run/systemd/private"]
+        operations: [connect, sendto]
+        decision: approve
+        timeout: 5s
       # Same shape as nix-config unix-sockets.nix piSupervised.
       - name: allow-agentsh-approval-ui-socket
         paths: ["/tmp/agentsh-approval-ui-*/approval-ui.sock"]

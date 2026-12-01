@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestUnixSocketConnectPatternsListsRulesThatMayAllowConnect(t *testing.T) {
+func TestUnixSocketConnectPatternsListsRulesThatAllowConnect(t *testing.T) {
 	engine, err := NewEngineWithVariables(&Policy{
 		Version: 1,
 		Name:    "patterns",
@@ -36,7 +36,8 @@ func TestUnixSocketConnectPatternsListsRulesThatMayAllowConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := engine.UnixSocketConnectPatterns()
-	want := []string{"/tmp/ssh-x/agent.1", "/tmp/ask-*/s.sock", "/srv/a.sock"}
+	// A rule that asks for approval does not count.
+	want := []string{"/tmp/ssh-x/agent.1", "/srv/a.sock"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("connect patterns = %v, want %v", got, want)
 	}
@@ -46,7 +47,7 @@ func TestUnixSocketConnectPatternsListsRulesThatMayAllowConnect(t *testing.T) {
 	}
 }
 
-func TestFileReadPatternsListsRulesThatMayAllowReads(t *testing.T) {
+func TestFileReadPatternsListsRulesThatAllowReads(t *testing.T) {
 	engine, err := NewEngineWithVariables(&Policy{
 		Version: 1,
 		Name:    "files",
@@ -72,7 +73,7 @@ func TestFileReadPatternsListsRulesThatMayAllowReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := engine.FileReadPatterns()
-	want := []string{"/run/user/1/pi/skills/**", "/o", "/a/**"}
+	want := []string{"/run/user/1/pi/skills/**", "/o"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("read patterns = %v, want %v", got, want)
 	}

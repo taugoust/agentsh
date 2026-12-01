@@ -225,10 +225,12 @@ func filterPathsOutsideHiddenPaths(paths []string, jail *commandJailConfig) []st
 }
 
 // commandJailAllowedSockets returns the sockets below roots that the policy
-// lets a command connect to. Exact rule paths are taken as they are and
-// globs are expanded below the roots. Each socket must belong to this user,
-// must not be reached through a symlink, and the policy, including the
-// session Nix daemon guard, must not deny connecting to it.
+// lets a command connect to without approval. Exact rule paths are taken as
+// they are and globs are expanded below the roots. Each socket must belong
+// to this user, must not be reached through a symlink, and the policy,
+// including the session Nix daemon guard, must allow connecting to it. A
+// socket that needs approval stays hidden: the unix socket check can be
+// raced from an allowed path, so a reachable socket is as good as allowed.
 func commandJailAllowedSockets(engine *policy.Engine, roots []string) []string {
 	if engine == nil || len(roots) == 0 {
 		return nil
@@ -279,7 +281,9 @@ func commandJailAllowedSockets(engine *policy.Engine, roots []string) []string {
 			continue
 		}
 		decision := engine.CheckUnixSocketTarget(path, info, nil, "connect")
-		if decision.EffectiveDecision == types.DecisionDeny {
+		if !policy.DecisionAllowsWithoutApproval(string(decision.PolicyDecision)) ||
+			decision.EffectiveDecision == types.DecisionDeny ||
+			decision.EffectiveDecision == types.DecisionApprove {
 			continue
 		}
 		sockets = append(sockets, path)
@@ -316,9 +320,10 @@ func globStaticPrefix(pattern string) (string, []string, bool) {
 }
 
 // commandJailAllowedFiles returns the directories and files below roots
-// that the file policy names for reading, such as a skills directory or an
-// ssh config in XDG_RUNTIME_DIR. Each one is the part of an allowing rule's
-// pattern before its first glob, strictly below a root. A pattern over a
+// that the file policy lets a command read without approval, such as a
+// skills directory or an ssh config in XDG_RUNTIME_DIR. Each one is the
+// part of an allowing rule's pattern before its first glob, strictly below
+// a root. A pattern over a
 // whole root, such as /tmp/**, brings back nothing. The jail's own file
 // enforcement still judges every access below a bound path.
 func commandJailAllowedFiles(engine *policy.Engine, roots []string) []string {
