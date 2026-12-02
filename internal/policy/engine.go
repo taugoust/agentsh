@@ -866,7 +866,9 @@ func (e *Engine) checkCommand(
 			// avoids rejecting benign wrapper-looking shell forms (for example
 			// `command -v a || command -v b`) on Linux while preserving the
 			// fail-closed behavior for platforms without inner exec policing.
-			if shellparse.IsShellCBypassAttempt(cur, curArgs) {
+			// With an allow-only policy there is no command restriction for
+			// this wrapper check to protect, so don't tighten shell behavior.
+			if e.hasRestrictiveCommandRule && shellparse.IsShellCBypassAttempt(cur, curArgs) {
 				if !execveEnforcementActive {
 					msg := "bypass attempt via unparsable shell-c wrapper"
 					if reason := shellparse.BypassReason(cur, curArgs); reason != "" {

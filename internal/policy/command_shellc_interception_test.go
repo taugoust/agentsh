@@ -3,6 +3,7 @@ package policy
 import (
 	"testing"
 
+	"github.com/agentsh/agentsh/internal/shellparse"
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
@@ -156,6 +157,107 @@ func TestCheckCommand_WrapperBypassAllowedWhenExecveEnforced(t *testing.T) {
 					dec.PolicyDecision,
 					dec.Rule,
 				)
+			}
+		})
+	}
+}
+
+func TestCheckCommand_WrapperBypassAllowedByAllowOnlyPolicyWithoutExecve(t *testing.T) {
+	p := &Policy{
+		CommandRules: []CommandRule{
+			{Name: "allow-shells", Commands: []string{"sh", "bash"}, Decision: "allow"},
+		},
+	}
+	e, err := NewEngine(p, false, true)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		shell  string
+		script string
+	}{
+		{"assignment and command substitution", "/bin/bash", "VALUE=$(printf value); echo $VALUE"},
+		{"exec -a wrapper", "/bin/sh", "exec -a fake true"},
+		{"env wrapper", "/bin/bash", "env -i true"},
+		{"nice wrapper", "/bin/sh", "nice -n 1 true"},
+		{"assignment with exec -a", "/bin/sh", "VAR=x exec -a fake true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := e.CheckCommandWithExecve(
+				tc.shell,
+				[]string{"-c", tc.script},
+				false,
+				ShellCOpaqueEnforce,
+			)
+			if dec.PolicyDecision != types.DecisionAllow || dec.Rule != "allow-shells" {
+				t.Errorf(
+					"got %s rule=%q, want allow rule=allow-shells",
+					dec.PolicyDecision,
+					dec.Rule,
+				)
+			}
+		})
+	}
+}
+
+func TestCheckCommand_WrapperBypassStillDeniedByRestrictivePolicy(t *testing.T) {
+	bypasses := []struct {
+		name   string
+		script string
+	}{
+		{"assignment with command substitution", "VALUE=$(printf value) exec -a fake shutdown"},
+		{"exec -a wrapper", "exec -a fake shutdown"},
+		{"env -i wrapper", "env -i shutdown"},
+		{"assignment with exec -a", "VAR=x exec -a fake shutdown"},
+	}
+	for _, restrictive := range []struct {
+		name     string
+		decision string
+	}{
+		{name: "deny", decision: "deny"},
+		{name: "approve", decision: "approve"},
+	} {
+		t.Run(restrictive.name, func(t *testing.T) {
+			p := &Policy{
+				CommandRules: []CommandRule{
+					{
+						Name:     "restrictive",
+						Commands: []string{"shutdown"},
+						Decision: restrictive.decision,
+					},
+					{Name: "allow-shells", Commands: []string{"sh"}, Decision: "allow"},
+				},
+			}
+			e, err := NewEngine(p, false, true)
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			for _, bypass := range bypasses {
+				t.Run(bypass.name, func(t *testing.T) {
+					if !shellparse.IsShellCBypassAttempt("/bin/sh", []string{"-c", bypass.script}) {
+						t.Fatalf(
+							"test case is not classified as a wrapper bypass: %s",
+							bypass.script,
+						)
+					}
+					dec := e.CheckCommandWithExecve(
+						"/bin/sh",
+						[]string{"-c", bypass.script},
+						false,
+						ShellCOpaqueEnforce,
+					)
+					if dec.PolicyDecision != types.DecisionDeny ||
+						dec.Rule != "shellc-wrapper-bypass" {
+						t.Errorf(
+							"got %s rule=%q, want deny shellc-wrapper-bypass",
+							dec.PolicyDecision,
+							dec.Rule,
+						)
+					}
+				})
 			}
 		})
 	}
