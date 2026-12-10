@@ -4,9 +4,6 @@ package externalrunner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -96,130 +93,22 @@ func (p *Provider) recoverV2(
 				"external v2 runtime lacks dead terminal generation evidence for recovery",
 			)
 		}
-		launchNonce, err := newProviderSecret()
+		recovery, err = newGenerationRecovery(ctx, oldRequest, profile)
 		if err != nil {
 			return nil, err
 		}
-		controlToken, err := newProviderSecret()
-		if err != nil {
-			return nil, err
-		}
-		supervisorToken, err := newProviderSecret()
-		if err != nil {
-			return nil, err
-		}
-		monitorID, err := newProviderSecret()
-		if err != nil {
-			return nil, err
-		}
-		egressToken := ""
-		if profile.Schema == ProfileSchemaV3 {
-			egressToken, err = newProviderSecret()
-			if err != nil {
-				return nil, err
-			}
-		}
-		nextGeneration := oldRequest.ExpectedGuestGeneration + 1
-		if nextGeneration == 0 {
-			return nil, fmt.Errorf("external guest generation overflow")
-		}
-		nextLease := oldRequest.CIDLease
-		if verifyErr := VerifyCIDLease(
-			ctx,
-			oldRequest.CIDLeaseRoot,
-			oldRequest.CIDLease,
-			profile.VSock.CIDMin,
-			profile.VSock.CIDMax,
-		); verifyErr != nil {
-			nextLease, err = AllocateCID(
-				ctx,
-				oldRequest.CIDLeaseRoot,
-				oldRequest.SessionID,
-				profile.VSock.CIDMin,
-				profile.VSock.CIDMax,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("allocate resumed external runner CID: %w", err)
-			}
-		}
-		guestManifest, err := newProviderGuestManifest(
-			oldRequest.SessionID,
-			profile,
-			nextLease.CID,
-			launchNonce,
-			controlToken,
-			supervisorToken,
-			egressToken,
-			oldRequest.VolumeID,
-		)
-		if err != nil {
-			return nil, err
-		}
-		guestManifest.ExpectedGeneration = nextGeneration
-		guestData, err := json.MarshalIndent(guestManifest, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		guestData = append(guestData, '\n')
-		guestSum := sha256.Sum256(guestData)
-		nextRequest := oldRequest
-		nextRequest.MonitorID = monitorID
-		nextRequest.CIDLease = nextLease
-		if profile.Schema == ProfileSchemaV3 {
-			nextRequest.EgressPort, err = deriveHostEgressPort(profile, nextLease.CID)
-			if err != nil {
-				return nil, err
-			}
-		}
-		nextRequest.ExpectedGuestGeneration = nextGeneration
-		nextRequest.LaunchNonce = launchNonce
-		nextRequest.GuestManifestSHA256 = "sha256:" + hex.EncodeToString(guestSum[:])
-		nextRequest.CreatedAt = time.Now().UTC()
-		recovery = v2RecoveryRecord{
-			SchemaVersion:  1,
-			SessionID:      oldRequest.SessionID,
-			FromGeneration: oldRequest.ExpectedGuestGeneration,
-			Request:        nextRequest,
-			GuestManifest:  guestManifest,
-			CreatedAt:      time.Now().UTC(),
-		}
-		data, err := json.MarshalIndent(recovery, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		if err := writeExclusivePrivateFile(recoveryPath, append(data, '\n')); err != nil {
+		if err := writeGenerationRecovery(recoveryPath, recovery, false); err != nil {
 			return nil, err
 		}
 	}
-	if recovery.SchemaVersion != 1 || recovery.SessionID != manifestSessionID ||
-		recovery.Request.SessionID != manifestSessionID ||
-		recovery.Request.ExpectedGuestGeneration != recovery.FromGeneration+1 ||
-		recovery.Request.ProfileName != profile.Name ||
-		recovery.Request.ProfileFileSHA256 != profileFileDigest ||
-		recovery.GuestManifest.ExpectedGeneration != recovery.Request.ExpectedGuestGeneration {
-		return nil, fmt.Errorf("external generation recovery record is invalid")
-	}
-	guestData, err := json.MarshalIndent(recovery.GuestManifest, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	guestData = append(guestData, '\n')
-	guestSum := sha256.Sum256(guestData)
-	if err := recovery.GuestManifest.Validate(
-		profile.Guest.Workspace,
-		profile.Name,
-		profile.Guest.ProfileDigest,
-		[]string{profile.Guest.Policy},
-	); err != nil {
-		return nil, err
-	}
-	if err := validateHostMonitorBindings(
-		recovery.Request,
+	guestData, err := validateGenerationRecovery(
+		recovery,
+		manifestSessionID,
+		stateDir,
 		profile,
 		profileFileDigest,
-		recovery.GuestManifest,
-		"sha256:"+hex.EncodeToString(guestSum[:]),
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
 	}
 	archive := filepath.Join(
@@ -229,6 +118,15 @@ func (p *Provider) recoverV2(
 	)
 	if err := validateGitGenerationRecovery(layout, archive, recovery); err != nil {
 		return nil, err
+	}
+	// Also settles an interrupted atomic intent replacement before any mutation.
+	if err := syncDirectory(layout.RuntimeDir); err != nil {
+		return nil, err
+	}
+	if rolled, err := p.rollFailedGeneration(ctx, layout, archive, recovery, profile); err != nil {
+		return nil, err
+	} else if rolled {
+		return p.recoverV2(ctx, manifestSessionID, stateDir, profileName)
 	}
 	if err := generationRecoveryCheckpoint("intent"); err != nil {
 		return nil, err

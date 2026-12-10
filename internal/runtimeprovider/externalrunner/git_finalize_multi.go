@@ -34,24 +34,41 @@ func FinalizeGitDraftRepositoryStorage(
 	}
 	var terminal GitTerminalRecord
 	err := runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
-		if err := requireSettledGitGeneration(stateDir); err != nil {
-			return err
+		settledErr := requireSettledGitGeneration(stateDir)
+		if intent != "discarded" && settledErr != nil {
+			return settledErr
 		}
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
 			return err
 		}
-		if manifest.SessionID != sessionID || manifest.Provider != ProviderName ||
-			manifest.State != runtimeprovider.StateStopped || !manifest.CleanupComplete ||
-			manifest.CleanupPending {
-			return fmt.Errorf("Git Draft finalization requires stopped runtime evidence")
+		if manifest.SessionID != sessionID || manifest.Provider != ProviderName {
+			return fmt.Errorf("Git Draft finalization runtime identity changed")
 		}
 		request, err := ReadHostMonitorRequest(stateDir)
 		if err != nil {
 			return err
 		}
-		if err := requireGitManifestGeneration(manifest, request); err != nil {
+		layout, err := HostMonitorPaths(stateDir)
+		if err != nil {
 			return err
+		}
+		var pendingDiscard *v2RecoveryRecord
+		reconciledDiscard := false
+		if settledErr != nil || manifest.State != runtimeprovider.StateStopped ||
+			!manifest.CleanupComplete ||
+			manifest.CleanupPending ||
+			manifest.Identity.Generation != request.ExpectedGuestGeneration {
+			if intent != "discarded" {
+				return fmt.Errorf(
+					"Git Draft finalization requires stopped current-generation runtime evidence",
+				)
+			}
+			pendingDiscard, err = failedGenerationDiscardProof(layout, manifest, request)
+			if err != nil {
+				return err
+			}
+			reconciledDiscard = true
 		}
 		if request.InputArtifact == nil {
 			return fmt.Errorf("Git Draft finalization has no immutable repository mapping")
@@ -59,10 +76,6 @@ func FinalizeGitDraftRepositoryStorage(
 		status, err := ReadHostMonitorStatus(stateDir)
 		if err != nil || !hostMonitorStatusTerminal(status) {
 			return fmt.Errorf("Git Draft monitor lacks terminal teardown evidence")
-		}
-		layout, err := HostMonitorPaths(stateDir)
-		if err != nil {
-			return err
 		}
 		terminalPath := filepath.Join(layout.HostDir, GitTerminalRecordName)
 		if readErr := readStrictPrivateJSON(terminalPath, &terminal); readErr == nil {
@@ -76,8 +89,18 @@ func FinalizeGitDraftRepositoryStorage(
 				!validTerminalMapping(terminal) {
 				return fmt.Errorf("retained Git Draft terminal identity is invalid")
 			}
+			if reconciledDiscard {
+				for _, current := range terminal.Repositories {
+					if current.Intent == "applied" {
+						return fmt.Errorf("pending Git Draft discard conflicts with Apply intent")
+					}
+				}
+			}
 			if terminal.Complete {
-				return checkCompletedGitTerminal(terminal, repository, intent)
+				if err := checkCompletedGitTerminal(terminal, repository, intent); err != nil {
+					return err
+				}
+				return retireDiscardedGeneration(layout, pendingDiscard)
 			}
 		} else if !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
@@ -127,9 +150,15 @@ func FinalizeGitDraftRepositoryStorage(
 		if err := reconcileTerminalRoster(&terminal, mapping); err != nil {
 			return err
 		}
-		result, resultErr := ReadGitResultRecord(stateDir, request)
-		if resultErr != nil && !errors.Is(resultErr, os.ErrNotExist) {
-			return resultErr
+		// Discard never interprets result metadata. In particular a legitimate
+		// legacy first seal at generation>=2 is unbound, not undiscardable.
+		var result GitResultRecord
+		var resultErr error = os.ErrNotExist
+		if intent == "applied" {
+			result, resultErr = ReadGitResultRecord(stateDir, request)
+			if resultErr != nil && !errors.Is(resultErr, os.ErrNotExist) {
+				return resultErr
+			}
 		}
 		needsVerifiedResult := false
 		if intent == "applied" {
@@ -179,6 +208,14 @@ func FinalizeGitDraftRepositoryStorage(
 			}
 		}
 		terminal.UpdatedAt = time.Now().UTC()
+		if pendingDiscard != nil {
+			if err := snapshotGenerationRecovery(
+				generationArchive(layout, pendingDiscard.FromGeneration),
+				*pendingDiscard,
+			); err != nil {
+				return err
+			}
+		}
 		if err := writeGitDraftMultiTerminalRecord(terminalPath, terminal, false); err != nil {
 			return err
 		}
@@ -215,7 +252,15 @@ func FinalizeGitDraftRepositoryStorage(
 		}
 		terminal.Complete = true
 		terminal.UpdatedAt = time.Now().UTC()
-		return writeGitDraftMultiTerminalRecord(terminalPath, terminal, false)
+		if reconciledDiscard {
+			if err := generationRecoveryCheckpoint("before-discard-complete"); err != nil {
+				return err
+			}
+		}
+		if err := writeGitDraftMultiTerminalRecord(terminalPath, terminal, false); err != nil {
+			return err
+		}
+		return retireDiscardedGeneration(layout, pendingDiscard)
 	})
 	return terminal, err
 }

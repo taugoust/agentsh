@@ -90,25 +90,40 @@ func validateGitGenerationRecovery(
 	archive string,
 	recovery v2RecoveryRecord,
 ) error {
-	if err := rejectGitTerminalEvidence(
-		layout.HostDir,
-		filepath.Join(archive, "host"),
-	); err != nil {
-		return err
+	return validateGitGenerationLineage(layout, archive, recovery, true)
+}
+
+func validateGitGenerationLineage(
+	layout HostMonitorLayout,
+	archive string,
+	recovery v2RecoveryRecord,
+	reviewable bool,
+) error {
+	if reviewable {
+		if err := rejectGitTerminalEvidence(
+			layout.HostDir,
+			filepath.Join(archive, "host"),
+		); err != nil {
+			return err
+		}
 	}
 	oldHost := layout.HostDir
 	if _, err := os.Lstat(filepath.Join(archive, "host")); err == nil {
 		oldHost = filepath.Join(archive, "host")
 		// No result is valid in a partially published new generation. In
 		// particular, do not accept records restored by the old recovery code.
-		if _, err := os.Lstat(filepath.Join(layout.HostDir, GitResultRecordName)); !errors.Is(
-			err,
-			os.ErrNotExist,
-		) {
-			if err != nil {
-				return err
+		if reviewable {
+			if _, err := os.Lstat(
+				filepath.Join(layout.HostDir, GitResultRecordName),
+			); !errors.Is(
+				err,
+				os.ErrNotExist,
+			) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("pending Git Draft Resume has an ambiguous current result")
 			}
-			return fmt.Errorf("pending Git Draft Resume has an ambiguous current result")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -140,6 +155,9 @@ func validateGitGenerationRecovery(
 		return fmt.Errorf(
 			"external generation recovery changed immutable session, input or volume bindings",
 		)
+	}
+	if !reviewable {
+		return nil // Discard derives authority from input/ownership, never a result.
 	}
 	var result GitResultRecord
 	if err := readStrictPrivateJSON(

@@ -51,6 +51,12 @@ func stopGenerationFixture(t *testing.T, stateDir string) {
 		StartIdentity: "dead-monitor",
 		BootID:        "dead-boot",
 	}
+	status.Runner = &HostProcessIdentity{
+		PID:           999998,
+		ProcessGroup:  999998,
+		StartIdentity: "dead-runner",
+		BootID:        "dead-boot",
+	}
 	status.RunnerExit = &HostRunnerExit{ExitCode: 0}
 	status.RunnerReaped, status.RelayClosed, status.VolumeClosed = true, true, true
 	if err := writeHostMonitorStatus(
@@ -64,6 +70,8 @@ func stopGenerationFixture(t *testing.T, stateDir string) {
 		t.Fatal(err)
 	}
 	manifest.State, manifest.CleanupComplete, manifest.CleanupPending = runtimeprovider.StateStopped, true, false
+	manifest.Identity.OwnerPID = status.Monitor.PID
+	manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID = status.Monitor.StartIdentity, status.Monitor.BootID
 	if err := runtimeprovider.WriteManifest(stateDir, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -324,6 +332,90 @@ func TestGitGenerationRecoveryProtectsAnyTerminalEvidence(t *testing.T) {
 	}
 }
 
+func TestGitGenerationPublicRecoveryRejectsReadyGuestWithTerminalEvidence(t *testing.T) {
+	for _, terminal := range []string{
+		`invalid`,
+		`{"schema_version":2,"repositories":[{"name":"api","intent":"applied"}],"complete":false}`,
+		`{"schema_version":2,"repositories":[{"name":"api","intent":"discarded"}],"complete":false}`,
+		`{"complete":true}`,
+	} {
+		t.Run(terminal, func(t *testing.T) {
+			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
+			provider, profile := generationTestProvider(t, request)
+			readyGenerationFixture(t, stateDir, request, profile)
+			manifest, err := runtimeprovider.ReadManifest(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layout := HostMonitorLayoutMust(stateDir)
+			resultPath := filepath.Join(layout.HostDir, GitResultRecordName)
+			before, err := os.ReadFile(resultPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			terminalPath := filepath.Join(layout.HostDir, GitTerminalRecordName)
+			if err := os.WriteFile(terminalPath, []byte(terminal), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Provider.Recover must reject before its Open+Probe ready shortcut.
+			if _, err := provider.Recover(
+				context.Background(),
+				manifest,
+			); err == nil ||
+				!strings.Contains(err.Error(), "terminal evidence") {
+				t.Fatalf("public ready Resume = %v", err)
+			}
+			// Controller.Recover has a separate Open+Probe shortcut and must not
+			// adopt the same inconsistent ready instance either.
+			if _, err := (runtimeprovider.Controller{}).Recover(
+				context.Background(),
+				provider,
+				stateDir,
+				manifest,
+			); err == nil ||
+				!strings.Contains(err.Error(), "terminal evidence") {
+				t.Fatalf("controller ready Resume = %v", err)
+			}
+			after, err := os.ReadFile(resultPath)
+			if err != nil || string(after) != string(before) {
+				t.Fatal("ready Resume changed protected result")
+			}
+			retained, err := os.ReadFile(terminalPath)
+			if err != nil || string(retained) != terminal {
+				t.Fatal("ready Resume changed terminal evidence")
+			}
+			if _, err := os.Stat(
+				filepath.Join(layout.RuntimeDir, v2RecoveryRecordName),
+			); !errors.Is(
+				err,
+				os.ErrNotExist,
+			) {
+				t.Fatal("ready terminal Resume created intent")
+			}
+		})
+	}
+}
+
+func TestGitGenerationTerminalGuardDoesNotAffectDiagnosticReadyRecovery(t *testing.T) {
+	stateDir, request, profile, guest := prepareHostMonitorFixture(t)
+	writeReadyProviderFixture(t, stateDir, request, profile, guest)
+	provider, _ := generationTestProvider(t, request)
+	layout := HostMonitorLayoutMust(stateDir)
+	if err := os.WriteFile(
+		filepath.Join(layout.HostDir, GitTerminalRecordName),
+		[]byte("not a Git Draft"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Recover(
+		context.Background(),
+		runtimeprovider.Manifest{Profile: profile.Name, StateDir: stateDir},
+	); err != nil {
+		t.Fatalf("diagnostic ready recovery changed: %v", err)
+	}
+}
+
 func TestGitGenerationRecoveryRejectsTerminalEvidenceInArchiveOnRetry(t *testing.T) {
 	stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 	stopGenerationFixture(t, stateDir)
@@ -540,7 +632,7 @@ func TestGitGenerationResumeResealsVerifiedResultAndFinalizesAllArtifacts(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.GuestGeneration != generation {
+		if result.GuestGeneration != request.ExpectedGuestGeneration {
 			t.Fatal("seal is not generation-bound")
 		}
 		if generation == 1 {
@@ -563,12 +655,7 @@ func TestGitGenerationResumeResealsVerifiedResultAndFinalizesAllArtifacts(t *tes
 		if generation == 3 {
 			break
 		}
-		if _, err := provider.recoverV2(
-			ctx,
-			request.SessionID,
-			stateDir,
-			profile.Name,
-		); err == nil {
+		if err := recoverGenerationPublic(t, provider, stateDir); err == nil {
 			t.Fatal("missing monitor launched")
 		}
 		next, err := ReadHostMonitorRequest(stateDir)
@@ -585,23 +672,49 @@ func TestGitGenerationResumeResealsVerifiedResultAndFinalizesAllArtifacts(t *tes
 			t.Fatalf("new guest still sealed: %v", err)
 		}
 		assertPendingGitOperations(t, stateDir, request.SessionID)
-		if _, err := provider.recoverV2(
-			ctx,
-			request.SessionID,
-			stateDir,
-			profile.Name,
-		); err == nil {
+		if generation == 1 {
+			// The candidate consumes its request and fails AFTER the guest's
+			// durable reset but before readiness. Retry must roll forward without
+			// deleting status or resetting any repository/volume identity.
+			consumeFailedGeneration(t, stateDir)
+			previous := generationRecoveryCheckpoint
+			t.Cleanup(func() { generationRecoveryCheckpoint = previous })
+			injected := errors.New("crash after replacement")
+			generationRecoveryCheckpoint = func(stage string) error {
+				if stage == "replace-intent" {
+					return injected
+				}
+				return nil
+			}
+			if err := recoverGenerationPublic(t, provider, stateDir); !errors.Is(err, injected) {
+				t.Fatalf("roll-forward interruption: %v", err)
+			}
+			generationRecoveryCheckpoint = previous
+		}
+		if err := recoverGenerationPublic(t, provider, stateDir); err == nil {
 			t.Fatal("retry launched missing monitor")
 		}
+		next, err = ReadHostMonitorRequest(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		guest.Generation = next.ExpectedGuestGeneration
 		importInput()
-		readyGenerationFixture(t, stateDir, next, profile)
-		if _, err := provider.recoverV2(
-			ctx,
-			request.SessionID,
-			stateDir,
-			profile.Name,
+		var nextGuest guestcontrol.Manifest
+		if err := readStrictPrivateJSON(
+			HostMonitorLayoutMust(stateDir).GuestManifest,
+			&nextGuest,
 		); err != nil {
 			t.Fatal(err)
+		}
+		writeGenerationReadyMonitor(t, stateDir, next, profile, nextGuest)
+		if err := recoverGenerationPublic(t, provider, stateDir); err != nil {
+			t.Fatal(err)
+		}
+		committed, err := runtimeprovider.ReadManifest(stateDir)
+		if err != nil || committed.State != runtimeprovider.StateReady ||
+			committed.Identity.Generation != next.ExpectedGuestGeneration {
+			t.Fatal("outer controller did not commit target identity")
 		}
 		request = next
 	}

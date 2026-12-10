@@ -385,6 +385,17 @@ func (p *Provider) Recover(
 	if profileErr != nil {
 		return nil, profileErr
 	}
+	if profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3 {
+		layout, err := HostMonitorPaths(manifest.StateDir)
+		if err != nil {
+			return nil, err
+		}
+		// Terminal evidence is irreversible even if a stale or inconsistent
+		// monitor still reports readiness. Check before the ready fast path.
+		if err := rejectGitTerminalEvidence(layout.HostDir); err != nil {
+			return nil, err
+		}
+	}
 	instance, err := p.Open(ctx, manifest)
 	// Even a ready guest must settle its durable generation transaction before
 	// recovery can return; otherwise a crash after readiness strands the intent.
@@ -516,6 +527,21 @@ func (i *providerInstance) Probe(ctx context.Context) (runtimeprovider.Status, e
 		return runtimeprovider.Status{}, err
 	}
 	state, ready := providerMonitorState(status.State)
+	if ready && i.request.InputArtifact != nil {
+		// Controller.Recover has its own Open+Probe readiness shortcut. A Git
+		// runtime with terminal evidence or pending Resume is never ready for
+		// adoption, even when its authenticated guest is still running.
+		if err := requireSettledGitGeneration(i.request.StateDir); err != nil {
+			return runtimeprovider.Status{}, err
+		}
+		layout, err := HostMonitorPaths(i.request.StateDir)
+		if err != nil {
+			return runtimeprovider.Status{}, err
+		}
+		if err := rejectGitTerminalEvidence(layout.HostDir); err != nil {
+			return runtimeprovider.Status{}, err
+		}
+	}
 	if ready &&
 		!detached.ProcessIdentityMatches(
 			status.Monitor.PID,
