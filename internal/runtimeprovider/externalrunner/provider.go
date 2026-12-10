@@ -380,12 +380,23 @@ func (p *Provider) Open(
 func (p *Provider) Recover(
 	ctx context.Context,
 	manifest runtimeprovider.Manifest,
-) (runtimeprovider.Instance, error) {
-	profile, _, profileErr := p.profile(manifest.Profile)
+) (result runtimeprovider.Instance, resultErr error) {
+	profile, digest, profileErr := p.profile(manifest.Profile)
 	if profileErr != nil {
-		return nil, profileErr
+		// An unreadable profile is not proof that previous ownership vanished.
+		return nil, &runtimeprovider.RecoveryRefusedError{Cause: profileErr}
 	}
 	if profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3 {
+		defer func() {
+			if resultErr == nil {
+				return
+			}
+			owner, ownershipErr := p.retainedRecoveryOwner(manifest, profile, digest)
+			result = owner
+			resultErr = &runtimeprovider.RecoveryRefusedError{
+				Cause: errors.Join(resultErr, ownershipErr),
+			}
+		}()
 		layout, err := HostMonitorPaths(manifest.StateDir)
 		if err != nil {
 			return nil, err

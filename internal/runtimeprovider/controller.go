@@ -277,7 +277,7 @@ func (c Controller) Recover(
 						status.State == StateFinalizing {
 						return existing, nil
 					}
-				} else if validateReadyStatus(status, manifest.Identity, manifest.Endpoint) == nil {
+				} else if manifest.State != StateRecovering && validateReadyStatus(status, manifest.Identity, manifest.Endpoint) == nil {
 					if err := WithLifecycleLock(stateDir, func() error {
 						latest, readErr := ReadManifest(stateDir)
 						if readErr != nil {
@@ -335,6 +335,15 @@ func (c Controller) Recover(
 	prepared := manifest
 	instance, err := provider.Recover(ctx, manifest)
 	if err != nil {
+		var refused *RecoveryRefusedError
+		if errors.As(err, &refused) {
+			return nil, c.retainRecoveryOwnership(
+				stateDir,
+				prepared,
+				instance,
+				fmt.Errorf("recover runtime provider: %w", err),
+			)
+		}
 		if instance == nil {
 			return nil, c.failWithoutInstance(
 				stateDir,

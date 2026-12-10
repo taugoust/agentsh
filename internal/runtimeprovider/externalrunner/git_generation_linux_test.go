@@ -512,14 +512,14 @@ func TestGitGenerationPublicRecoveryAfterIntentRemovalBeforeManifestCommit(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stale.Identity.Generation != request.ExpectedGuestGeneration {
-		t.Fatal("outer manifest unexpectedly committed")
+	if stale.Identity.Generation != next.ExpectedGuestGeneration ||
+		stale.State != runtimeprovider.StateRecovering ||
+		stale.CleanupComplete ||
+		stale.CleanupPending {
+		t.Fatal("retirement failure lost unsettled current ownership")
 	}
 	if err := requireSettledGitGeneration(stateDir); err != nil {
 		t.Fatal(err)
-	}
-	if err := requireGitManifestGeneration(stale, next); err == nil {
-		t.Fatal("stale manifest accepted current guest")
 	}
 	if _, err := SealGitDraft(ctx, request.SessionID, stateDir); err == nil {
 		t.Fatal("fresh result published before outer commit")
