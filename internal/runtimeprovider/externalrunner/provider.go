@@ -386,7 +386,9 @@ func (p *Provider) Recover(
 		return nil, profileErr
 	}
 	instance, err := p.Open(ctx, manifest)
-	if err == nil {
+	// Even a ready guest must settle its durable generation transaction before
+	// recovery can return; otherwise a crash after readiness strands the intent.
+	if err == nil && requireSettledGitGeneration(manifest.StateDir) == nil {
 		status, probeErr := instance.Probe(ctx)
 		if probeErr == nil && status.Ready {
 			return instance, nil

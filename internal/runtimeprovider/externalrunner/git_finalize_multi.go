@@ -34,6 +34,9 @@ func FinalizeGitDraftRepositoryStorage(
 	}
 	var terminal GitTerminalRecord
 	err := runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
+		if err := requireSettledGitGeneration(stateDir); err != nil {
+			return err
+		}
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
 			return err
@@ -45,6 +48,9 @@ func FinalizeGitDraftRepositoryStorage(
 		}
 		request, err := ReadHostMonitorRequest(stateDir)
 		if err != nil {
+			return err
+		}
+		if err := requireGitManifestGeneration(manifest, request); err != nil {
 			return err
 		}
 		if request.InputArtifact == nil {

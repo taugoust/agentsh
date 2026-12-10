@@ -27,10 +27,13 @@ type GuestWorkspace struct {
 	Workspace  string
 	VolumeRoot string
 	Git        string
+	// Generation comes from the authenticated guest manifest, never the input.
+	Generation uint64
 }
 
 type state struct {
 	SchemaVersion int                    `json:"schema_version"`
+	Generation    uint64                 `json:"generation,omitempty"`
 	SessionID     string                 `json:"session_id"`
 	InputSHA256   string                 `json:"input_sha256"`
 	Baseline      string                 `json:"baseline"`
@@ -75,7 +78,30 @@ func (g GuestWorkspace) Import(
 	}
 	if existing, err := g.readState(); err == nil {
 		if existing.InputSHA256 == transfer.SHA256 && existing.SessionID == g.SessionID {
-			return g.verifyState(ctx, existing)
+			if err := g.verifyState(ctx, existing); err != nil {
+				return err
+			}
+			previous := draftGeneration(existing.Generation)
+			next := draftGeneration(g.Generation)
+			if next < previous {
+				return fmt.Errorf("Git Draft import generation regressed")
+			}
+			if next == previous {
+				// Including legacy0 -> manifest1: never reopen a seal. Sync
+				// adoption in case an earlier reset renamed state but failed fsync.
+				return syncDir(controlDir)
+			}
+			// The host's durable Resume intent authorizes this fresh generation.
+			// Publish the reset atomically before guest readiness. Retried import
+			// adopts this state; it cannot clear a seal from the same generation.
+			existing.Generation = next
+			existing.Sealing = false
+			for index := range existing.Repositories {
+				repository := &existing.Repositories[index]
+				repository.Result, repository.ResultSHA256 = "", ""
+				repository.ResultSize, repository.Changed = 0, false
+			}
+			return writeState(filepath.Join(controlDir, "state.json"), existing)
 		}
 		return fmt.Errorf("Git Draft volume already contains a different input")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -127,7 +153,7 @@ func (g GuestWorkspace) BeginSeal() error {
 	if err := g.validate(); err != nil {
 		return err
 	}
-	record, err := g.readState()
+	record, err := g.readCurrentState()
 	if err != nil {
 		return err
 	}
@@ -139,7 +165,7 @@ func (g GuestWorkspace) BeginSeal() error {
 }
 
 func (g GuestWorkspace) Sealing() (bool, error) {
-	record, err := g.readState()
+	record, err := g.readCurrentState()
 	if err != nil {
 		return false, err
 	}
@@ -150,7 +176,7 @@ func (g GuestWorkspace) Seal(ctx context.Context) (guestcontrol.ArtifactTransfer
 	if err := g.validate(); err != nil {
 		return guestcontrol.ArtifactTransfer{}, nil, err
 	}
-	record, err := g.readState()
+	record, err := g.readCurrentState()
 	if err != nil {
 		return guestcontrol.ArtifactTransfer{}, nil, err
 	}
@@ -194,6 +220,21 @@ func (g GuestWorkspace) validate() error {
 		}
 	}
 	return nil
+}
+
+func draftGeneration(generation uint64) uint64 {
+	if generation == 0 {
+		return 1
+	}
+	return generation
+}
+
+func (g GuestWorkspace) readCurrentState() (state, error) {
+	record, err := g.readState()
+	if err == nil && draftGeneration(record.Generation) != draftGeneration(g.Generation) {
+		err = fmt.Errorf("Git Draft generation must be imported before use")
+	}
+	return record, err
 }
 
 func (g GuestWorkspace) readState() (state, error) {
@@ -289,10 +330,12 @@ func writeState(path string, record state) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.OpenFile(path+".tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// Unique temporary names let retry survive a process crash before rename.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".draft-state-*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmp.Name())
 	_, writeErr := tmp.Write(append(data, '\n'))
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()

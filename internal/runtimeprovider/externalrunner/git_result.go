@@ -57,6 +57,7 @@ type GitResultRecord struct {
 	VolumeID        string                      `json:"volume_id"`
 	InputArtifactID string                      `json:"input_artifact_id"`
 	InputSHA256     string                      `json:"input_sha256"`
+	GuestGeneration uint64                      `json:"guest_generation,omitempty"`
 	ResultArtifact  artifact.Descriptor         `json:"result_artifact"`
 	BaselineCommit  string                      `json:"baseline_commit,omitempty"`
 	ResultCommit    string                      `json:"result_commit,omitempty"`
@@ -65,6 +66,14 @@ type GitResultRecord struct {
 }
 
 func (r GitResultRecord) Validate(request HostMonitorRequest) error {
+	// Legacy results have provable provenance only in the initial generation.
+	// Resume archives them; it must never bless an unbound result as current.
+	if (r.GuestGeneration == 0 && request.ExpectedGuestGeneration != 1) ||
+		(r.GuestGeneration != 0 && r.GuestGeneration != request.ExpectedGuestGeneration) {
+		return fmt.Errorf(
+			"Git Draft result generation is stale or unbound; recover the pending Resume before sealing",
+		)
+	}
 	if r.SchemaVersion != GitResultSchemaVersion ||
 		r.SessionID != request.SessionID || r.VolumeID != request.VolumeID ||
 		request.InputArtifact == nil ||

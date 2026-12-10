@@ -69,6 +69,11 @@ in
     args = [ "${pkgs.git}/bin/git" ];
     extraInputs = [ pkgs.git ];
   };
+  git-draft-resume-tests = {
+    script = ./git-draft-resume-tests.sh;
+    args = [ "${pkgs.git}/bin/git" ];
+    extraInputs = [ pkgs.git ];
+  };
   policy-shellc-tests.script = ./policy-shellc-tests.sh;
   shadow-review-atomicity-tests.script = ./shadow-review-atomicity-tests.sh;
   detached-control-transport-tests.script = ./detached-control-transport-tests.sh;

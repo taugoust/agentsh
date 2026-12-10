@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 )
 
 const v2RecoveryRecordName = "generation-recovery.json"
+
+// Tests interrupt durable boundaries without launching a VM or host monitor.
+var generationRecoveryCheckpoint = func(string) error { return nil }
 
 type v2RecoveryRecord struct {
 	SchemaVersion  int                   `json:"schema_version"`
@@ -50,6 +54,9 @@ func (p *Provider) recoverV2(
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
+		if err := rejectGitTerminalEvidence(layout.HostDir); err != nil {
+			return nil, err
+		}
 		oldRequest, err := ReadHostMonitorRequest(stateDir)
 		if err != nil {
 			return nil, err
@@ -57,6 +64,27 @@ func (p *Provider) recoverV2(
 		oldStatus, err := ReadHostMonitorStatus(stateDir)
 		if err != nil {
 			return nil, err
+		}
+		// The intent may already be durably removed while the outer controller
+		// still carries the old identity. Adopt the committed ready generation
+		// using its archived lineage, never allocate yet another incarnation.
+		if oldRequest.SessionID == manifestSessionID && oldStatus.State == HostMonitorControlReady {
+			committed := v2RecoveryRecord{
+				FromGeneration: oldRequest.ExpectedGuestGeneration - 1,
+				Request:        oldRequest,
+			}
+			archive := filepath.Join(
+				layout.RuntimeDir,
+				"generations",
+				fmt.Sprintf("generation-%020d", committed.FromGeneration),
+			)
+			if err := validateGitGenerationRecovery(layout, archive, committed); err != nil {
+				return nil, err
+			}
+			if err := syncDirectory(layout.RuntimeDir); err != nil {
+				return nil, err
+			}
+			return p.instanceFromStatus(stateDir, profile, profileFileDigest, oldStatus)
 		}
 		if oldRequest.SessionID != manifestSessionID || !hostMonitorStatusTerminal(oldStatus) ||
 			detached.ProcessIdentityMatches(
@@ -92,6 +120,9 @@ func (p *Provider) recoverV2(
 			}
 		}
 		nextGeneration := oldRequest.ExpectedGuestGeneration + 1
+		if nextGeneration == 0 {
+			return nil, fmt.Errorf("external guest generation overflow")
+		}
 		nextLease := oldRequest.CIDLease
 		if verifyErr := VerifyCIDLease(
 			ctx,
@@ -168,25 +199,64 @@ func (p *Provider) recoverV2(
 		recovery.GuestManifest.ExpectedGeneration != recovery.Request.ExpectedGuestGeneration {
 		return nil, fmt.Errorf("external generation recovery record is invalid")
 	}
+	guestData, err := json.MarshalIndent(recovery.GuestManifest, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	guestData = append(guestData, '\n')
+	guestSum := sha256.Sum256(guestData)
+	if err := recovery.GuestManifest.Validate(
+		profile.Guest.Workspace,
+		profile.Name,
+		profile.Guest.ProfileDigest,
+		[]string{profile.Guest.Policy},
+	); err != nil {
+		return nil, err
+	}
+	if err := validateHostMonitorBindings(
+		recovery.Request,
+		profile,
+		profileFileDigest,
+		recovery.GuestManifest,
+		"sha256:"+hex.EncodeToString(guestSum[:]),
+	); err != nil {
+		return nil, err
+	}
 	archive := filepath.Join(
 		layout.RuntimeDir,
 		"generations",
 		fmt.Sprintf("generation-%020d", recovery.FromGeneration),
 	)
+	if err := validateGitGenerationRecovery(layout, archive, recovery); err != nil {
+		return nil, err
+	}
+	if err := generationRecoveryCheckpoint("intent"); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(archive, 0o700); err != nil {
+		return nil, err
+	}
+	if err := errors.Join(
+		syncDirectory(filepath.Dir(archive)),
+		syncDirectory(layout.RuntimeDir),
+	); err != nil {
 		return nil, err
 	}
 	for _, name := range []string{"host", "control", "logs"} {
 		source := filepath.Join(layout.RuntimeDir, name)
 		destination := filepath.Join(archive, name)
 		sourceInfo, sourceErr := os.Lstat(source)
-		_, destinationErr := os.Lstat(destination)
+		destinationInfo, destinationErr := os.Lstat(destination)
+		if (sourceErr == nil && !sourceInfo.IsDir()) ||
+			(destinationErr == nil && !destinationInfo.IsDir()) {
+			return nil, fmt.Errorf("external recovery generation path %s is not a directory", name)
+		}
 		switch {
 		case sourceErr == nil && errors.Is(destinationErr, os.ErrNotExist):
-			if !sourceInfo.IsDir() {
-				return nil, fmt.Errorf("external recovery source %s is not a directory", name)
-			}
 			if err := os.Rename(source, destination); err != nil {
+				return nil, err
+			}
+			if err := generationRecoveryCheckpoint("rename-" + name); err != nil {
 				return nil, err
 			}
 		case errors.Is(sourceErr, os.ErrNotExist) && destinationErr == nil:
@@ -198,38 +268,49 @@ func (p *Provider) recoverV2(
 		default:
 			return nil, destinationErr
 		}
+		// Sync both sides even on retry after an interrupted rename.
+		if err := errors.Join(
+			syncDirectory(archive),
+			syncDirectory(layout.RuntimeDir),
+		); err != nil {
+			return nil, err
+		}
+		if err := generationRecoveryCheckpoint("archive-" + name); err != nil {
+			return nil, err
+		}
 	}
 	for _, path := range []string{layout.HostDir, layout.ControlDir, layout.LogsDir} {
 		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
 	}
-	for _, name := range []string{GitResultRecordName, GitTerminalRecordName} {
-		archived := filepath.Join(archive, "host", name)
-		current := filepath.Join(layout.HostDir, name)
-		if _, currentErr := os.Lstat(current); errors.Is(currentErr, os.ErrNotExist) {
-			if _, archivedErr := os.Lstat(archived); archivedErr == nil {
-				if err := os.Rename(archived, current); err != nil {
-					return nil, err
-				}
-			} else if !errors.Is(archivedErr, os.ErrNotExist) {
-				return nil, archivedErr
-			}
-		} else if currentErr != nil {
-			return nil, currentErr
-		}
-	}
-	guestData, err := json.MarshalIndent(recovery.GuestManifest, "", "  ")
-	if err != nil {
+	// The prior sealed-unapplied result belongs ONLY to the archived guest.
+	// Never restore it (or terminal evidence) into the new generation.
+	if err := syncDirectory(layout.RuntimeDir); err != nil {
 		return nil, err
 	}
-	guestData = append(guestData, '\n')
+	if err := generationRecoveryCheckpoint("directories"); err != nil {
+		return nil, err
+	}
 	for _, manifestPath := range []string{layout.GuestManifest, layout.GuestManifestDelivery} {
 		if _, err := os.Lstat(manifestPath); errors.Is(err, os.ErrNotExist) {
 			if err := writeExclusivePrivateFile(manifestPath, guestData); err != nil {
 				return nil, err
 			}
 		} else if err != nil {
+			return nil, err
+		} else if manifestPath == layout.GuestManifest {
+			var existing guestcontrol.Manifest
+			if err := readStrictPrivateJSON(manifestPath, &existing); err != nil {
+				return nil, err
+			}
+			if !reflect.DeepEqual(existing, recovery.GuestManifest) {
+				return nil, fmt.Errorf("recovered guest manifest differs from durable intent")
+			}
+		}
+		if err := generationRecoveryCheckpoint(
+			"manifest-" + filepath.Base(manifestPath),
+		); err != nil {
 			return nil, err
 		}
 	}
@@ -239,6 +320,17 @@ func (p *Provider) recoverV2(
 		}
 	} else if err != nil {
 		return nil, err
+	} else {
+		existing, err := ReadHostMonitorRequest(stateDir)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(existing, recovery.Request) {
+			return nil, fmt.Errorf("recovered host request differs from durable intent")
+		}
+	}
+	if err := generationRecoveryCheckpoint("request"); err != nil {
+		return nil, err
 	}
 	if status, err := ReadHostMonitorStatus(
 		stateDir,
@@ -246,8 +338,9 @@ func (p *Provider) recoverV2(
 		status.State == HostMonitorControlReady {
 		instance, err := p.instanceFromStatus(stateDir, profile, profileFileDigest, status)
 		if err == nil {
-			_ = os.Remove(recoveryPath)
-			_ = syncDirectory(layout.RuntimeDir)
+			if err := finishGenerationRecovery(layout); err != nil {
+				return nil, err
+			}
 			return instance, nil
 		}
 	}
@@ -268,8 +361,9 @@ func (p *Provider) recoverV2(
 		if err != nil {
 			return nil, err
 		}
-		_ = os.Remove(recoveryPath)
-		_ = syncDirectory(layout.RuntimeDir)
+		if err := finishGenerationRecovery(layout); err != nil {
+			return nil, err
+		}
 		return instance, nil
 	}
 	deadline := time.NewTimer(profile.ReadinessTimeout())
@@ -295,8 +389,9 @@ func (p *Provider) recoverV2(
 					status,
 				)
 				if openErr == nil {
-					_ = os.Remove(recoveryPath)
-					_ = syncDirectory(layout.RuntimeDir)
+					if err := finishGenerationRecovery(layout); err != nil {
+						return nil, err
+					}
 					return instance, nil
 				}
 			}
