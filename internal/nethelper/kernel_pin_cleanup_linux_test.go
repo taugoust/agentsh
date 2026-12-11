@@ -7,7 +7,29 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/cilium/ebpf"
 )
+
+func TestProgramMapIDsBelongToPinnedSet(t *testing.T) {
+	expected := map[ebpf.MapID]bool{10: true, 20: true, 30: true}
+	for _, tc := range []struct {
+		name string
+		ids  []ebpf.MapID
+		want bool
+	}{
+		{name: "family hook uses subset", ids: []ebpf.MapID{10, 30}, want: true},
+		{name: "foreign map rejected", ids: []ebpf.MapID{10, 99}, want: false},
+		{name: "duplicate map rejected", ids: []ebpf.MapID{10, 10}, want: false},
+		{name: "empty map set rejected", ids: nil, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := programMapIDsBelongToPinnedSet(tc.ids, expected); got != tc.want {
+				t.Fatalf("programMapIDsBelongToPinnedSet(%v)=%t, want %t", tc.ids, got, tc.want)
+			}
+		})
+	}
+}
 
 func TestRemoveEmptyPinDirectoriesContinuesMissingLeafAndRetainsUnknowns(t *testing.T) {
 	if os.Geteuid() != 0 {

@@ -1302,7 +1302,7 @@ func loadPinnedLinks(
 			programInfo.Tag != expected.Tag ||
 			seenPrograms[linkInfo.Program] ||
 			!available ||
-			!sameMapIDSet(programMapIDs, expectedMapIDs) {
+			!programMapIDsBelongToPinnedSet(programMapIDs, expectedMapIDs) {
 			_ = loaded.Close()
 			cleanup()
 			return nil, nil, fmt.Errorf(
@@ -1337,8 +1337,12 @@ func pinnedMapIDSet(maps map[string]*ebpf.Map) (map[ebpf.MapID]bool, error) {
 	return ids, nil
 }
 
-func sameMapIDSet(got []ebpf.MapID, expected map[ebpf.MapID]bool) bool {
-	if len(got) != len(expected) {
+// programMapIDsBelongToPinnedSet verifies every map referenced by a pinned
+// program is one of the separately validated helper-owned maps. A program need
+// not reference every map in the collection; for example, an IPv4 hook may
+// legitimately use only its family-specific maps and the shared default policy.
+func programMapIDsBelongToPinnedSet(got []ebpf.MapID, expected map[ebpf.MapID]bool) bool {
+	if len(got) == 0 {
 		return false
 	}
 	seen := make(map[ebpf.MapID]bool, len(got))

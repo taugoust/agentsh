@@ -121,12 +121,13 @@ pkgs.testers.runNixOSTest {
     assert "SKIP" not in root_log, root_log
     pin_cleanup_log = machine.succeed(
       "${ownerTestArtifacts}/bin/agentsh-nethelper-pin-cleanup.test -test.v "
-      + "-test.timeout=30s -test.run=^TestRemoveEmptyPinDirectoriesContinuesMissingLeafAndRetainsUnknowns$"
+      + "-test.timeout=30s -test.run=^Test(RemoveEmptyPinDirectoriesContinuesMissingLeafAndRetainsUnknowns|ProgramMapIDsBelongToPinnedSet)$"
     )
     print("PIN_CLEANUP_REGRESSION_LOG_BEGIN")
     print(pin_cleanup_log)
     print("PIN_CLEANUP_REGRESSION_LOG_END")
     assert "PASS: TestRemoveEmptyPinDirectoriesContinuesMissingLeafAndRetainsUnknowns" in pin_cleanup_log, pin_cleanup_log
+    assert "PASS: TestProgramMapIDsBelongToPinnedSet" in pin_cleanup_log, pin_cleanup_log
     foreground_log = machine.succeed(
       "systemd-run --pipe --wait --unit=pi-auto-run-farmtest "
       + "--property=UMask=0077 --setenv=AGENTSH_OWNER_FARM_SYSTEMD=1 "
