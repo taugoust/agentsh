@@ -380,13 +380,37 @@ func (p *Provider) Open(
 func (p *Provider) Recover(
 	ctx context.Context,
 	manifest runtimeprovider.Manifest,
-) (runtimeprovider.Instance, error) {
-	profile, _, profileErr := p.profile(manifest.Profile)
+) (result runtimeprovider.Instance, resultErr error) {
+	profile, digest, profileErr := p.profile(manifest.Profile)
 	if profileErr != nil {
-		return nil, profileErr
+		// An unreadable profile is not proof that previous ownership vanished.
+		return nil, &runtimeprovider.RecoveryRefusedError{Cause: profileErr}
+	}
+	if profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3 {
+		defer func() {
+			if resultErr == nil {
+				return
+			}
+			owner, ownershipErr := p.retainedRecoveryOwner(manifest, profile, digest)
+			result = owner
+			resultErr = &runtimeprovider.RecoveryRefusedError{
+				Cause: errors.Join(resultErr, ownershipErr),
+			}
+		}()
+		layout, err := HostMonitorPaths(manifest.StateDir)
+		if err != nil {
+			return nil, err
+		}
+		// Terminal evidence is irreversible even if a stale or inconsistent
+		// monitor still reports readiness. Check before the ready fast path.
+		if err := rejectGitTerminalEvidence(layout.HostDir); err != nil {
+			return nil, err
+		}
 	}
 	instance, err := p.Open(ctx, manifest)
-	if err == nil {
+	// Even a ready guest must settle its durable generation transaction before
+	// recovery can return; otherwise a crash after readiness strands the intent.
+	if err == nil && requireSettledGitGeneration(manifest.StateDir) == nil {
 		status, probeErr := instance.Probe(ctx)
 		if probeErr == nil && status.Ready {
 			return instance, nil
@@ -514,6 +538,21 @@ func (i *providerInstance) Probe(ctx context.Context) (runtimeprovider.Status, e
 		return runtimeprovider.Status{}, err
 	}
 	state, ready := providerMonitorState(status.State)
+	if ready && i.request.InputArtifact != nil {
+		// Controller.Recover has its own Open+Probe readiness shortcut. A Git
+		// runtime with terminal evidence or pending Resume is never ready for
+		// adoption, even when its authenticated guest is still running.
+		if err := requireSettledGitGeneration(i.request.StateDir); err != nil {
+			return runtimeprovider.Status{}, err
+		}
+		layout, err := HostMonitorPaths(i.request.StateDir)
+		if err != nil {
+			return runtimeprovider.Status{}, err
+		}
+		if err := rejectGitTerminalEvidence(layout.HostDir); err != nil {
+			return runtimeprovider.Status{}, err
+		}
+	}
 	if ready &&
 		!detached.ProcessIdentityMatches(
 			status.Monitor.PID,

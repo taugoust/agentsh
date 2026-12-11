@@ -69,6 +69,11 @@ in
     args = [ "${pkgs.git}/bin/git" ];
     extraInputs = [ pkgs.git ];
   };
+  git-draft-resume-tests = {
+    script = ./git-draft-resume-tests.sh;
+    args = [ "${pkgs.git}/bin/git" ];
+    extraInputs = [ pkgs.git ];
+  };
   policy-shellc-tests.script = ./policy-shellc-tests.sh;
   shadow-review-atomicity-tests.script = ./shadow-review-atomicity-tests.sh;
   detached-control-transport-tests.script = ./detached-control-transport-tests.sh;
@@ -81,6 +86,7 @@ in
   detached-supervisor-recovery-tests.script = ./detached-supervisor-recovery-tests.sh;
   detached-supervisor-expiry-tests.script = ./detached-supervisor-expiry-tests.sh;
   nethelper-lifecycle-tests.script = ./nethelper-lifecycle-tests.sh;
+  nethelper-owner-tests.script = ./nethelper-owner-tests.sh;
   nethelper-rebind-tests.script = ./nethelper-rebind-tests.sh;
   nix-daemon-tests.script = ./nix-daemon-tests.sh;
   child-execution-lane-tests.script = ./child-execution-lane-tests.sh;

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/guestcontrol"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -60,6 +61,15 @@ func testWorkspaceVolumeDependencies(
 				t.Fatalf("resolved executable = %q", name)
 			}
 			return filepath.Join(string(filepath.Separator), "packaged", "bin", "qemu-img"), nil
+		},
+		renameNoReplace: func(oldPath, newPath string) error {
+			return unix.Renameat2(
+				unix.AT_FDCWD,
+				oldPath,
+				unix.AT_FDCWD,
+				newPath,
+				unix.RENAME_NOREPLACE,
+			)
 		},
 		runQEMUImg: func(
 			ctx context.Context,
@@ -142,6 +152,65 @@ func testWorkspaceVolumeDependencies(
 			}
 		},
 		now: func() time.Time { return time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC) },
+	}
+}
+
+func TestWorkspaceVolumeCreateIntentReportsUnsupportedNoReplaceRename(t *testing.T) {
+	request := testWorkspaceVolumeRequest(t)
+	layout := workspaceVolumePaths(request.StateDir)
+	if err := prepareWorkspaceVolumeLayout(layout, true); err != nil {
+		t.Fatal(err)
+	}
+	deps := testWorkspaceVolumeDependencies(t, nil)
+	var renameCalls int
+	deps.renameNoReplace = func(oldPath, newPath string) error {
+		renameCalls++
+		if filepath.Dir(oldPath) != layout.volumesDir ||
+			newPath != workspaceVolumeCreateTransactionPath(layout, testWorkspaceVolumeID) {
+			t.Fatalf("no-replace rename paths = %q -> %q", oldPath, newPath)
+		}
+		return syscall.EINVAL
+	}
+
+	transactionDir, _, err := ensureWorkspaceVolumeCreateTransaction(
+		layout,
+		request,
+		testWorkspaceVolumeID,
+		deps,
+	)
+	if err == nil {
+		t.Fatal("unsupported no-replace rename succeeded")
+	}
+	if !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("error = %v, want wrapped EINVAL", err)
+	}
+	for _, want := range []string{
+		"publish workspace volume create intent",
+		request.StateDir,
+		"backing filesystem must support atomic RENAME_NOREPLACE",
+		"use a supported local filesystem",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %q", err, want)
+		}
+	}
+	if renameCalls != 1 {
+		t.Fatalf("no-replace rename calls = %d, want exactly one and no fallback", renameCalls)
+	}
+	if transactionDir != "" {
+		t.Fatalf("transaction directory = %q, want empty on failed publication", transactionDir)
+	}
+	if _, statErr := os.Lstat(
+		workspaceVolumeCreateTransactionPath(layout, testWorkspaceVolumeID),
+	); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed transaction was published: %v", statErr)
+	}
+	entries, readErr := os.ReadDir(layout.volumesDir)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unpublished preparation was not cleaned up: %#v", entries)
 	}
 }
 

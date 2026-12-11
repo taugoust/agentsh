@@ -857,19 +857,29 @@ func ReadHostMonitorStatus(stateDir string) (HostMonitorStatus, error) {
 	if err != nil {
 		return HostMonitorStatus{}, err
 	}
+	request, err := ReadHostMonitorRequest(stateDir)
+	if err != nil {
+		return HostMonitorStatus{}, err
+	}
+	return readBoundHostMonitorStatus(layout.StatusPath, layout, request)
+}
+
+// Archived generations use exactly the same private-file and launch-binding
+// validation as the current monitor, never a weaker recovery-specific parser.
+func readBoundHostMonitorStatus(
+	path string,
+	layout HostMonitorLayout,
+	request HostMonitorRequest,
+) (HostMonitorStatus, error) {
 	var status HostMonitorStatus
-	if err := readStrictPrivateJSON(layout.StatusPath, &status); err != nil {
+	if err := readStrictPrivateJSON(path, &status); err != nil {
 		return HostMonitorStatus{}, fmt.Errorf("read host monitor status: %w", err)
 	}
 	if err := status.Validate(); err != nil {
 		return HostMonitorStatus{}, err
 	}
-	request, err := ReadHostMonitorRequest(stateDir)
-	if err != nil {
-		return HostMonitorStatus{}, err
-	}
 	if status.SchemaVersion != request.SchemaVersion ||
-		status.SessionID != filepath.Base(stateDir) ||
+		status.SessionID != filepath.Base(layout.StateDir) ||
 		status.SessionID != request.SessionID ||
 		status.MonitorID != request.MonitorID ||
 		status.Profile != request.ProfileName ||

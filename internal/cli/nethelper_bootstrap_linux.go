@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -135,16 +136,18 @@ func bootstrapEphemeralNethelperWithSoftLease(
 	}
 	started := false
 	success := false
+	created := &bootstrapLeaseOwnership{}
 	defer func() {
+		defer created.close()
 		if success {
 			return
 		}
-		if started {
+		if started && created.owns(paths.RuntimeDir) {
 			stopTransientNethelper(paths.UnitName)
 		}
-		_ = cleanupAbortedEphemeralLease(paths, uid)
+		_ = cleanupAbortedEphemeralLease(paths, uid, created)
 	}()
-	if err := createEphemeralLeaseDirectories(paths, uid); err != nil {
+	if err := createEphemeralLeaseDirectories(paths, uid, created); err != nil {
 		return result, err
 	}
 
@@ -152,14 +155,21 @@ func bootstrapEphemeralNethelperWithSoftLease(
 	if err != nil {
 		return result, err
 	}
-	if err := writePrivateFile(paths.RootCredential, []byte(credential+"\n"), 0, 0); err != nil {
+	if err := writePrivateFileOwned(
+		paths.RootCredential,
+		[]byte(credential+"\n"),
+		0,
+		0,
+		created,
+	); err != nil {
 		return result, fmt.Errorf("write root helper credential: %w", err)
 	}
-	if err := writePrivateFile(
+	if err := writePrivateFileOwned(
 		paths.CredentialFile,
 		[]byte(credential+"\n"),
 		uid,
 		gid,
+		created,
 	); err != nil {
 		return result, fmt.Errorf("write supervisor helper credential: %w", err)
 	}
@@ -210,6 +220,10 @@ func bootstrapEphemeralNethelperWithSoftLease(
 		)
 	}
 
+	if err := created.created(paths.SocketPath); err != nil {
+		return result, err
+	}
+
 	result = nethelperBootstrapResult{
 		ProtocolVersion:        nethelper.CurrentProtocolVersion,
 		BootstrapSchemaVersion: nethelper.BootstrapSchemaVersion,
@@ -233,7 +247,7 @@ func bootstrapEphemeralNethelperWithSoftLease(
 		return result, err
 	}
 	wire = append(wire, '\n')
-	if err := writePrivateFile(paths.ResultFile, wire, uid, gid); err != nil {
+	if err := writePrivateFileOwned(paths.ResultFile, wire, uid, gid, created); err != nil {
 		return result, fmt.Errorf("write temporary nethelper result: %w", err)
 	}
 	success = true
@@ -353,7 +367,11 @@ func trustedRootExecutable(name string) (string, error) {
 	return path, nil
 }
 
-func createEphemeralLeaseDirectories(paths nethelper.EphemeralLeasePaths, uid uint32) error {
+func createEphemeralLeaseDirectories(
+	paths nethelper.EphemeralLeasePaths,
+	uid uint32,
+	created *bootstrapLeaseOwnership,
+) error {
 	for _, item := range []struct {
 		path string
 		mode os.FileMode
@@ -366,13 +384,16 @@ func createEphemeralLeaseDirectories(paths nethelper.EphemeralLeasePaths, uid ui
 			return err
 		}
 	}
-	if err := ensureRootDirectory(paths.RuntimeDir, 0o711, true); err != nil {
+	if err := ensureRootDirectoryOwned(paths.RuntimeDir, 0o711, true, created); err != nil {
 		return err
 	}
 	if err := validateCompositionLeaseDirectory(paths.RuntimeDir); err != nil {
 		return err
 	}
-	if err := ensureCompositionScratchDirectory(paths.CompositionScratchRoot); err != nil {
+	if err := ensureCompositionScratchDirectoryOwned(
+		paths.CompositionScratchRoot,
+		created,
+	); err != nil {
 		return err
 	}
 	for _, path := range []string{
@@ -383,7 +404,11 @@ func createEphemeralLeaseDirectories(paths nethelper.EphemeralLeasePaths, uid ui
 		paths.PinRoot,
 	} {
 		mustCreate := path == paths.PinLeaseDir || path == paths.PinRoot
-		if err := ensureRootDirectory(path, 0o700, mustCreate); err != nil {
+		var ownership *bootstrapLeaseOwnership
+		if mustCreate {
+			ownership = created
+		}
+		if err := ensureRootDirectoryOwned(path, 0o700, mustCreate, ownership); err != nil {
 			return err
 		}
 	}
@@ -392,6 +417,15 @@ func createEphemeralLeaseDirectories(paths nethelper.EphemeralLeasePaths, uid ui
 }
 
 func ensureRootDirectory(path string, mode os.FileMode, mustCreate bool) error {
+	return ensureRootDirectoryOwned(path, mode, mustCreate, nil)
+}
+
+func ensureRootDirectoryOwned(
+	path string,
+	mode os.FileMode,
+	mustCreate bool,
+	created *bootstrapLeaseOwnership,
+) error {
 	path = filepath.Clean(path)
 	err := os.Mkdir(path, mode)
 	if err != nil {
@@ -400,6 +434,10 @@ func ensureRootDirectory(path string, mode os.FileMode, mustCreate bool) error {
 		}
 		if mustCreate {
 			return fmt.Errorf("refusing to reuse existing ephemeral helper directory %s", path)
+		}
+	} else if created != nil {
+		if err := created.created(path); err != nil {
+			return err
 		}
 	}
 	info, err := os.Lstat(path)
@@ -443,9 +481,18 @@ func validateCompositionLeaseDirectory(path string) error {
 }
 
 func ensureCompositionScratchDirectory(path string) error {
+	return ensureCompositionScratchDirectoryOwned(path, nil)
+}
+
+func ensureCompositionScratchDirectoryOwned(path string, created *bootstrapLeaseOwnership) error {
 	path = filepath.Clean(path)
 	if err := os.Mkdir(path, os.ModeSticky|0o733); err != nil {
 		return fmt.Errorf("create protected composition runtime %s: %w", path, err)
+	}
+	if created != nil {
+		if err := created.created(path); err != nil {
+			return err
+		}
 	}
 	if err := os.Chmod(path, os.ModeSticky|0o733); err != nil {
 		return fmt.Errorf("set protected composition runtime mode %s: %w", path, err)
@@ -477,17 +524,35 @@ func validateCompositionScratchDirectory(path string) error {
 }
 
 func writePrivateFile(path string, data []byte, uid, gid uint32) error {
+	return writePrivateFileOwned(path, data, uid, gid, nil)
+}
+
+func writePrivateFileOwned(
+	path string,
+	data []byte,
+	uid, gid uint32,
+	created *bootstrapLeaseOwnership,
+) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
 	if err != nil {
 		return err
 	}
 	ok := false
 	defer func() {
-		_ = file.Close()
 		if !ok {
-			_ = os.Remove(path)
+			original, statErr := file.Stat()
+			current, pathErr := os.Lstat(path)
+			if statErr == nil && pathErr == nil && os.SameFile(original, current) {
+				_ = os.Remove(path)
+			}
 		}
+		_ = file.Close()
 	}()
+	if created != nil {
+		if err := created.created(path); err != nil {
+			return err
+		}
+	}
 	if _, err := file.Write(data); err != nil {
 		return err
 	}
@@ -791,7 +856,7 @@ func transientNethelperUnitActive(unit string) bool {
 
 func removeEmptyCompositionScratchDirectory(path string) error {
 	if err := validateCompositionScratchDirectory(path); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -806,22 +871,33 @@ func removeEmptyCompositionScratchDirectory(path string) error {
 	return os.Remove(path)
 }
 
-func cleanupAbortedEphemeralLease(paths nethelper.EphemeralLeasePaths, uid uint32) error {
-	_, _ = nethelper.CleanupPinnedResources(nethelper.PinCleanupOptions{
-		PinRoot:          paths.PinRoot,
-		TargetUID:        uid,
-		EnforceTargetUID: true,
-		OwnerUID:         0,
-	})
-	for _, path := range []string{
-		paths.ResultFile, paths.CredentialFile, paths.RootCredential, paths.SocketPath,
-	} {
-		_ = os.Remove(path)
+func cleanupAbortedEphemeralLease(
+	paths nethelper.EphemeralLeasePaths,
+	uid uint32,
+	created *bootstrapLeaseOwnership,
+) error {
+	if created == nil {
+		return nil
 	}
-	_ = removeEmptyCompositionScratchDirectory(paths.CompositionScratchRoot)
-	_ = os.Remove(paths.PinRoot)
-	_ = os.Remove(paths.PinLeaseDir)
-	_ = os.Remove(paths.RuntimeDir)
+	if created.owns(paths.PinLeaseDir) && created.owns(paths.PinRoot) {
+		_, _ = nethelper.CleanupPinnedResources(nethelper.PinCleanupOptions{
+			PinRoot:          paths.PinRoot,
+			TargetUID:        uid,
+			EnforceTargetUID: true,
+			OwnerUID:         0,
+		})
+	}
+	for index := len(created.order) - 1; index >= 0; index-- {
+		path := created.order[index]
+		if strings.HasPrefix(path, paths.RuntimeDir+string(filepath.Separator)) &&
+			!created.owns(paths.RuntimeDir) {
+			continue
+		}
+		if created.owns(path) {
+			// Remove only the pinned original object, never recurse into unknown contents.
+			_ = os.Remove(path)
+		}
+	}
 	return nil
 }
 

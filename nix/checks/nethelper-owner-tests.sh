@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+go test ./internal/cli -run 'Test(NethelperOwnerCommandsAreExplicitAndBounded|PiAutoOwnerUnitPattern|OwnerBootstrapResultMustMatchExactOwnerAndLease|OwnerCleanupRejectsLiveUnitState|OwnerLeaseCollisionDoesNotReplaceExistingArtifacts|OwnerLeaseDirectoryCreationRefusesExistingLease|OwnerLeaseMarkerRefusesForeignOwnerWithoutCleanup)'

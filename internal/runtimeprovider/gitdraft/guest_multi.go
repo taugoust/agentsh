@@ -21,6 +21,15 @@ func (g GuestWorkspace) verifyState(ctx context.Context, record state) error {
 		return fmt.Errorf("Git Draft state has no repository mapping")
 	}
 	for _, repository := range record.Repositories {
+		if repository.Store != filepath.Join(
+			g.VolumeRoot,
+			".agentsh-draft",
+			"repositories",
+			repository.Name+".git",
+		) ||
+			repository.Workspace != filepath.Join(g.Workspace, repository.Name) {
+			return fmt.Errorf("Git Draft mapped volume or workspace identity changed")
+		}
 		got, err := g.git(
 			ctx,
 			repository.Store,
@@ -110,6 +119,7 @@ func (g GuestWorkspace) importMultiBundle(
 	}
 	record := state{
 		SchemaVersion: stateSchema,
+		Generation:    draftGeneration(g.Generation),
 		SessionID:     g.SessionID,
 		InputSHA256:   transfer.SHA256,
 		Baseline:      envelope.Repositories[0].BaselineCommit,

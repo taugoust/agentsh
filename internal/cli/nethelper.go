@@ -27,6 +27,9 @@ func newNethelperCmd() *cobra.Command {
 	cmd.AddCommand(newNethelperCapabilitiesCmd())
 	cmd.AddCommand(newNethelperLeaseIDCmd())
 	cmd.AddCommand(newNethelperBootstrapCmd())
+	cmd.AddCommand(newNethelperOwnerPrepareCmd())
+	cmd.AddCommand(newNethelperOwnerCleanupCmd())
+	cmd.AddCommand(newNethelperRecoverOwnerCmd())
 	cmd.AddCommand(newNethelperStatusCmd())
 	cmd.AddCommand(newNethelperRenewCmd())
 	cmd.AddCommand(newNethelperReleaseCmd())
@@ -143,6 +146,7 @@ func newNethelperServeCmd() *cobra.Command {
 	var pinRoot string
 	var ephemeralLease string
 	var ephemeralUnit string
+	var ownerUnit string
 	var ephemeralCreatedAt string
 	var ephemeralHardExpiry string
 	var ephemeralSoftLease time.Duration
@@ -178,10 +182,19 @@ func newNethelperServeCmd() *cobra.Command {
 					return fmt.Errorf("--gid is required in ephemeral serve mode")
 				}
 				var err error
-				ephemeralPaths, err = nethelper.ValidateEphemeralServiceInvocation(
-					uint32(expectedUID),
-					ephemeralLease,
-				)
+				if ownerUnit != "" {
+					if err := validateCurrentOwnerUnit(ownerUnit); err != nil {
+						return err
+					}
+					ephemeralPaths, err = nethelper.EphemeralPathsForUID(
+						uint32(expectedUID),
+						ephemeralLease,
+					)
+				} else {
+					ephemeralPaths, err = nethelper.ValidateEphemeralServiceInvocation(
+						uint32(expectedUID), ephemeralLease,
+					)
+				}
 				if err != nil {
 					return err
 				}
@@ -195,14 +208,26 @@ func newNethelperServeCmd() *cobra.Command {
 						"ephemeral helper pin root does not match its fixed lease path",
 					)
 				}
-				if strings.TrimSpace(ephemeralUnit) == "" {
+				if ownerUnit == "" && strings.TrimSpace(ephemeralUnit) == "" {
 					ephemeralUnit = ephemeralPaths.UnitName
 				}
-				if ephemeralUnit != ephemeralPaths.UnitName {
+				if ownerUnit != "" && ephemeralUnit != "" {
+					return fmt.Errorf("--owner-unit cannot be combined with --ephemeral-unit")
+				}
+				if ownerUnit == "" && ephemeralUnit != ephemeralPaths.UnitName {
 					return fmt.Errorf(
 						"ephemeral helper unit identity does not match its fixed lease unit",
 					)
 				}
+			}
+			if ownerUnit != "" {
+				if ephemeralLease == "" {
+					return fmt.Errorf("--owner-unit requires --ephemeral-lease")
+				}
+				if err := validateCurrentOwnerUnit(ownerUnit); err != nil {
+					return err
+				}
+				ephemeralUnit = ownerUnit
 			}
 			credential, err := resolveNethelperInstanceCredential()
 			if err != nil {
@@ -399,7 +424,8 @@ func newNethelperServeCmd() *cobra.Command {
 		StringVar(&ephemeralLease, "ephemeral-lease", "",
 			"Fixed lease ID for a transient SSH-bootstrap helper")
 	cmd.Flags().
-		StringVar(&ephemeralUnit, "ephemeral-unit", "", "Fixed non-secret transient unit identity")
+		StringVar(&ephemeralUnit, "ephemeral-unit", "", "Fixed non-secret transient helper unit identity")
+	cmd.Flags().StringVar(&ownerUnit, "owner-unit", "", "Current pi-auto-run systemd owner unit")
 	cmd.Flags().
 		StringVar(&ephemeralCreatedAt, "ephemeral-created-at", "",
 			"Bootstrap creation timestamp (RFC3339)")
