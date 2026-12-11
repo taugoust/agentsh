@@ -29,6 +29,7 @@ func newNethelperCmd() *cobra.Command {
 	cmd.AddCommand(newNethelperBootstrapCmd())
 	cmd.AddCommand(newNethelperOwnerPrepareCmd())
 	cmd.AddCommand(newNethelperOwnerCleanupCmd())
+	cmd.AddCommand(newNethelperRecoverOwnerCmd())
 	cmd.AddCommand(newNethelperStatusCmd())
 	cmd.AddCommand(newNethelperRenewCmd())
 	cmd.AddCommand(newNethelperReleaseCmd())

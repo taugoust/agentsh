@@ -1497,8 +1497,10 @@ func removeEmptyPinDirectories(root, pinPath string) error {
 	for current := filepath.Clean(pinPath); current != root &&
 		pathInSubtree(root, current, false); current = filepath.Dir(current) {
 		if err := os.Remove(current); err != nil {
-			if os.IsNotExist(err) || errors.Is(err, syscall.ENOTEMPTY) ||
-				errors.Is(err, syscall.EEXIST) {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 				break
 			}
 			return fmt.Errorf("remove pin directory %s: %w", current, err)

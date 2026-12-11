@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -855,7 +856,7 @@ func transientNethelperUnitActive(unit string) bool {
 
 func removeEmptyCompositionScratchDirectory(path string) error {
 	if err := validateCompositionScratchDirectory(path); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
