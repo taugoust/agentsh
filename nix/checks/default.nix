@@ -66,6 +66,9 @@ pkgs.lib.mergeAttrsList [
     unfiltered-seccomp-tests = onLinux "agentsh-unfiltered-seccomp-tests" (
       import ./unfiltered-seccomp-tests.nix { inherit pkgs self helpers; }
     );
+    nethelper-owner-root-tests = onLinux "agentsh-nethelper-owner-root-tests" (
+      import ./nethelper-owner-root-tests.nix { inherit pkgs self helpers; }
+    );
     detached-supervisor-systemd-recovery = onLinux "agentsh-detached-supervisor-systemd-recovery" (
       import ./detached-supervisor-systemd-recovery.nix { inherit pkgs self; }
     );
