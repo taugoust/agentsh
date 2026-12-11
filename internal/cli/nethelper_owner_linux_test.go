@@ -1087,6 +1087,13 @@ func TestOwnerRecoveryRecordRequiresExactHelperAndProcessIdentity(t *testing.T) 
 	if _, err := validateOwnerRecoveryRecord(record, lease); err != nil {
 		t.Fatalf("valid recovery record rejected: %v", err)
 	}
+	record.Processes = append(record.Processes, offlineOwnerProcess{
+		Role: "helper", PID: 123, UID: 0, GID: 0, BootID: boot, StartTicks: 99, Cgroup: cgroup,
+	})
+	if _, err := validateOwnerRecoveryRecord(record, lease); err == nil {
+		t.Fatal("same PID/start_ticks/boot tuple with conflicting role was accepted")
+	}
+	record.Processes = record.Processes[:1]
 	record.Resources[0].Details["runtime_dir"] = filepath.Join(t.TempDir(), "arbitrary")
 	if _, err := validateOwnerRecoveryRecord(record, lease); err == nil {
 		t.Fatal("foreign helper runtime path accepted")

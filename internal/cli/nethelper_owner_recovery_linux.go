@@ -381,10 +381,11 @@ func validateOwnerRecoveryRecord(
 		default:
 			return zero, fmt.Errorf("owner record has an unknown process role")
 		}
-		key := fmt.Sprintf("%s:%d:%d:%d:%s:%d:%s", process.Role, process.PID, process.UID,
-			process.GID, process.BootID, process.StartTicks, process.Cgroup)
+		key := fmt.Sprintf("%d:%d:%s", process.PID, process.StartTicks, process.BootID)
 		if seenProcesses[key] {
-			return zero, fmt.Errorf("owner record contains duplicate process evidence")
+			return zero, fmt.Errorf(
+				"owner record contains duplicate PID/start_ticks/boot_id identity",
+			)
 		}
 		seenProcesses[key] = true
 		if process.PID < 1 || process.PID > 2147483647 || process.StartTicks == 0 ||
