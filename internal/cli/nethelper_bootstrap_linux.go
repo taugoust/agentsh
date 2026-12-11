@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -134,6 +135,7 @@ func bootstrapEphemeralNethelperWithSoftLease(
 		return result, fmt.Errorf("reap stale temporary nethelper leases: %w", err)
 	}
 	started := false
+	startAttempted := false
 	success := false
 	created := &bootstrapLeaseOwnership{}
 	defer func() {
@@ -141,10 +143,15 @@ func bootstrapEphemeralNethelperWithSoftLease(
 		if success {
 			return
 		}
-		if started && created.owns(paths.RuntimeDir) {
-			stopTransientNethelper(paths.UnitName)
-		}
-		_ = cleanupAbortedEphemeralLease(paths, uid, created)
+		retErr = errors.Join(retErr, compensateAbortedBootstrap(
+			paths,
+			uid,
+			started,
+			startAttempted,
+			created,
+			stopTransientNethelper,
+			cleanupAbortedEphemeralLease,
+		))
 	}()
 	if err := createEphemeralLeaseDirectories(paths, uid, created); err != nil {
 		return result, err
@@ -192,6 +199,7 @@ func bootstrapEphemeralNethelperWithSoftLease(
 		softLease,
 		startedAt,
 	)
+	startAttempted = true
 	output, err := exec.Command(systemdRun, args...).CombinedOutput()
 	if err != nil {
 		return result, fmt.Errorf(
@@ -679,12 +687,13 @@ func ephemeralSystemdRunArgsWithSoftLease(
 	return args
 }
 
-func stopTransientNethelper(unit string) {
-	systemctl, err := trustedRootExecutable("systemctl")
-	if err != nil {
-		return
-	}
-	_ = exec.Command(systemctl, "stop", unit).Run()
+func stopTransientNethelper(unit string) error {
+	return stopTransientNethelperWithCommand(unit, trustedRootExecutable, runBootstrapSystemctl)
+}
+
+func runBootstrapSystemctl(path string, args ...string) ([]byte, error) {
+	// show diagnostics on stderr must not corrupt its exact property response.
+	return exec.Command(path, args...).Output()
 }
 
 func transientUnitStatusSuffix(unit string) string {
@@ -875,29 +884,7 @@ func cleanupAbortedEphemeralLease(
 	uid uint32,
 	created *bootstrapLeaseOwnership,
 ) error {
-	if created == nil {
-		return nil
-	}
-	if created.owns(paths.PinLeaseDir) && created.owns(paths.PinRoot) {
-		_, _ = nethelper.CleanupPinnedResources(nethelper.PinCleanupOptions{
-			PinRoot:          paths.PinRoot,
-			TargetUID:        uid,
-			EnforceTargetUID: true,
-			OwnerUID:         0,
-		})
-	}
-	for index := len(created.order) - 1; index >= 0; index-- {
-		path := created.order[index]
-		if strings.HasPrefix(path, paths.RuntimeDir+string(filepath.Separator)) &&
-			!created.owns(paths.RuntimeDir) {
-			continue
-		}
-		if created.owns(path) {
-			// Remove only the pinned original object, never recurse into unknown contents.
-			_ = os.Remove(path)
-		}
-	}
-	return nil
+	return cleanupAbortedEphemeralLeaseWithRemove(paths, uid, created, os.Remove)
 }
 
 func cleanupReleasedEphemeralLease(paths nethelper.EphemeralLeasePaths, uid uint32) error {

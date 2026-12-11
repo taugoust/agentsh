@@ -172,8 +172,8 @@ func TestAbortedBootstrapPreservesCollidingAndReplacedFiles(t *testing.T) {
 	if err := os.WriteFile(paths.ResultFile, []byte("replacement"), 0o400); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanupAbortedEphemeralLease(paths, uint32(os.Getuid()), created); err != nil {
-		t.Fatal(err)
+	if err := cleanupAbortedEphemeralLease(paths, uint32(os.Getuid()), created); err == nil {
+		t.Fatal("replacement artifact cleanup was not refused")
 	}
 	for path, expected := range map[string]string{
 		paths.CredentialFile: "foreign", paths.ResultFile: "replacement", aside: "owned",
@@ -209,8 +209,8 @@ func TestAbortedBootstrapPreservesReplacementParent(t *testing.T) {
 	if err := os.Link(filepath.Join(aside, "root-credential"), paths.RootCredential); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanupAbortedEphemeralLease(paths, uint32(os.Getuid()), created); err != nil {
-		t.Fatal(err)
+	if err := cleanupAbortedEphemeralLease(paths, uint32(os.Getuid()), created); err == nil {
+		t.Fatal("replacement parent cleanup was not refused")
 	}
 	if data, err := os.ReadFile(paths.RootCredential); err != nil || string(data) != "owned" {
 		t.Fatal("cleanup touched a replacement parent namespace")
