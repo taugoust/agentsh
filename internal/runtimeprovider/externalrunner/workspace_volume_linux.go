@@ -1169,6 +1169,23 @@ func acquireWorkspaceVolumeLock(
 	layout workspaceVolumeLayout,
 	operation int,
 ) (*workspaceVolumeLock, error) {
+	return acquireWorkspaceVolumeLockMode(ctx, layout, operation, true)
+}
+
+func acquireWorkspaceVolumeLockReadOnly(
+	ctx context.Context,
+	layout workspaceVolumeLayout,
+	operation int,
+) (*workspaceVolumeLock, error) {
+	return acquireWorkspaceVolumeLockMode(ctx, layout, operation, false)
+}
+
+func acquireWorkspaceVolumeLockMode(
+	ctx context.Context,
+	layout workspaceVolumeLayout,
+	operation int,
+	create bool,
+) (*workspaceVolumeLock, error) {
 	parentInfo, err := validatePrivateWorkspaceVolumeDirectory(layout.volumesDir)
 	if err != nil {
 		return nil, err
@@ -1185,11 +1202,11 @@ func acquireWorkspaceVolumeLock(
 			ErrWorkspaceVolumeInvalid,
 		)
 	}
-	fd, err := unix.Open(
-		layout.lockPath,
-		unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW,
-		0o600,
-	)
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if create {
+		flags |= unix.O_CREAT
+	}
+	fd, err := unix.Open(layout.lockPath, flags, 0o600)
 	if err != nil {
 		_ = parent.Close()
 		return nil, fmt.Errorf("open workspace volume lock: %w", err)

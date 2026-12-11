@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +21,23 @@ import (
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/pkg/types"
 )
+
+func TestHostEgressControlReservationFailureReturnsNoAllocatableSocketPath(t *testing.T) {
+	layout := HostMonitorLayout{
+		StateDir: filepath.Join(t.TempDir(), "session"),
+		HostDir:  filepath.Join(t.TempDir(), "host"),
+	}
+	failure := errors.New("injected journal fsync failure")
+	path, err := reserveHostEgressControlSocketPath(layout, func(candidate string) error {
+		if !filepath.IsAbs(candidate) || filepath.Clean(candidate) != candidate {
+			t.Fatalf("candidate socket path = %q", candidate)
+		}
+		return failure
+	})
+	if !errors.Is(err, failure) || path != "" {
+		t.Fatalf("reserved control path = %q, err=%v", path, err)
+	}
+}
 
 func TestHostEgressApprovalControlListsAndResolvesDraftBoundRequests(t *testing.T) {
 	sessionID := "session-11111111-1111-1111-1111-111111111111"

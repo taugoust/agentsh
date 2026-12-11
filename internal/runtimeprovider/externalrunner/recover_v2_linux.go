@@ -4,6 +4,7 @@ package externalrunner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
+	"github.com/agentsh/agentsh/internal/runtimeprovider"
 )
 
 const v2RecoveryRecordName = "generation-recovery.json"
@@ -30,9 +33,69 @@ type v2RecoveryRecord struct {
 	CreatedAt      time.Time             `json:"created_at"`
 }
 
+func reserveRecoveryResources(
+	journal *goalresource.Journal,
+	stateDir string,
+	profile Profile,
+	request HostMonitorRequest,
+) error {
+	if journal == nil {
+		return nil
+	}
+	paths := workspaceVolumePaths(stateDir)
+	monitorLayout, err := HostMonitorPaths(stateDir)
+	if err != nil {
+		return err
+	}
+	volumePayload, err := json.Marshal(goalresource.Resource{
+		SessionID:  request.SessionID,
+		VolumeID:   request.VolumeID,
+		VolumePath: paths.workspaceDir,
+		ArtifactPath: filepath.Join(
+			stateDir,
+			"runtime",
+			"artifacts",
+		),
+		Generation: request.ExpectedGuestGeneration,
+	})
+	if err != nil {
+		return err
+	}
+	if err := journal.Reserve("volume", volumePayload); err != nil {
+		return fmt.Errorf("reserve resumed workspace volume before recovery effects: %w", err)
+	}
+	vmPayload, err := json.Marshal(map[string]any{
+		"session_id":   request.SessionID,
+		"launch_nonce": request.LaunchNonce,
+		"runner_path":  profile.Runner.Path,
+		"runtime_dir": filepath.Join(
+			stateDir,
+			"runtime",
+		),
+		"monitor_status_path":  monitorLayout.StatusPath,
+		"cid":                  request.CIDLease.CID,
+		"volume_id":            request.VolumeID,
+		"holder_nonce":         request.CIDLease.LeaseID,
+		"generation":           request.ExpectedGuestGeneration,
+		"record_header_digest": journal.Reference().HeaderDigest,
+		"generation_archive_host_path": filepath.Join(
+			generationArchive(monitorLayout, request.ExpectedGuestGeneration),
+			"host",
+		),
+	})
+	if err != nil {
+		return err
+	}
+	if err := journal.Reserve("vm_launch", vmPayload); err != nil {
+		return fmt.Errorf("reserve resumed VM launch before recovery effects: %w", err)
+	}
+	return nil
+}
+
 func (p *Provider) recoverV2(
 	ctx context.Context,
 	manifestSessionID, stateDir, profileName string,
+	goalJournals ...*goalresource.Journal,
 ) (*providerInstance, error) {
 	profile, profileFileDigest, err := p.profile(profileName)
 	if err != nil {
@@ -44,6 +107,23 @@ func (p *Provider) recoverV2(
 	layout, err := HostMonitorPaths(stateDir)
 	if err != nil {
 		return nil, err
+	}
+	var goalJournal *goalresource.Journal
+	var goalReference *runtimeprovider.GoalResourceReference
+	if len(goalJournals) > 0 && goalJournals[0] != nil {
+		goalJournal = goalJournals[0]
+		ref := goalJournal.Reference()
+		goalReference = &runtimeprovider.GoalResourceReference{
+			ManifestPath: ref.ManifestPath,
+			LauncherPath: ref.LauncherPath,
+			RecordPath:   ref.RecordPath,
+			HeaderDigest: ref.HeaderDigest,
+		}
+		if err := goalresource.RequireSessionReservation(
+			goalJournal.Record(), manifestSessionID, stateDir, "external", layout.RelayPath,
+		); err != nil {
+			return nil, err
+		}
 	}
 	recoveryPath := filepath.Join(layout.RuntimeDir, v2RecoveryRecordName)
 	var recovery v2RecoveryRecord
@@ -81,7 +161,12 @@ func (p *Provider) recoverV2(
 			if err := syncDirectory(layout.RuntimeDir); err != nil {
 				return nil, err
 			}
-			return p.instanceFromStatus(stateDir, profile, profileFileDigest, oldStatus)
+			return p.instanceFromStatus(
+				stateDir,
+				profile,
+				profileFileDigest,
+				oldStatus,
+			)
 		}
 		if oldRequest.SessionID != manifestSessionID || !hostMonitorStatusTerminal(oldStatus) ||
 			detached.ProcessIdentityMatches(
@@ -97,7 +182,34 @@ func (p *Provider) recoverV2(
 		if err != nil {
 			return nil, err
 		}
+		if goalReference != nil {
+			recovery.Request.GoalResource = goalReference
+		}
+		if err := reserveRecoveryResources(
+			goalJournal,
+			stateDir,
+			profile,
+			recovery.Request,
+		); err != nil {
+			return nil, err
+		}
 		if err := writeGenerationRecovery(recoveryPath, recovery, false); err != nil {
+			return nil, err
+		}
+	}
+	if goalReference != nil {
+		if recovery.Request.GoalResource == nil ||
+			*recovery.Request.GoalResource != *goalReference {
+			return nil, fmt.Errorf(
+				"durable generation recovery lost its exact Goal resource reference",
+			)
+		}
+		if err := reserveRecoveryResources(
+			goalJournal,
+			stateDir,
+			profile,
+			recovery.Request,
+		); err != nil {
 			return nil, err
 		}
 	}
@@ -126,7 +238,7 @@ func (p *Provider) recoverV2(
 	if rolled, err := p.rollFailedGeneration(ctx, layout, archive, recovery, profile); err != nil {
 		return nil, err
 	} else if rolled {
-		return p.recoverV2(ctx, manifestSessionID, stateDir, profileName)
+		return p.recoverV2(ctx, manifestSessionID, stateDir, profileName, goalJournals...)
 	}
 	if err := generationRecoveryCheckpoint("intent"); err != nil {
 		return nil, err
@@ -234,7 +346,12 @@ func (p *Provider) recoverV2(
 		stateDir,
 	); err == nil &&
 		status.State == HostMonitorControlReady {
-		instance, err := p.instanceFromStatus(stateDir, profile, profileFileDigest, status)
+		instance, err := p.instanceFromStatus(
+			stateDir,
+			profile,
+			profileFileDigest,
+			status,
+		)
 		if err == nil {
 			if err := finishGenerationRecovery(layout); err != nil {
 				return nil, err
@@ -247,7 +364,20 @@ func (p *Provider) recoverV2(
 	cancelProbe()
 	if lockErr == nil {
 		_ = probeLock.Close()
-		monitor, err := launchDetachedHostMonitor(p.options.MonitorExecutable, stateDir)
+		var monitor HostProcessIdentity
+		if goalJournal != nil {
+			monitor, err = launchDetachedHostMonitor(
+				p.options.MonitorExecutable,
+				stateDir,
+				hostMonitorGoalLaunch{
+					SessionID:   manifestSessionID,
+					LaunchNonce: recovery.Request.LaunchNonce,
+					Journal:     goalJournal,
+				},
+			)
+		} else {
+			monitor, err = launchDetachedHostMonitor(p.options.MonitorExecutable, stateDir)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -255,7 +385,12 @@ func (p *Provider) recoverV2(
 		if err != nil {
 			return nil, err
 		}
-		instance, err := p.instanceFromStatus(stateDir, profile, profileFileDigest, status)
+		instance, err := p.instanceFromStatus(
+			stateDir,
+			profile,
+			profileFileDigest,
+			status,
+		)
 		if err != nil {
 			return nil, err
 		}

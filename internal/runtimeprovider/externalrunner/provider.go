@@ -17,6 +17,7 @@ import (
 
 	"github.com/agentsh/agentsh/internal/client"
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -161,6 +162,56 @@ func (p *Provider) Start(
 	if err := validateProviderLifecycleProfile(profile); err != nil {
 		return nil, err
 	}
+	var journal *goalresource.Journal
+	if request.GoalResource != nil {
+		if request.GoalJournal == nil {
+			return nil, fmt.Errorf(
+				"Goal runtime start requires the authenticated session allocation lock",
+			)
+		}
+		var ok bool
+		journal, ok = request.GoalJournal.(*goalresource.Journal)
+		if !ok || journal == nil {
+			return nil, fmt.Errorf(
+				"runtime request Goal journal handle has an unsupported implementation",
+			)
+		}
+		ref := journal.Reference()
+		if ref.HeaderDigest != request.GoalResource.HeaderDigest ||
+			ref.ManifestPath != request.GoalResource.ManifestPath ||
+			ref.LauncherPath != request.GoalResource.LauncherPath ||
+			ref.RecordPath != request.GoalResource.RecordPath {
+			return nil, fmt.Errorf("runtime request Goal journal handle/reference mismatch")
+		}
+		record := journal.Record()
+		if filepath.Join(record.Roots.AgentSessions, request.SessionID) != request.StateDir {
+			return nil, fmt.Errorf(
+				"Goal resource journal session root does not match runtime request",
+			)
+		}
+	}
+	if journal != nil {
+		expectedLayout, layoutErr := HostMonitorPaths(request.StateDir)
+		if layoutErr != nil {
+			return nil, layoutErr
+		}
+		if err := goalresource.RequireSessionReservation(
+			journal.Record(),
+			request.SessionID,
+			request.StateDir,
+			"external",
+			expectedLayout.RelayPath,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if request.GoalResource != nil &&
+		(profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3) &&
+		!canonicalWorkspaceVolumeUUID(request.WorkspaceVolumeID) {
+		return nil, fmt.Errorf(
+			"Goal external runtime is missing its preallocated workspace volume identity",
+		)
+	}
 	layout, err := HostMonitorPaths(request.StateDir)
 	if err != nil {
 		return nil, err
@@ -168,7 +219,11 @@ func (p *Provider) Start(
 	if err := createExternalRunnerLayout(layout); err != nil {
 		return nil, err
 	}
-	volumeID := ""
+	volumeID := request.WorkspaceVolumeID
+	generation := request.ExpectedGeneration
+	if generation == 0 {
+		generation = 1
+	}
 	switch profile.Schema {
 	case ProfileSchemaV1:
 		baseline, err := stageWorkspace(ctx, request.Session.Workspace, layout.WorkspaceDir)
@@ -184,12 +239,37 @@ func (p *Provider) Start(
 				"external runner workspace volume identity dependency is missing",
 			)
 		}
-		volumeID, err = p.workspaceVolumes.newID()
-		if err != nil {
-			return nil, fmt.Errorf("generate external runner workspace volume identity: %w", err)
+		if volumeID == "" {
+			volumeID, err = p.workspaceVolumes.newID()
+			if err != nil {
+				return nil, fmt.Errorf(
+					"generate external runner workspace volume identity: %w",
+					err,
+				)
+			}
 		}
 		if !canonicalWorkspaceVolumeUUID(volumeID) {
 			return nil, fmt.Errorf("generated external runner workspace volume identity is invalid")
+		}
+		if journal != nil {
+			paths := workspaceVolumePaths(request.StateDir)
+			payload, marshalErr := json.Marshal(goalresource.Resource{
+				SessionID:  request.SessionID,
+				VolumeID:   volumeID,
+				VolumePath: paths.workspaceDir,
+				ArtifactPath: filepath.Join(
+					request.StateDir,
+					"runtime",
+					"artifacts",
+				),
+				Generation: generation,
+			})
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			if err := journal.Reserve("volume", payload); err != nil {
+				return nil, fmt.Errorf("reserve workspace volume before allocation: %w", err)
+			}
 		}
 		// The provider persists only an opaque identity. After this identity is in
 		// the durable schema-v2 monitor request, the monitor creates or
@@ -198,13 +278,23 @@ func (p *Provider) Start(
 	default:
 		return nil, fmt.Errorf("external runner profile schema %q is unsupported", profile.Schema)
 	}
-	lease, err := AllocateCID(
-		ctx,
-		p.options.CIDLeaseRoot,
-		request.SessionID,
-		profile.VSock.CIDMin,
-		profile.VSock.CIDMax,
-	)
+	launchNonce, err := newProviderSecret()
+	if err != nil {
+		return nil, err
+	}
+	var lease CIDLease
+	if journal != nil {
+		lease, err = allocateCIDWithGoalJournal(ctx, p.options.CIDLeaseRoot, request.SessionID,
+			profile.VSock.CIDMin, profile.VSock.CIDMax, launchNonce, journal)
+	} else {
+		lease, err = AllocateCID(
+			ctx,
+			p.options.CIDLeaseRoot,
+			request.SessionID,
+			profile.VSock.CIDMin,
+			profile.VSock.CIDMax,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -220,10 +310,6 @@ func (p *Provider) Start(
 			)
 		}
 	}()
-	launchNonce, err := newProviderSecret()
-	if err != nil {
-		return nil, err
-	}
 	controlToken, err := newProviderSecret()
 	if err != nil {
 		return nil, err
@@ -267,6 +353,36 @@ func (p *Provider) Start(
 	if err != nil {
 		return nil, err
 	}
+	if journal != nil {
+		payload, marshalErr := json.Marshal(map[string]any{
+			"session_id":   request.SessionID,
+			"launch_nonce": launchNonce,
+			"runner_path":  profile.Runner.Path,
+			"runtime_dir": filepath.Join(
+				request.StateDir,
+				"runtime",
+			),
+			"monitor_status_path":  layout.StatusPath,
+			"cid":                  lease.CID,
+			"volume_id":            volumeID,
+			"holder_nonce":         lease.LeaseID,
+			"generation":           generation,
+			"record_header_digest": request.GoalResource.HeaderDigest,
+			"generation_archive_host_path": filepath.Join(
+				request.StateDir,
+				"runtime",
+				"generations",
+				fmt.Sprintf("generation-%020d", generation),
+				"host",
+			),
+		})
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		if err := journal.Reserve("vm_launch", payload); err != nil {
+			return nil, fmt.Errorf("reserve VM launch before process start: %w", err)
+		}
+	}
 	monitorID, err := newProviderSecret()
 	if err != nil {
 		return nil, err
@@ -290,11 +406,12 @@ func (p *Provider) Start(
 		GuestControlPort:        profile.Guest.ControlPort,
 		GuestSupervisorPort:     profile.Guest.SupervisorPort,
 		GuestManifestSHA256:     manifestDigest,
-		ExpectedGuestGeneration: 1,
+		ExpectedGuestGeneration: generation,
 		LaunchNonce:             launchNonce,
 		CIDLeaseRoot:            p.options.CIDLeaseRoot,
 		CIDLease:                lease,
 		CreatedAt:               time.Now().UTC(),
+		GoalResource:            request.GoalResource,
 	}
 	if profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3 {
 		hostRuntime, runtimeErr := guestcontrol.CaptureHostSubagentRuntimeForStateDir(
@@ -323,30 +440,54 @@ func (p *Provider) Start(
 	if err := WriteHostMonitorRequest(request.StateDir, launchRequest); err != nil {
 		return nil, err
 	}
-	monitor, err := launchDetachedHostMonitor(p.options.MonitorExecutable, request.StateDir)
-	if err != nil {
-		return nil, err
-	}
-	stopOnFailure := true
+	var monitor HostProcessIdentity
+	var instance runtimeprovider.Instance
+	stopOnFailure := false
 	defer func() {
 		if stopOnFailure {
 			_ = stopExactHostMonitor(context.Background(), request.StateDir, monitor)
 		}
 	}()
-	status, err := waitForHostMonitorReady(
-		ctx,
-		request.StateDir,
-		monitor,
-		profile.ReadinessTimeout(),
-	)
-	if err != nil {
-		return nil, err
+	startVM := func() error {
+		if request.GoalResource != nil {
+			monitor, err = launchDetachedHostMonitor(
+				p.options.MonitorExecutable,
+				request.StateDir,
+				hostMonitorGoalLaunch{
+					SessionID: request.SessionID, LaunchNonce: launchNonce, Journal: journal,
+				},
+			)
+		} else {
+			monitor, err = launchDetachedHostMonitor(p.options.MonitorExecutable, request.StateDir)
+		}
+		if err != nil {
+			return err
+		}
+		stopOnFailure = true
+		status, waitErr := waitForHostMonitorReady(
+			ctx,
+			request.StateDir,
+			monitor,
+			profile.ReadinessTimeout(),
+		)
+		if waitErr != nil {
+			return waitErr
+		}
+		instance, err = p.instanceFromStatus(
+			request.StateDir,
+			profile,
+			profileFileDigest,
+			status,
+		)
+		if err != nil {
+			return err
+		}
+		if _, err := instance.ControlPlane(ctx); err != nil {
+			return err
+		}
+		return nil
 	}
-	instance, err := p.instanceFromStatus(request.StateDir, profile, profileFileDigest, status)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := instance.ControlPlane(ctx); err != nil {
+	if err := startVM(); err != nil {
 		return nil, err
 	}
 	keepLease = true
@@ -366,7 +507,12 @@ func (p *Provider) Open(
 	if err != nil {
 		return nil, err
 	}
-	instance, err := p.instanceFromStatus(manifest.StateDir, profile, profileFileDigest, status)
+	instance, err := p.instanceFromStatus(
+		manifest.StateDir,
+		profile,
+		profileFileDigest,
+		status,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -385,6 +531,55 @@ func (p *Provider) Recover(
 	if profileErr != nil {
 		// An unreadable profile is not proof that previous ownership vanished.
 		return nil, &runtimeprovider.RecoveryRefusedError{Cause: profileErr}
+	}
+	var goalJournal *goalresource.Journal
+	ownsJournal := false
+	if manifest.GoalResource != nil {
+		if manifest.GoalResourceJournal != nil {
+			var ok bool
+			goalJournal, ok = manifest.GoalResourceJournal.(*goalresource.Journal)
+			if !ok {
+				return nil, &runtimeprovider.RecoveryRefusedError{
+					Cause: fmt.Errorf(
+						"runtime manifest Goal journal handle has an unsupported implementation",
+					),
+				}
+			}
+		} else {
+			goalJournal, profileErr = goalresource.Open(goalresource.Reference{
+				ManifestPath: manifest.GoalResource.ManifestPath,
+				LauncherPath: manifest.GoalResource.LauncherPath,
+				RecordPath:   manifest.GoalResource.RecordPath,
+				HeaderDigest: manifest.GoalResource.HeaderDigest,
+			}, manifest.SessionID)
+			if profileErr != nil {
+				return nil, &runtimeprovider.RecoveryRefusedError{Cause: profileErr}
+			}
+			ownsJournal = true
+		}
+		if ownsJournal {
+			defer goalJournal.Close()
+		}
+		ref := goalJournal.Reference()
+		if ref.HeaderDigest != manifest.GoalResource.HeaderDigest ||
+			ref.ManifestPath != manifest.GoalResource.ManifestPath ||
+			ref.LauncherPath != manifest.GoalResource.LauncherPath ||
+			ref.RecordPath != manifest.GoalResource.RecordPath {
+			return nil, &runtimeprovider.RecoveryRefusedError{
+				Cause: fmt.Errorf("runtime manifest Goal journal handle/reference mismatch"),
+			}
+		}
+		if filepath.Join(
+			goalJournal.Record().Roots.AgentSessions,
+			manifest.SessionID,
+		) != manifest.StateDir {
+			return nil, &runtimeprovider.RecoveryRefusedError{
+				Cause: fmt.Errorf("Goal Resume journal session root mismatch"),
+			}
+		}
+	}
+	if goalJournal != nil {
+		manifest.GoalResourceJournal = goalJournal
 	}
 	if profile.Schema == ProfileSchemaV2 || profile.Schema == ProfileSchemaV3 {
 		defer func() {
@@ -422,6 +617,7 @@ func (p *Provider) Recover(
 			manifest.SessionID,
 			manifest.StateDir,
 			manifest.Profile,
+			goalJournal,
 		)
 		if recoverErr != nil {
 			return nil, recoverErr

@@ -16,19 +16,21 @@ const manifestFileName = "runtime-provider.json"
 var ErrManifestInvalid = errors.New("invalid runtime-provider manifest")
 
 type Manifest struct {
-	SchemaVersion   int       `json:"schema_version"`
-	ContractVersion int       `json:"contract_version"`
-	Provider        string    `json:"provider"`
-	Profile         string    `json:"profile"`
-	SessionID       string    `json:"session_id"`
-	StateDir        string    `json:"state_dir"`
-	State           State     `json:"state"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	Identity        Identity  `json:"identity,omitempty"`
-	Endpoint        Endpoint  `json:"endpoint,omitempty"`
-	LastError       string    `json:"last_error,omitempty"`
-	CleanupComplete bool      `json:"cleanup_complete,omitempty"`
+	SchemaVersion       int                       `json:"schema_version"`
+	ContractVersion     int                       `json:"contract_version"`
+	Provider            string                    `json:"provider"`
+	Profile             string                    `json:"profile"`
+	SessionID           string                    `json:"session_id"`
+	StateDir            string                    `json:"state_dir"`
+	State               State                     `json:"state"`
+	CreatedAt           time.Time                 `json:"created_at"`
+	UpdatedAt           time.Time                 `json:"updated_at"`
+	Identity            Identity                  `json:"identity,omitempty"`
+	Endpoint            Endpoint                  `json:"endpoint,omitempty"`
+	GoalResource        *GoalResourceReference    `json:"goal_resource,omitempty"`
+	GoalResourceJournal GoalResourceJournalHandle `json:"-"`
+	LastError           string                    `json:"last_error,omitempty"`
+	CleanupComplete     bool                      `json:"cleanup_complete,omitempty"`
 	// CleanupPending distinguishes provider cleanup debt from an ordinary
 	// recoverable runtime failure in schema-v1 manifests.
 	CleanupPending     bool `json:"cleanup_pending,omitempty"`
@@ -51,6 +53,7 @@ func NewManifest(request Request, now time.Time) Manifest {
 		Profile:            request.Profile,
 		SessionID:          request.SessionID,
 		StateDir:           request.StateDir,
+		GoalResource:       request.GoalResource,
 		State:              StateProvisioning,
 		CreatedAt:          now,
 		UpdatedAt:          now,
@@ -82,6 +85,11 @@ func (m Manifest) Validate() error {
 			"%w: state directory is not bound to the exact session",
 			ErrManifestInvalid,
 		)
+	}
+	if m.GoalResource != nil {
+		if err := m.GoalResource.Validate(); err != nil {
+			return fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+		}
 	}
 	if m.CreatedAt.IsZero() || m.UpdatedAt.IsZero() || m.UpdatedAt.Before(m.CreatedAt) {
 		return fmt.Errorf("%w: timestamps are invalid", ErrManifestInvalid)

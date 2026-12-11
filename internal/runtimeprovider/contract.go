@@ -5,6 +5,7 @@ package runtimeprovider
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -46,6 +47,41 @@ const (
 // Request contains only validated logical inputs. Provider constructors carry
 // operator-owned executable/profile configuration; callers cannot pass raw
 // hypervisor arguments, shares, devices, or arbitrary host paths here.
+type GoalResourceReference struct {
+	ManifestPath string `json:"manifest_path"`
+	LauncherPath string `json:"launcher_path"`
+	RecordPath   string `json:"record_path"`
+	HeaderDigest string `json:"header_digest"`
+}
+
+type GoalResourceJournalHandle interface{ Close() error }
+
+type RecoveryContext struct {
+	GoalResource *GoalResourceReference
+	GoalJournal  GoalResourceJournalHandle
+}
+
+func (r GoalResourceReference) Validate() error {
+	decoded, digestErr := hex.DecodeString(r.HeaderDigest)
+	if !filepath.IsAbs(r.ManifestPath) || filepath.Clean(r.ManifestPath) != r.ManifestPath ||
+		!filepath.IsAbs(r.LauncherPath) || filepath.Clean(r.LauncherPath) != r.LauncherPath ||
+		!filepath.IsAbs(r.RecordPath) || filepath.Clean(r.RecordPath) != r.RecordPath ||
+		filepath.Dir(
+			r.ManifestPath,
+		) != filepath.Dir(
+			r.LauncherPath,
+		) || filepath.Dir(r.LauncherPath) != filepath.Dir(r.RecordPath) ||
+		filepath.Base(
+			r.ManifestPath,
+		) != "pi-auto-goal-manifest.json" || filepath.Base(r.LauncherPath) != "manifest.json" ||
+		filepath.Base(
+			r.RecordPath,
+		) != "pi-auto-goal-resources.json" || len(decoded) != 32 || digestErr != nil || strings.ToLower(r.HeaderDigest) != r.HeaderDigest {
+		return fmt.Errorf("Goal resource reference is invalid")
+	}
+	return nil
+}
+
 type Request struct {
 	SessionID          string                     `json:"session_id"`
 	Provider           string                     `json:"provider"`
@@ -54,6 +90,9 @@ type Request struct {
 	Session            types.CreateSessionRequest `json:"session"`
 	InputArtifact      *artifact.Descriptor       `json:"input_artifact,omitempty"`
 	ExpectedGeneration uint64                     `json:"expected_generation,omitempty"`
+	GoalResource       *GoalResourceReference     `json:"goal_resource,omitempty"`
+	GoalJournal        GoalResourceJournalHandle  `json:"-"`
+	WorkspaceVolumeID  string                     `json:"workspace_volume_id,omitempty"`
 }
 
 func (r Request) Validate() error {
@@ -75,6 +114,13 @@ func (r Request) Validate() error {
 	}
 	if r.Session.ID != r.SessionID {
 		return fmt.Errorf("runtime request session identities differ")
+	}
+	if r.GoalResource != nil {
+		if err := r.GoalResource.Validate(); err != nil {
+			return fmt.Errorf("runtime request: %w", err)
+		}
+	} else if r.WorkspaceVolumeID != "" {
+		return fmt.Errorf("workspace volume identity requires an authenticated Goal context")
 	}
 	if strings.TrimSpace(r.Session.Workspace) == "" || !filepath.IsAbs(r.Session.Workspace) {
 		return fmt.Errorf("runtime request workspace must be absolute")

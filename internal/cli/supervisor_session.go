@@ -21,6 +21,7 @@ import (
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/detached"
 	"github.com/agentsh/agentsh/internal/detachedreport"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
 	"github.com/agentsh/agentsh/internal/nethelper"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
@@ -618,6 +619,7 @@ func newSessionStartCmd() *cobra.Command {
 	var sessionID string
 	var runtimeProfile string
 	var runtimeInputBundle string
+	var goalResourceRecord string
 	var controlTokenFile string
 	cmd := &cobra.Command{
 		Use:   "start",
@@ -670,6 +672,7 @@ broker features remain out of scope.`,
 				envInherit,
 				runtimeProfile,
 				runtimeInputBundle,
+				goalResourceRecord,
 			)
 			if err != nil {
 				return err
@@ -724,6 +727,8 @@ broker features remain out of scope.`,
 	cmd.Flags().
 		StringVar(&runtimeInputBundle, "runtime-input-bundle", "",
 			"Trusted Git input bundle for an isolated external runtime")
+	cmd.Flags().StringVar(&goalResourceRecord, "goal-resource-record", "",
+		"Authenticated pi-auto Goal resource record locator")
 	cmd.Flags().
 		StringVar(&controlTokenFile, "control-token-file", "",
 			"Create a private detached-control credential file for a trusted wrapper")
@@ -857,6 +862,7 @@ func startDetachedSupervisorSessionWithInput(
 	workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
 	envInherit []string,
 	runtimeProfile, inputBundle string,
+	goalResourceRecord ...string,
 ) (*detachedSessionStartResult, error) {
 	return startDetachedSupervisorSessionAtGeneration(
 		ctx,
@@ -870,6 +876,7 @@ func startDetachedSupervisorSessionWithInput(
 		runtimeProfile,
 		inputBundle,
 		1,
+		goalResourceRecord...,
 	)
 }
 
@@ -881,16 +888,20 @@ func startDetachedSupervisorSessionAtGeneration(
 	envInherit []string,
 	runtimeProfile, inputBundle string,
 	expectedGeneration uint64,
+	goalResourceRecord ...string,
 ) (*detachedSessionStartResult, error) {
 	if expectedGeneration == 0 {
 		return nil, fmt.Errorf("detached supervisor expected generation must be positive")
 	}
 	request, configPath, cfg, err := prepareDetachedRuntimeRequest(
 		requestedSessionID, workspaces, workspaceMode, policyName,
-		runtimeHomeMode, envBaseMode, envInherit, runtimeProfile,
+		runtimeHomeMode, envBaseMode, envInherit, runtimeProfile, goalResourceRecord...,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if request.GoalJournal != nil {
+		defer request.GoalJournal.Close()
 	}
 	request.ExpectedGeneration = expectedGeneration
 	_, selected, err := cfg.Sessions.Runtime.ResolveProfile(runtimeProfile)
@@ -908,6 +919,44 @@ func startDetachedSupervisorSessionAtGeneration(
 				return nil, fmt.Errorf("legacy external runtime does not accept a Git input bundle")
 			}
 		case externalrunner.ProfileSchemaV2, externalrunner.ProfileSchemaV3:
+			if request.GoalResource != nil {
+				journal, ok := request.GoalJournal.(*goalresource.Journal)
+				if !ok || journal == nil {
+					return nil, fmt.Errorf(
+						"Goal volume allocation requires the authenticated session journal lock",
+					)
+				}
+				volumeID, idErr := uuid.NewRandom()
+				if idErr != nil {
+					return nil, fmt.Errorf("generate Goal workspace volume identity: %w", idErr)
+				}
+				request.WorkspaceVolumeID = volumeID.String()
+				payload, marshalErr := json.Marshal(goalresource.Resource{
+					SessionID: request.SessionID,
+					VolumeID:  request.WorkspaceVolumeID,
+					VolumePath: filepath.Join(
+						request.StateDir,
+						"runtime",
+						"volumes",
+						"workspace",
+					),
+					ArtifactPath: filepath.Join(
+						request.StateDir,
+						"runtime",
+						"artifacts",
+					),
+					Generation: expectedGeneration,
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				if err := journal.Reserve("volume", payload); err != nil {
+					return nil, fmt.Errorf(
+						"reserve workspace volume before input artifact allocation: %w",
+						err,
+					)
+				}
+			}
 			descriptor, ingestErr := ingestRuntimeInputBundle(
 				ctx,
 				request.StateDir,
@@ -1049,6 +1098,9 @@ func startNativeDetachedSupervisorSession(
 		ServiceEnvFile: serviceEnvFile,
 		ServiceLogFile: logPath,
 	})
+	if err := validateGoalSessionLaunchIdentity(request, stateDir, launch.SystemdUnit); err != nil {
+		return nil, err
+	}
 	if launch.UsesSystemd {
 		serviceEnv = withoutEnvAssignments(serviceEnv, detached.EnvSupervisorLaunchMode)
 		serviceEnv = append(serviceEnv, detached.EnvSupervisorLaunchMode+"=systemd-user-delegated")
@@ -1205,6 +1257,73 @@ func startNativeDetachedSupervisorSession(
 		Session:            sess,
 		StateDir:           stateDir,
 	}, nil
+}
+
+func validateGoalSessionLaunchIdentity(
+	request runtimeprovider.Request,
+	stateDir, systemdUnit string,
+) error {
+	if request.GoalResource == nil {
+		return nil
+	}
+	journal, ok := request.GoalJournal.(*goalresource.Journal)
+	if !ok || journal == nil {
+		return fmt.Errorf("Goal session launch requires the authenticated session journal")
+	}
+	socketPath := filepath.Join(stateDir, "supervisor.sock")
+	providerKind := "local"
+	if request.Provider == externalrunner.ProviderName {
+		providerKind = "external"
+		layout, err := externalrunner.HostMonitorPaths(stateDir)
+		if err != nil {
+			return err
+		}
+		socketPath = layout.RelayPath
+	}
+	record := journal.Record()
+	if err := goalresource.RequireSessionReservation(
+		record,
+		request.SessionID,
+		stateDir,
+		providerKind,
+		socketPath,
+	); err != nil {
+		return err
+	}
+	var reservedUnit string
+	for _, entry := range record.Resources {
+		if entry.Kind != "session" {
+			continue
+		}
+		var resource struct {
+			SessionID    string `json:"session_id"`
+			ProviderKind string `json:"provider_kind"`
+			UnitName     string `json:"unit_name"`
+		}
+		if err := json.Unmarshal(entry.Resource, &resource); err != nil {
+			return fmt.Errorf("decode exact Goal session unit reservation: %w", err)
+		}
+		if resource.SessionID != request.SessionID {
+			continue
+		}
+		if reservedUnit != "" {
+			return fmt.Errorf("Goal session unit reservation is ambiguous")
+		}
+		if resource.ProviderKind != providerKind {
+			return fmt.Errorf("Goal session provider kind differs from the selected runtime")
+		}
+		reservedUnit = resource.UnitName
+	}
+	if providerKind == "local" &&
+		(reservedUnit == "" || systemdUnit == "" || reservedUnit != systemdUnit) {
+		return fmt.Errorf(
+			"local Goal session reservation differs from the exact selected user-systemd launch unit",
+		)
+	}
+	if providerKind == "external" && reservedUnit != "" {
+		return fmt.Errorf("external Goal session must not claim a session unit source")
+	}
+	return nil
 }
 
 func waitForSupervisor(ctx context.Context, sockPath string, c *client.Client) error {
@@ -1376,12 +1495,13 @@ func validateDetachedRuntimeHandshake(
 
 func newSessionRecoverCmd() *cobra.Command {
 	var outputJSON bool
+	var goalResourceRecord string
 	cmd := &cobra.Command{
 		Use:   "recover SESSION_ID",
 		Short: "Recover the exact detached supervisor and retained session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			status, err := recoverDetachedSession(cmd.Context(), args[0])
+			status, err := recoverDetachedSession(cmd.Context(), args[0], goalResourceRecord)
 			if err != nil {
 				return err
 			}
@@ -1399,6 +1519,8 @@ func newSessionRecoverCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&outputJSON, "json", false, "Output lifecycle status as JSON")
+	cmd.Flags().
+		StringVar(&goalResourceRecord, "goal-resource-record", "", "Authenticated pi-auto Goal Resume resource record")
 	return cmd
 }
 

@@ -39,6 +39,9 @@ func NewRoot(version string) *cobra.Command {
 	cmd.AddCommand(newServerCmd())
 	cmd.AddCommand(newGuestControlCmd(version))
 	cmd.AddCommand(newRuntimeMonitorCmd())
+	runtimeCmd := &cobra.Command{Use: "runtime", Short: "Manage runtime resources"}
+	runtimeCmd.AddCommand(newRuntimeGoalResourceCmd())
+	cmd.AddCommand(runtimeCmd)
 	cmd.AddCommand(newRuntimeWorkspaceCmd())
 	cmd.AddCommand(newSessionCmd())
 	cmd.AddCommand(newSupervisorCmd())

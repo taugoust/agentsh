@@ -203,6 +203,7 @@ func (c Controller) Recover(
 	provider Provider,
 	stateDir string,
 	manifest Manifest,
+	recovery ...RecoveryContext,
 ) (Instance, error) {
 	if err := validateManifestStateDir(stateDir, manifest); err != nil {
 		return nil, err
@@ -257,6 +258,30 @@ func (c Controller) Recover(
 				"runtime session %s has unbound incomplete cleanup and cannot be recovered",
 				current.SessionID,
 			)
+		}
+		if len(recovery) > 0 && recovery[0].GoalJournal != nil && recovery[0].GoalResource == nil {
+			return fmt.Errorf("Goal Resume journal handle requires its exact resource reference")
+		}
+		if len(recovery) > 0 && recovery[0].GoalResource != nil {
+			if current.GoalResource == nil {
+				return fmt.Errorf("Goal Resume requires an existing authenticated resource context")
+			}
+			if err := recovery[0].GoalResource.Validate(); err != nil {
+				return err
+			}
+			current.GoalResource = recovery[0].GoalResource
+			if err := WriteManifest(stateDir, current); err != nil {
+				return fmt.Errorf("persist Goal Resume resource context before recovery: %w", err)
+			}
+			current, readErr = ReadManifest(stateDir)
+			if readErr != nil {
+				return readErr
+			}
+			manifest = current
+		}
+		if len(recovery) > 0 && recovery[0].GoalJournal != nil {
+			current.GoalResourceJournal = recovery[0].GoalJournal
+			manifest = current
 		}
 		return nil
 	}); err != nil {
@@ -815,6 +840,7 @@ func sameManifestLineage(current, supplied Manifest) bool {
 		current.Profile == supplied.Profile &&
 		current.SessionID == supplied.SessionID &&
 		current.StateDir == supplied.StateDir &&
+		sameGoalResourceReference(current.GoalResource, supplied.GoalResource) &&
 		current.CreatedAt.Equal(supplied.CreatedAt)
 }
 
@@ -839,7 +865,15 @@ func sameManifestRevision(current, supplied Manifest) bool {
 		current.Endpoint == supplied.Endpoint && current.LastError == supplied.LastError &&
 		current.CleanupComplete == supplied.CleanupComplete &&
 		current.CleanupPending == supplied.CleanupPending &&
-		current.CleanupIntentKnown == supplied.CleanupIntentKnown
+		current.CleanupIntentKnown == supplied.CleanupIntentKnown &&
+		sameGoalResourceReference(current.GoalResource, supplied.GoalResource)
+}
+
+func sameGoalResourceReference(a, b *GoalResourceReference) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func validateProviderSelection(provider Provider, expected string) error {

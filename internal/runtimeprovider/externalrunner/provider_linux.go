@@ -4,18 +4,34 @@ package externalrunner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 )
 
-func launchDetachedHostMonitor(executable, stateDir string) (HostProcessIdentity, error) {
+type hostMonitorGoalLaunch struct {
+	SessionID   string
+	LaunchNonce string
+	Journal     *goalresource.Journal
+}
+
+func launchDetachedHostMonitor(
+	executable, stateDir string,
+	goal ...hostMonitorGoalLaunch,
+) (HostProcessIdentity, error) {
+	if len(goal) > 0 &&
+		(goal[0].Journal == nil || goal[0].Journal.Record().SessionID != goal[0].SessionID) {
+		return HostProcessIdentity{}, fmt.Errorf("host monitor Goal journal context is invalid")
+	}
 	layout, err := HostMonitorPaths(stateDir)
 	if err != nil {
 		return HostProcessIdentity{}, err
@@ -28,7 +44,29 @@ func launchDetachedHostMonitor(executable, stateDir string) (HostProcessIdentity
 	if err != nil {
 		return HostProcessIdentity{}, err
 	}
-	cmd := exec.Command(executable, "runtime-monitor", "--state-dir", stateDir)
+	args := []string{"runtime-monitor", "--state-dir", stateDir}
+	var gateReader, gateWriter *os.File
+	if len(goal) > 0 {
+		var gateErr error
+		gateReader, gateWriter, gateErr = os.Pipe()
+		if gateErr != nil {
+			_ = log.Close()
+			return HostProcessIdentity{}, gateErr
+		}
+		if goal[0].Journal.InheritedLockFile() == nil {
+			_ = gateReader.Close()
+			_ = gateWriter.Close()
+			_ = log.Close()
+			return HostProcessIdentity{}, fmt.Errorf(
+				"host monitor Goal journal lock is unavailable",
+			)
+		}
+		args = append(args, "--startup-gate-fd", "3", "--goal-resource-lock-fd", "4")
+	}
+	cmd := exec.Command(executable, args...)
+	if gateReader != nil {
+		cmd.ExtraFiles = []*os.File{gateReader, goal[0].Journal.InheritedLockFile()}
+	}
 	cmd.Env = []string{"HOME=" + layout.HostDir}
 	cmd.Dir = layout.HostDir
 	cmd.Stdin = nil
@@ -36,14 +74,26 @@ func launchDetachedHostMonitor(executable, stateDir string) (HostProcessIdentity
 	cmd.Stderr = log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
+		if gateReader != nil {
+			_ = gateReader.Close()
+		}
+		if gateWriter != nil {
+			_ = gateWriter.Close()
+		}
 		_ = log.Close()
 		return HostProcessIdentity{}, err
+	}
+	if gateReader != nil {
+		_ = gateReader.Close()
 	}
 	_ = log.Close()
 	start, boot, err := detached.CurrentProcessIdentity(cmd.Process.Pid)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if gateWriter != nil {
+			_ = gateWriter.Close()
+		}
 		return HostProcessIdentity{}, err
 	}
 	identity := HostProcessIdentity{
@@ -52,9 +102,57 @@ func launchDetachedHostMonitor(executable, stateDir string) (HostProcessIdentity
 		StartIdentity: start,
 		BootID:        boot,
 	}
+	if len(goal) > 0 {
+		journal := goal[0].Journal
+		starttime, parseErr := strconv.ParseUint(start, 10, 64)
+		payload, marshalErr := json.Marshal(map[string]any{
+			"pid":          identity.PID,
+			"starttime":    starttime,
+			"host_boot_id": boot,
+			"exe_path":     executable,
+			"session_id":   goal[0].SessionID,
+			"launch_nonce": goal[0].LaunchNonce,
+			"process_role": "host-monitor",
+			"process_uid":  os.Getuid(),
+		})
+		reserveErr := error(nil)
+		if parseErr != nil {
+			reserveErr = parseErr
+		} else if marshalErr != nil {
+			reserveErr = marshalErr
+		} else {
+			reserveErr = journal.Reserve("vm_identity", payload)
+		}
+		if reserveErr != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			if gateWriter != nil {
+				_ = gateWriter.Close()
+			}
+			return HostProcessIdentity{}, reserveErr
+		}
+		if err := journal.RetainInheritedLock(); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			if gateWriter != nil {
+				_ = gateWriter.Close()
+			}
+			return HostProcessIdentity{}, err
+		}
+	}
 	if err := cmd.Process.Release(); err != nil {
 		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+		if gateWriter != nil {
+			_ = gateWriter.Close()
+		}
 		return HostProcessIdentity{}, err
+	}
+	if gateWriter != nil {
+		_, writeErr := gateWriter.Write([]byte{1})
+		closeErr := gateWriter.Close()
+		if writeErr != nil || closeErr != nil {
+			return HostProcessIdentity{}, errors.Join(writeErr, closeErr)
+		}
 	}
 	return identity, nil
 }
