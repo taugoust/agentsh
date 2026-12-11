@@ -524,13 +524,8 @@ func cleanupOwnerEphemeralLease(
 	if err := removeEmptyCompositionScratchDirectory(paths.CompositionScratchRoot); err != nil {
 		return err
 	}
-	if err := removeOwnerLeaseMarker(paths); err != nil {
+	if err := finishOwnerLeaseDirectories(paths); err != nil {
 		return err
-	}
-	for _, path := range []string{paths.PinLeaseDir, paths.RuntimeDir} {
-		if err := removeOwnedEmptyDirectory(path); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -723,6 +718,16 @@ func validateOwnerRuntimeDirectory(path string) error {
 		return fmt.Errorf("owner helper runtime directory is not canonical")
 	}
 	return nil
+}
+
+func finishOwnerLeaseDirectories(paths nethelper.EphemeralLeasePaths) error {
+	if err := removeOwnedEmptyDirectory(paths.PinLeaseDir); err != nil {
+		return err
+	}
+	if err := removeOwnerLeaseMarker(paths); err != nil {
+		return err
+	}
+	return removeOwnedEmptyDirectory(paths.RuntimeDir)
 }
 
 func removeOwnerLeaseMarker(paths nethelper.EphemeralLeasePaths) error {

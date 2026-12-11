@@ -131,6 +131,62 @@ func TestOwnerLeaseDirectoryCreationRefusesExistingLease(t *testing.T) {
 	}
 }
 
+func TestOwnerCleanupRetainsMarkerOnPinParentFailureAndRetries(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("protected owner lease directories require root")
+	}
+	base := t.TempDir()
+	paths := nethelper.EphemeralLeasePaths{
+		RuntimeDir:  filepath.Join(base, "runtime"),
+		PinLeaseDir: filepath.Join(base, "pin-lease"),
+	}
+	if err := os.Mkdir(paths.RuntimeDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(paths.PinLeaseDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := ownerMarkerPath(paths)
+	if err := os.WriteFile(marker, []byte("owner evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unknown := filepath.Join(paths.PinLeaseDir, "unknown")
+	if err := os.WriteFile(unknown, []byte("retain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishOwnerLeaseDirectories(paths); err == nil {
+		t.Fatal("cleanup succeeded with unknown pin-parent contents")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("cleanup removed owner evidence before pin parent was clean: %v", err)
+	}
+	if err := os.Remove(unknown); err != nil {
+		t.Fatal(err)
+	}
+	runtimeUnknown := filepath.Join(paths.RuntimeDir, "unexpected")
+	if err := os.WriteFile(runtimeUnknown, []byte("retain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishOwnerLeaseDirectories(paths); err == nil {
+		t.Fatal("cleanup succeeded with unknown runtime contents")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("cleanup removed marker before runtime was known empty: %v", err)
+	}
+	if err := os.Remove(runtimeUnknown); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishOwnerLeaseDirectories(paths); err != nil {
+		t.Fatalf("cleanup retry failed: %v", err)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("owner marker remained after successful retry: %v", err)
+	}
+	if _, err := os.Lstat(paths.RuntimeDir); !os.IsNotExist(err) {
+		t.Fatalf("runtime directory remained after successful retry: %v", err)
+	}
+}
+
 func TestOwnerLeaseMarkerRefusesForeignOwnerWithoutCleanup(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("owner lease marker ownership checks require root")
