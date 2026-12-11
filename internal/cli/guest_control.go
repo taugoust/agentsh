@@ -179,6 +179,7 @@ func newGuestControlRunCmd(version string) *cobra.Command {
 					Workspace:  workspace,
 					VolumeRoot: volumeRoot,
 					Git:        gitCommand,
+					Generation: manifest.ExpectedGeneration,
 				}
 			}
 			defer func() {

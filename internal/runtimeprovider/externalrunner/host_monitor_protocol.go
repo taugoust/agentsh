@@ -130,33 +130,34 @@ func (b HostEgressApprovalBinding) Validate() error {
 }
 
 type HostMonitorRequest struct {
-	SchemaVersion           int                               `json:"schema_version"`
-	MonitorID               string                            `json:"monitor_id"`
-	SessionID               string                            `json:"session_id"`
-	StateDir                string                            `json:"state_dir"`
-	SourceWorkspace         string                            `json:"source_workspace"`
-	VolumeID                string                            `json:"volume_id,omitempty"`
-	ProfileFile             string                            `json:"profile_file"`
-	ProfileFileSHA256       string                            `json:"profile_file_sha256"`
-	ProfileName             string                            `json:"profile_name"`
-	ProfileDigest           string                            `json:"profile_digest"`
-	ProfileSchema           string                            `json:"profile_schema,omitempty"`
-	WorkspaceVolume         *WorkspaceVolumeSpec              `json:"workspace_volume,omitempty"`
-	HostEgress              *HostEgressSpec                   `json:"host_egress,omitempty"`
-	EgressPort              uint32                            `json:"egress_port,omitempty"`
-	HostEgressApproval      *HostEgressApprovalBinding        `json:"host_egress_approval,omitempty"`
-	HostSubagents           *guestcontrol.HostSubagentRuntime `json:"host_subagents,omitempty"`
-	InputArtifact           *artifact.Descriptor              `json:"input_artifact,omitempty"`
-	GuestProfileDigest      string                            `json:"guest_profile_digest"`
-	GuestPolicy             string                            `json:"guest_policy"`
-	GuestControlPort        uint32                            `json:"guest_control_port"`
-	GuestSupervisorPort     uint32                            `json:"guest_supervisor_port"`
-	GuestManifestSHA256     string                            `json:"guest_manifest_sha256"`
-	ExpectedGuestGeneration uint64                            `json:"expected_guest_generation"`
-	LaunchNonce             string                            `json:"launch_nonce"`
-	CIDLeaseRoot            string                            `json:"cid_lease_root"`
-	CIDLease                CIDLease                          `json:"cid_lease"`
-	CreatedAt               time.Time                         `json:"created_at"`
+	SchemaVersion           int                                    `json:"schema_version"`
+	MonitorID               string                                 `json:"monitor_id"`
+	SessionID               string                                 `json:"session_id"`
+	StateDir                string                                 `json:"state_dir"`
+	SourceWorkspace         string                                 `json:"source_workspace"`
+	VolumeID                string                                 `json:"volume_id,omitempty"`
+	ProfileFile             string                                 `json:"profile_file"`
+	ProfileFileSHA256       string                                 `json:"profile_file_sha256"`
+	ProfileName             string                                 `json:"profile_name"`
+	ProfileDigest           string                                 `json:"profile_digest"`
+	ProfileSchema           string                                 `json:"profile_schema,omitempty"`
+	WorkspaceVolume         *WorkspaceVolumeSpec                   `json:"workspace_volume,omitempty"`
+	HostEgress              *HostEgressSpec                        `json:"host_egress,omitempty"`
+	EgressPort              uint32                                 `json:"egress_port,omitempty"`
+	HostEgressApproval      *HostEgressApprovalBinding             `json:"host_egress_approval,omitempty"`
+	HostSubagents           *guestcontrol.HostSubagentRuntime      `json:"host_subagents,omitempty"`
+	InputArtifact           *artifact.Descriptor                   `json:"input_artifact,omitempty"`
+	GuestProfileDigest      string                                 `json:"guest_profile_digest"`
+	GuestPolicy             string                                 `json:"guest_policy"`
+	GuestControlPort        uint32                                 `json:"guest_control_port"`
+	GuestSupervisorPort     uint32                                 `json:"guest_supervisor_port"`
+	GuestManifestSHA256     string                                 `json:"guest_manifest_sha256"`
+	ExpectedGuestGeneration uint64                                 `json:"expected_guest_generation"`
+	LaunchNonce             string                                 `json:"launch_nonce"`
+	CIDLeaseRoot            string                                 `json:"cid_lease_root"`
+	CIDLease                CIDLease                               `json:"cid_lease"`
+	GoalResource            *runtimeprovider.GoalResourceReference `json:"goal_resource,omitempty"`
+	CreatedAt               time.Time                              `json:"created_at"`
 }
 
 func (r HostMonitorRequest) Validate(stateDir string) error {
@@ -166,6 +167,11 @@ func (r HostMonitorRequest) Validate(stateDir string) error {
 		}
 		if err := r.HostSubagents.ValidateForStateDir(stateDir); err != nil {
 			return err
+		}
+	}
+	if r.GoalResource != nil {
+		if err := r.GoalResource.Validate(); err != nil {
+			return fmt.Errorf("host monitor: %w", err)
 		}
 	}
 	if (r.SchemaVersion != HostMonitorSchemaVersionV1 &&
@@ -857,19 +863,29 @@ func ReadHostMonitorStatus(stateDir string) (HostMonitorStatus, error) {
 	if err != nil {
 		return HostMonitorStatus{}, err
 	}
+	request, err := ReadHostMonitorRequest(stateDir)
+	if err != nil {
+		return HostMonitorStatus{}, err
+	}
+	return readBoundHostMonitorStatus(layout.StatusPath, layout, request)
+}
+
+// Archived generations use exactly the same private-file and launch-binding
+// validation as the current monitor, never a weaker recovery-specific parser.
+func readBoundHostMonitorStatus(
+	path string,
+	layout HostMonitorLayout,
+	request HostMonitorRequest,
+) (HostMonitorStatus, error) {
 	var status HostMonitorStatus
-	if err := readStrictPrivateJSON(layout.StatusPath, &status); err != nil {
+	if err := readStrictPrivateJSON(path, &status); err != nil {
 		return HostMonitorStatus{}, fmt.Errorf("read host monitor status: %w", err)
 	}
 	if err := status.Validate(); err != nil {
 		return HostMonitorStatus{}, err
 	}
-	request, err := ReadHostMonitorRequest(stateDir)
-	if err != nil {
-		return HostMonitorStatus{}, err
-	}
 	if status.SchemaVersion != request.SchemaVersion ||
-		status.SessionID != filepath.Base(stateDir) ||
+		status.SessionID != filepath.Base(layout.StateDir) ||
 		status.SessionID != request.SessionID ||
 		status.MonitorID != request.MonitorID ||
 		status.Profile != request.ProfileName ||

@@ -203,6 +203,7 @@ func (c Controller) Recover(
 	provider Provider,
 	stateDir string,
 	manifest Manifest,
+	recovery ...RecoveryContext,
 ) (Instance, error) {
 	if err := validateManifestStateDir(stateDir, manifest); err != nil {
 		return nil, err
@@ -258,6 +259,30 @@ func (c Controller) Recover(
 				current.SessionID,
 			)
 		}
+		if len(recovery) > 0 && recovery[0].GoalJournal != nil && recovery[0].GoalResource == nil {
+			return fmt.Errorf("Goal Resume journal handle requires its exact resource reference")
+		}
+		if len(recovery) > 0 && recovery[0].GoalResource != nil {
+			if current.GoalResource == nil {
+				return fmt.Errorf("Goal Resume requires an existing authenticated resource context")
+			}
+			if err := recovery[0].GoalResource.Validate(); err != nil {
+				return err
+			}
+			current.GoalResource = recovery[0].GoalResource
+			if err := WriteManifest(stateDir, current); err != nil {
+				return fmt.Errorf("persist Goal Resume resource context before recovery: %w", err)
+			}
+			current, readErr = ReadManifest(stateDir)
+			if readErr != nil {
+				return readErr
+			}
+			manifest = current
+		}
+		if len(recovery) > 0 && recovery[0].GoalJournal != nil {
+			current.GoalResourceJournal = recovery[0].GoalJournal
+			manifest = current
+		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -277,7 +302,7 @@ func (c Controller) Recover(
 						status.State == StateFinalizing {
 						return existing, nil
 					}
-				} else if validateReadyStatus(status, manifest.Identity, manifest.Endpoint) == nil {
+				} else if manifest.State != StateRecovering && validateReadyStatus(status, manifest.Identity, manifest.Endpoint) == nil {
 					if err := WithLifecycleLock(stateDir, func() error {
 						latest, readErr := ReadManifest(stateDir)
 						if readErr != nil {
@@ -335,6 +360,15 @@ func (c Controller) Recover(
 	prepared := manifest
 	instance, err := provider.Recover(ctx, manifest)
 	if err != nil {
+		var refused *RecoveryRefusedError
+		if errors.As(err, &refused) {
+			return nil, c.retainRecoveryOwnership(
+				stateDir,
+				prepared,
+				instance,
+				fmt.Errorf("recover runtime provider: %w", err),
+			)
+		}
 		if instance == nil {
 			return nil, c.failWithoutInstance(
 				stateDir,
@@ -806,6 +840,7 @@ func sameManifestLineage(current, supplied Manifest) bool {
 		current.Profile == supplied.Profile &&
 		current.SessionID == supplied.SessionID &&
 		current.StateDir == supplied.StateDir &&
+		sameGoalResourceReference(current.GoalResource, supplied.GoalResource) &&
 		current.CreatedAt.Equal(supplied.CreatedAt)
 }
 
@@ -830,7 +865,15 @@ func sameManifestRevision(current, supplied Manifest) bool {
 		current.Endpoint == supplied.Endpoint && current.LastError == supplied.LastError &&
 		current.CleanupComplete == supplied.CleanupComplete &&
 		current.CleanupPending == supplied.CleanupPending &&
-		current.CleanupIntentKnown == supplied.CleanupIntentKnown
+		current.CleanupIntentKnown == supplied.CleanupIntentKnown &&
+		sameGoalResourceReference(current.GoalResource, supplied.GoalResource)
+}
+
+func sameGoalResourceReference(a, b *GoalResourceReference) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func validateProviderSelection(provider Provider, expected string) error {

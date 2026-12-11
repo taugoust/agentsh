@@ -69,11 +69,19 @@ in
     args = [ "${pkgs.git}/bin/git" ];
     extraInputs = [ pkgs.git ];
   };
+  git-draft-resume-tests = {
+    script = ./git-draft-resume-tests.sh;
+    args = [ "${pkgs.git}/bin/git" ];
+    extraInputs = [ pkgs.git ];
+  };
   policy-shellc-tests.script = ./policy-shellc-tests.sh;
   shadow-review-atomicity-tests.script = ./shadow-review-atomicity-tests.sh;
   detached-control-transport-tests.script = ./detached-control-transport-tests.sh;
   proxy-loopback-tests.script = ./proxy-loopback-tests.sh;
-  runtime-provider-tests.script = ./runtime-provider-tests.sh;
+  runtime-provider-tests = {
+    script = ./runtime-provider-tests.sh;
+    extraInputs = [ pkgs.git ];
+  };
   guest-control-protocol-tests.script = ./guest-control-protocol-tests.sh;
   shared-guest-subagent-tests.script = ./shared-guest-subagent-tests.sh;
   microvm-host-egress-tests.script = ./microvm-host-egress-tests.sh;

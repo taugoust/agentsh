@@ -48,15 +48,25 @@ type workspaceVolumeLayout struct {
 }
 
 type workspaceVolumeDependencies struct {
-	resolveQEMUImg func(string) (string, error)
-	runQEMUImg     func(context.Context, string, string, *os.File, ...string) ([]byte, error)
-	now            func() time.Time
+	resolveQEMUImg  func(string) (string, error)
+	runQEMUImg      func(context.Context, string, string, *os.File, ...string) ([]byte, error)
+	renameNoReplace func(string, string) error
+	now             func() time.Time
 }
 
 var defaultWorkspaceVolumeDependencies = workspaceVolumeDependencies{
 	resolveQEMUImg: runtimebin.Resolve,
 	runQEMUImg:     runWorkspaceVolumeQEMUImg,
-	now:            func() time.Time { return time.Now().UTC() },
+	renameNoReplace: func(oldPath, newPath string) error {
+		return unix.Renameat2(
+			unix.AT_FDCWD,
+			oldPath,
+			unix.AT_FDCWD,
+			newPath,
+			unix.RENAME_NOREPLACE,
+		)
+	},
+	now: func() time.Time { return time.Now().UTC() },
 }
 
 func createWorkspaceVolume(
@@ -861,14 +871,16 @@ func ensureWorkspaceVolumeCreateTransaction(
 			err,
 		)
 	}
-	if err := unix.Renameat2(
-		unix.AT_FDCWD,
-		prepareDir,
-		unix.AT_FDCWD,
-		transactionDir,
-		unix.RENAME_NOREPLACE,
-	); err != nil {
+	if err := deps.renameNoReplace(prepareDir, transactionDir); err != nil {
 		if !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.ENOTEMPTY) {
+			if unsupportedWorkspaceVolumeNoReplaceRename(err) {
+				return "", workspaceVolumeCreateIntent{}, fmt.Errorf(
+					"publish workspace volume create intent in state directory %q: backing filesystem "+
+						"must support atomic RENAME_NOREPLACE; use a supported local filesystem: %w",
+					layout.stateDir,
+					err,
+				)
+			}
 			return "", workspaceVolumeCreateIntent{}, fmt.Errorf(
 				"publish workspace volume create intent: %w",
 				err,
@@ -1157,6 +1169,23 @@ func acquireWorkspaceVolumeLock(
 	layout workspaceVolumeLayout,
 	operation int,
 ) (*workspaceVolumeLock, error) {
+	return acquireWorkspaceVolumeLockMode(ctx, layout, operation, true)
+}
+
+func acquireWorkspaceVolumeLockReadOnly(
+	ctx context.Context,
+	layout workspaceVolumeLayout,
+	operation int,
+) (*workspaceVolumeLock, error) {
+	return acquireWorkspaceVolumeLockMode(ctx, layout, operation, false)
+}
+
+func acquireWorkspaceVolumeLockMode(
+	ctx context.Context,
+	layout workspaceVolumeLayout,
+	operation int,
+	create bool,
+) (*workspaceVolumeLock, error) {
 	parentInfo, err := validatePrivateWorkspaceVolumeDirectory(layout.volumesDir)
 	if err != nil {
 		return nil, err
@@ -1173,11 +1202,11 @@ func acquireWorkspaceVolumeLock(
 			ErrWorkspaceVolumeInvalid,
 		)
 	}
-	fd, err := unix.Open(
-		layout.lockPath,
-		unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW,
-		0o600,
-	)
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if create {
+		flags |= unix.O_CREAT
+	}
+	fd, err := unix.Open(layout.lockPath, flags, 0o600)
 	if err != nil {
 		_ = parent.Close()
 		return nil, fmt.Errorf("open workspace volume lock: %w", err)
@@ -1961,6 +1990,12 @@ func workspaceVolumeEntryExists(entries []os.DirEntry, name string) bool {
 	return false
 }
 
+func unsupportedWorkspaceVolumeNoReplaceRename(err error) bool {
+	return errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.ENOSYS)
+}
+
 func syncWorkspaceVolumeDirectory(path string) error {
 	directory, err := os.Open(path)
 	if err != nil {
@@ -1977,7 +2012,8 @@ func cleanupUnpublishedWorkspaceVolume(root string) {
 }
 
 func validateWorkspaceVolumeDependencies(deps workspaceVolumeDependencies) error {
-	if deps.resolveQEMUImg == nil || deps.runQEMUImg == nil || deps.now == nil {
+	if deps.resolveQEMUImg == nil || deps.runQEMUImg == nil ||
+		deps.renameNoReplace == nil || deps.now == nil {
 		return fmt.Errorf(
 			"%w: workspace volume dependencies are incomplete",
 			ErrWorkspaceVolumeInvalid,

@@ -149,6 +149,7 @@ func startHostEgressBroker(
 	expectedCID, egressPort uint32,
 	egressToken string,
 	approvalBinding *HostEgressApprovalBinding,
+	controlSocketPath string,
 ) (hostEgressBroker, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -183,7 +184,12 @@ func startHostEgressBroker(
 	}
 	var control *hostEgressApprovalControl
 	if approvalBinding == nil {
-		control, err = startHostEgressApprovalControl(layout, sessionID, approvalManager)
+		control, err = startHostEgressApprovalControl(
+			layout,
+			sessionID,
+			approvalManager,
+			controlSocketPath,
+		)
 		if err != nil {
 			return nil, errors.Join(err, audit.Close())
 		}

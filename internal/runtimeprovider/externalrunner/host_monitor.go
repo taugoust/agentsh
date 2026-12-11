@@ -1,19 +1,26 @@
 package externalrunner
 
 import (
+	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/artifact"
+	"github.com/agentsh/agentsh/internal/runtimeprovider/gitdraft"
+	"golang.org/x/sys/unix"
 )
 
 const hostMonitorRunnerLogLimit = 8 << 20
@@ -61,6 +68,7 @@ type hostMonitorDeps struct {
 		uint32,
 		string,
 		*HostEgressApprovalBinding,
+		string,
 	) (hostEgressBroker, error)
 	startRunner func(
 		Profile,
@@ -77,11 +85,85 @@ type hostMonitorDeps struct {
 // RunHostMonitor owns one fixed external runner, any v2-or-later workspace
 // volume, and any v3 host egress broker until exact terminal teardown. Its only
 // caller-controlled input is a protected session state directory.
+func reserveHostMonitorRelayPath(journal *goalresource.Journal, sessionID, path string) error {
+	if journal == nil {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]any{"session_id": sessionID, "socket_path": path})
+	if err != nil {
+		return err
+	}
+	return journal.Reserve("relay", payload)
+}
+
+func prepareRelayAfterReservation(path string, reserve func() error) error {
+	if reserve != nil {
+		if err := reserve(); err != nil {
+			return err
+		}
+	}
+	return prepareHostMonitorRelayPath(path)
+}
+
+func allocateRelayWithReservation(path string, reserve, effect func() error) error {
+	if err := prepareRelayAfterReservation(path, reserve); err != nil {
+		return err
+	}
+	if effect == nil {
+		return fmt.Errorf("relay effect is unavailable")
+	}
+	return effect()
+}
+
 func RunHostMonitor(ctx context.Context, stateDir string) error {
 	return runHostMonitor(ctx, stateDir, productionHostMonitorDeps())
 }
 
-func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) (returnErr error) {
+func RunHostMonitorWithStartupGate(ctx context.Context, stateDir string, gateFD, lockFD int) error {
+	if gateFD < 3 || lockFD < 3 {
+		return fmt.Errorf("host monitor startup descriptors are invalid")
+	}
+	gate := os.NewFile(uintptr(gateFD), "host-monitor-startup-gate")
+	if gate == nil {
+		return fmt.Errorf("host monitor startup gate is unavailable")
+	}
+	defer gate.Close()
+	var token [1]byte
+	if _, err := io.ReadFull(gate, token[:]); err != nil || token[0] != 1 {
+		return fmt.Errorf("host monitor startup gate was not durably released")
+	}
+	request, err := ReadHostMonitorRequest(stateDir)
+	if err != nil {
+		_ = unix.Close(lockFD)
+		return err
+	}
+	if request.GoalResource == nil {
+		_ = unix.Close(lockFD)
+		return fmt.Errorf("startup-gated monitor has no authenticated Goal resource reference")
+	}
+	lockFile := os.NewFile(uintptr(lockFD), "goal-resource-owner.lock")
+	if lockFile == nil {
+		_ = unix.Close(lockFD)
+		return fmt.Errorf("inherited Goal resource lock is unavailable")
+	}
+	journal, err := goalresource.OpenWithInheritedLock(goalresource.Reference{
+		ManifestPath: request.GoalResource.ManifestPath,
+		LauncherPath: request.GoalResource.LauncherPath,
+		RecordPath:   request.GoalResource.RecordPath,
+		HeaderDigest: request.GoalResource.HeaderDigest,
+	}, request.SessionID, lockFile)
+	if err != nil {
+		return err
+	}
+	return runHostMonitor(ctx, stateDir, productionHostMonitorDeps(), journal)
+}
+
+func runHostMonitor(
+	ctx context.Context,
+	stateDir string,
+	deps hostMonitorDeps,
+	inheritedJournal ...*goalresource.Journal,
+) (returnErr error) {
 	layout, err := validateHostMonitorLayout(stateDir)
 	if err != nil {
 		return err
@@ -141,6 +223,31 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 		profile.VSock.CIDMax,
 	); err != nil {
 		return fmt.Errorf("verify host monitor CID lease: %w", err)
+	}
+	var goalJournal *goalresource.Journal
+	if request.GoalResource != nil {
+		if len(inheritedJournal) > 0 {
+			goalJournal = inheritedJournal[0]
+			if goalJournal == nil || goalJournal.Record().SessionID != request.SessionID ||
+				goalJournal.Record().HeaderDigest != request.GoalResource.HeaderDigest {
+				return fmt.Errorf("inherited host monitor Goal journal does not match request")
+			}
+		} else {
+			goalJournal, err = goalresource.Open(goalresource.Reference{
+				ManifestPath: request.GoalResource.ManifestPath,
+				LauncherPath: request.GoalResource.LauncherPath,
+				RecordPath:   request.GoalResource.RecordPath,
+				HeaderDigest: request.GoalResource.HeaderDigest,
+			}, request.SessionID)
+			if err != nil {
+				return fmt.Errorf("open host monitor Goal resource journal: %w", err)
+			}
+		}
+		defer goalJournal.Close()
+		record := goalJournal.Record()
+		if filepath.Join(record.Roots.AgentSessions, request.SessionID) != stateDir {
+			return fmt.Errorf("Goal resource journal session root does not match host monitor")
+		}
 	}
 
 	startIdentity, bootID, err := detached.CurrentProcessIdentity(os.Getpid())
@@ -207,16 +314,29 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 			StateDir: stateDir, SessionID: request.SessionID,
 			Profile: profile, ProfileFileSHA256: profileFileDigest,
 		}
-		var openErr error
-		if deps.createVolume == nil {
-			openErr = fmt.Errorf("host monitor workspace volume dependency is missing")
-		} else {
-			// The immutable schema-v2 request and initial status are durable before
-			// this first lease or volume state can exist.
-			volume, openErr = deps.createVolume(ctx, volumeRequest, request.VolumeID)
+		createVolume := func() error {
+			if deps.createVolume == nil {
+				return fmt.Errorf("host monitor workspace volume dependency is missing")
+			}
+			// The immutable request and initial status are durable before this allocator runs.
+			var createErr error
+			volume, createErr = deps.createVolume(ctx, volumeRequest, request.VolumeID)
+			if createErr != nil {
+				return createErr
+			}
+			return validateCreatedHostMonitorVolume(volume, volumeRequest, request.VolumeID)
 		}
-		if openErr == nil {
-			openErr = validateCreatedHostMonitorVolume(volume, volumeRequest, request.VolumeID)
+		var openErr error
+		if goalJournal != nil {
+			volumeKey := fmt.Sprintf(
+				"%s/%s/%d",
+				request.SessionID,
+				request.VolumeID,
+				request.ExpectedGuestGeneration,
+			)
+			openErr = goalJournal.RunReserved("volume", volumeKey, createVolume)
+		} else {
+			openErr = createVolume()
 		}
 		if openErr != nil {
 			closeErr := closeVolume()
@@ -259,6 +379,7 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 
 	brokerRequired := profile.Schema == ProfileSchemaV3
 	var broker hostEgressBroker
+	var runner hostRunner
 	closeBroker := func() error {
 		if !brokerRequired {
 			return nil
@@ -285,10 +406,34 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 	}
 	if brokerRequired {
 		var brokerErr error
-		if deps.startEgressBroker == nil {
-			brokerErr = fmt.Errorf("host monitor egress broker dependency is missing")
-		} else {
-			broker, brokerErr = deps.startEgressBroker(
+		controlSocketPath := ""
+		if request.HostEgressApproval == nil {
+			controlSocketPath, brokerErr = reserveHostEgressControlSocketPath(
+				layout,
+				func(path string) error {
+					if goalJournal == nil {
+						return nil
+					}
+					payload, marshalErr := json.Marshal(
+						map[string]any{
+							"session_id":   request.SessionID,
+							"launch_nonce": request.LaunchNonce,
+							"socket_path":  path,
+						},
+					)
+					if marshalErr != nil {
+						return marshalErr
+					}
+					return goalJournal.Reserve("egress_socket", payload)
+				},
+			)
+		}
+		startBroker := func() error {
+			if deps.startEgressBroker == nil {
+				return fmt.Errorf("host monitor egress broker dependency is missing")
+			}
+			var startErr error
+			broker, startErr = deps.startEgressBroker(
 				ctx,
 				profile,
 				layout,
@@ -297,10 +442,19 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 				request.EgressPort,
 				manifest.EgressToken,
 				request.HostEgressApproval,
+				controlSocketPath,
 			)
+			if startErr == nil && broker == nil {
+				return fmt.Errorf("host monitor egress broker startup returned no exact handle")
+			}
+			return startErr
 		}
-		if brokerErr == nil && broker == nil {
-			brokerErr = fmt.Errorf("host monitor egress broker startup returned no exact handle")
+		if brokerErr == nil {
+			if goalJournal != nil && request.HostEgressApproval == nil {
+				brokerErr = goalJournal.RunReserved("egress_socket", controlSocketPath, startBroker)
+			} else {
+				brokerErr = startBroker()
+			}
 		}
 		if brokerErr != nil {
 			brokerCloseErr := closeBroker()
@@ -341,9 +495,42 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 		}
 	}
 
-	runner, err := deps.startRunner(profile, layout, manifest.VSockCID, volume, logWriter)
-	if err == nil && runner == nil {
-		err = fmt.Errorf("external runner startup returned no exact runner handle")
+	startRunnerAndRecordIdentity := func() error {
+		var startErr error
+		runner, startErr = deps.startRunner(profile, layout, manifest.VSockCID, volume, logWriter)
+		if startErr == nil && runner == nil {
+			return fmt.Errorf("external runner startup returned no exact runner handle")
+		}
+		if startErr != nil || goalJournal == nil {
+			return startErr
+		}
+		identity := runner.Identity()
+		starttime, parseErr := strconv.ParseUint(identity.StartIdentity, 10, 64)
+		if parseErr != nil || identity.PID <= 0 || identity.BootID == "" {
+			return fmt.Errorf("external runner process identity is not journalable")
+		}
+		payload, marshalErr := json.Marshal(
+			map[string]any{
+				"pid":          identity.PID,
+				"starttime":    starttime,
+				"host_boot_id": identity.BootID,
+				"exe_path":     profile.Runner.Path,
+				"session_id":   request.SessionID,
+				"launch_nonce": request.LaunchNonce,
+				"process_role": "runner",
+				"process_uid":  os.Getuid(),
+			},
+		)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		return goalJournal.Reserve("vm_identity", payload)
+	}
+	if goalJournal != nil {
+		vmLaunchKey := request.SessionID + "/" + request.LaunchNonce
+		err = goalJournal.RunReserved("vm_launch", vmLaunchKey, startRunnerAndRecordIdentity)
+	} else {
+		err = startRunnerAndRecordIdentity()
 	}
 	if err != nil {
 		startupErr := err
@@ -484,10 +671,39 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 		if err == nil {
 			err = validateHostMonitorGuestReadiness(request, profile, manifest, volume, handshake)
 		}
+		if err == nil && goalJournal != nil {
+			payload, marshalErr := json.Marshal(map[string]any{
+				"session_id":    request.SessionID,
+				"guest_boot_id": handshake.GuestBootID,
+				"cid":           request.CIDLease.CID,
+				"volume_id":     request.VolumeID,
+				"launch_nonce":  request.LaunchNonce,
+			})
+			if marshalErr != nil {
+				err = marshalErr
+			} else if reserveErr := goalJournal.Reserve("vm_boot", payload); reserveErr != nil {
+				err = fmt.Errorf("reserve guest boot identity before readiness: %w", reserveErr)
+			}
+		}
+		var worktreeKeys []goalresource.ResourceKey
+		if err == nil && goalJournal != nil {
+			worktreeKeys, err = reserveHostMonitorGuestWorktrees(
+				readinessCtx,
+				stateDir,
+				request,
+				profile,
+				goalJournal,
+			)
+		}
 		if err == nil &&
 			(request.SchemaVersion == HostMonitorSchemaVersionV2 ||
 				request.SchemaVersion == HostMonitorSchemaVersionV3) {
-			err = importHostMonitorGitInput(readinessCtx, stateDir, request, control)
+			importInput := func() error { return importHostMonitorGitInput(readinessCtx, stateDir, request, control) }
+			if goalJournal != nil && len(worktreeKeys) > 0 {
+				err = goalJournal.RunReservedBatch(worktreeKeys, importInput)
+			} else {
+				err = importInput()
+			}
 		}
 		if err == nil {
 			err = hostEgressBrokerHealth(broker)
@@ -526,12 +742,39 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 					"reverify host monitor CID lease before publication: %w",
 					verifyErr,
 				)
-			} else if relayPathErr := prepareHostMonitorRelayPath(
-				layout.RelayPath,
-			); relayPathErr != nil {
-				err = relayPathErr
 			} else {
-				relay, err = deps.newRelay(layout.RelayPath, control)
+				if goalJournal != nil {
+					err = reserveHostMonitorRelayPath(
+						goalJournal,
+						request.SessionID,
+						layout.RelayPath,
+					)
+				}
+				createRelay := func() error {
+					reserve := func() error { return reserveHostMonitorRelayPath(goalJournal, request.SessionID, layout.RelayPath) }
+					if goalJournal == nil {
+						reserve = nil
+					}
+					return allocateRelayWithReservation(layout.RelayPath, reserve, func() error {
+						var createErr error
+						relay, createErr = deps.newRelay(layout.RelayPath, control)
+						return createErr
+					})
+				}
+				if err == nil {
+					if goalJournal == nil {
+						err = createRelay()
+					} else if goalJournal.HasCompletion("relay", layout.RelayPath) {
+						err = goalJournal.RunSessionOwnedRelay(
+							layout.RelayPath,
+							request.SessionID,
+							request.LaunchNonce,
+							createRelay,
+						)
+					} else {
+						err = goalJournal.RunReserved("relay", layout.RelayPath, createRelay)
+					}
+				}
 				if err == nil {
 					if configurable, ok := relay.(interface {
 						ConfigureSubagents(
@@ -556,6 +799,9 @@ func runHostMonitor(ctx context.Context, stateDir string, deps hostMonitorDeps) 
 						Address:   relay.Path(),
 					}
 					status.RelayClosed = false
+					// The monitor inherits the outer session OFD lock. Keep it exclusive
+					// until the owning CLI durably appends the session creator completion
+					// and downgrades that same lock after ControlPlaneSnapshot publication.
 					err = persist(HostMonitorControlReady)
 				}
 			}
@@ -903,6 +1149,87 @@ func validateHostMonitorBindings(
 
 type hostMonitorArtifactImporter interface {
 	ImportArtifact(context.Context, guestcontrol.ArtifactTransfer, io.Reader) error
+}
+
+func reserveHostMonitorGuestWorktrees(
+	ctx context.Context,
+	stateDir string,
+	request HostMonitorRequest,
+	profile Profile,
+	journal *goalresource.Journal,
+) ([]goalresource.ResourceKey, error) {
+	if journal == nil || request.InputArtifact == nil {
+		return nil, nil
+	}
+	store, err := artifact.NewStore(
+		stateDir,
+		request.SessionID,
+		guestcontrol.MaxArtifactTransferBytes,
+	)
+	if err != nil {
+		return nil, err
+	}
+	file, descriptor, err := store.Open(
+		ctx,
+		request.InputArtifact.ArtifactID,
+		artifact.KindGitInputBundle,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"open exact Git input artifact before guest worktree reservation: %w",
+			err,
+		)
+	}
+	defer file.Close()
+	if descriptor != *request.InputArtifact {
+		return nil, fmt.Errorf("Git input artifact changed before worktree reservation")
+	}
+	reader := tar.NewReader(file)
+	header, err := reader.Next()
+	if err != nil || header.Name != "manifest.json" || header.Typeflag != tar.TypeReg ||
+		header.Size < 0 ||
+		header.Size > gitdraft.MaxDraftEnvelopeBytes {
+		return nil, fmt.Errorf("Git input envelope is invalid before worktree reservation")
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, header.Size+1))
+	if err != nil || int64(len(data)) != header.Size {
+		return nil, fmt.Errorf("read bounded Git input envelope before worktree reservation")
+	}
+	envelope, err := gitdraft.DecodeInputEnvelope(strings.NewReader(string(data)))
+	if err != nil {
+		return nil, fmt.Errorf("validate Git input envelope before worktree reservation: %w", err)
+	}
+	keys := make([]goalresource.ResourceKey, 0, len(envelope.Repositories))
+	for _, repository := range envelope.Repositories {
+		guestPath := filepath.Join(profile.Guest.Workspace, repository.Name)
+		payload, err := json.Marshal(
+			map[string]any{
+				"path":            guestPath,
+				"repository":      repository.Repository,
+				"branch":          repository.Branch,
+				"baseline_commit": repository.BaselineCommit,
+				"session_id":      request.SessionID,
+				"namespace":       "guest-volume",
+				"volume_id":       request.VolumeID,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := journal.Reserve("worktree", payload); err != nil {
+			return nil, fmt.Errorf("reserve guest-volume worktree before artifact import: %w", err)
+		}
+		key, err := goalresource.ValidateResourceForSession(
+			"worktree",
+			payload,
+			request.SessionID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, goalresource.ResourceKey{Kind: "worktree", Key: key})
+	}
+	return keys, nil
 }
 
 func importHostMonitorGitInput(

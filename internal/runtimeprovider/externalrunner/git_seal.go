@@ -53,6 +53,9 @@ func ExportGitDraftRepositoryResult(
 ) (GitRepositoryResultReport, error) {
 	var report GitRepositoryResultReport
 	err := runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
+		if err := requireSettledGitGeneration(stateDir); err != nil {
+			return err
+		}
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
 			return err
@@ -64,6 +67,9 @@ func ExportGitDraftRepositoryResult(
 		}
 		request, err := ReadHostMonitorRequest(stateDir)
 		if err != nil {
+			return err
+		}
+		if err := requireGitManifestGeneration(manifest, request); err != nil {
 			return err
 		}
 		record, err := ReadGitResultRecord(stateDir, request)
@@ -177,6 +183,9 @@ func SealGitDraft(
 		)
 	}()
 	resultErr = runtimeprovider.WithOperationLock(ctx, stateDir, func() error {
+		if err := requireSettledGitGeneration(stateDir); err != nil {
+			return err
+		}
 		manifest, err := runtimeprovider.ReadManifest(stateDir)
 		if err != nil {
 			return err
@@ -194,6 +203,9 @@ func SealGitDraft(
 		if err != nil {
 			return err
 		}
+		if err := requireGitManifestGeneration(manifest, request); err != nil {
+			return err
+		}
 		if (request.SchemaVersion != HostMonitorSchemaVersionV2 &&
 			request.SchemaVersion != HostMonitorSchemaVersionV3) ||
 			request.InputArtifact == nil {
@@ -204,6 +216,13 @@ func SealGitDraft(
 			return err
 		}
 		resultStore = store
+		layout, err := HostMonitorPaths(stateDir)
+		if err != nil {
+			return err
+		}
+		if err := rejectGitTerminalEvidence(layout.HostDir); err != nil {
+			return err
+		}
 		if existing, readErr := ReadGitResultRecord(stateDir, request); readErr == nil {
 			if manifest.State == runtimeprovider.StateStopped {
 				status, statusErr := ReadHostMonitorStatus(stateDir)
@@ -240,10 +259,6 @@ func SealGitDraft(
 			return fmt.Errorf("external Git Draft guest is not authenticated and ready")
 		}
 		profile, profileFileDigest, err := ReadProfileSnapshot(request.ProfileFile)
-		if err != nil {
-			return err
-		}
-		layout, err := HostMonitorPaths(stateDir)
 		if err != nil {
 			return err
 		}
@@ -347,6 +362,7 @@ func SealGitDraft(
 			VolumeID:        request.VolumeID,
 			InputArtifactID: request.InputArtifact.ArtifactID,
 			InputSHA256:     request.InputArtifact.SHA256,
+			GuestGeneration: request.ExpectedGuestGeneration,
 			ResultArtifact:  descriptor,
 			BaselineCommit:  export.transfer.BaselineCommit,
 			ResultCommit:    export.transfer.ResultCommit,

@@ -13,6 +13,7 @@ import (
 	"github.com/agentsh/agentsh/internal/client"
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/externalrunner"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -366,6 +367,7 @@ func prepareDetachedRuntimeRequest(
 	workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
 	envInherit []string,
 	requestedProfile string,
+	goalResourceRecord ...string,
 ) (runtimeprovider.Request, string, *config.Config, error) {
 	if len(workspaces) == 0 {
 		workspaces = []string{"."}
@@ -435,9 +437,88 @@ func prepareDetachedRuntimeRequest(
 	if err != nil {
 		return runtimeprovider.Request{}, "", nil, err
 	}
-	stateDir, err := reserveDetachedSessionState(sessionID)
-	if err != nil {
-		return runtimeprovider.Request{}, "", nil, err
+	var goalReference *runtimeprovider.GoalResourceReference
+	var goalJournal *goalresource.Journal
+	if len(goalResourceRecord) > 0 {
+		if requestedSessionID == "" || strings.TrimSpace(goalResourceRecord[0]) == "" {
+			return runtimeprovider.Request{}, "", nil, fmt.Errorf(
+				"Goal resource launch requires an exact preallocated --session-id and record",
+			)
+		}
+		ref, refErr := referenceForRecord(goalResourceRecord[0])
+		if refErr != nil {
+			return runtimeprovider.Request{}, "", nil, refErr
+		}
+		record, openErr := goalresource.Inspect(ref, sessionID)
+		if openErr != nil {
+			return runtimeprovider.Request{}, "", nil, openErr
+		}
+		predictedStateDir := filepath.Join(detachedSessionsRoot(), sessionID)
+		predictedSupervisorSocket := filepath.Join(predictedStateDir, "supervisor.sock")
+		providerKind := "local"
+		if profile.Provider == externalrunner.ProviderName {
+			providerKind = "external"
+			layout, layoutErr := externalrunner.HostMonitorPaths(predictedStateDir)
+			if layoutErr != nil {
+				return runtimeprovider.Request{}, "", nil, layoutErr
+			}
+			predictedSupervisorSocket = layout.RelayPath
+		}
+		if reserveErr := goalresource.RequireSessionReservation(
+			record,
+			sessionID,
+			predictedStateDir,
+			providerKind,
+			predictedSupervisorSocket,
+		); reserveErr != nil {
+			return runtimeprovider.Request{}, "", nil, reserveErr
+		}
+		if err := validateGoalResourceRuntimeRoots(
+			record,
+			configPath,
+			cfg,
+			sessionID,
+			filepath.Join(detachedSessionsRoot(), sessionID),
+		); err != nil {
+			return runtimeprovider.Request{}, "", nil, err
+		}
+		goalReference = &runtimeprovider.GoalResourceReference{
+			ManifestPath: ref.ManifestPath,
+			LauncherPath: ref.LauncherPath,
+			RecordPath:   ref.RecordPath,
+			HeaderDigest: ref.HeaderDigest,
+		}
+	}
+	stateDir := filepath.Join(detachedSessionsRoot(), sessionID)
+	if goalReference != nil {
+		var openErr error
+		goalJournal, openErr = goalresource.Open(
+			goalresource.Reference{
+				ManifestPath: goalReference.ManifestPath,
+				LauncherPath: goalReference.LauncherPath,
+				RecordPath:   goalReference.RecordPath,
+				HeaderDigest: goalReference.HeaderDigest,
+			},
+			sessionID,
+		)
+		if openErr != nil {
+			return runtimeprovider.Request{}, "", nil, openErr
+		}
+		runErr := goalJournal.RunAllocationEffect(
+			"session",
+			sessionID,
+			func() error { var err error; stateDir, err = reserveDetachedSessionState(sessionID); return err },
+		)
+		if runErr != nil {
+			goalJournal.Close()
+			return runtimeprovider.Request{}, "", nil, runErr
+		}
+	} else {
+		var stateErr error
+		stateDir, stateErr = reserveDetachedSessionState(sessionID)
+		if stateErr != nil {
+			return runtimeprovider.Request{}, "", nil, stateErr
+		}
 	}
 	realWorkspace := realWorkspaces[0]
 	req := types.CreateSessionRequest{
@@ -463,8 +544,32 @@ func prepareDetachedRuntimeRequest(
 	}
 	return runtimeprovider.Request{
 		SessionID: sessionID, Provider: profile.Provider, Profile: profileName,
-		StateDir: stateDir, Session: req,
+		StateDir: stateDir, Session: req, GoalResource: goalReference, GoalJournal: goalJournal,
 	}, configPath, cfg, nil
+}
+
+func validateGoalResourceRuntimeRoots(
+	record goalresource.Record,
+	configPath string,
+	cfg *config.Config,
+	sessionID, stateDir string,
+) error {
+	configData, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("read selected AgentSH config for Goal context: %w", err)
+	}
+	configHash := fmt.Sprintf("%x", configSHA256(configData))
+	if record.SessionID != sessionID ||
+		filepath.Join(record.Roots.AgentSessions, sessionID) != stateDir ||
+		record.Roots.Config != configPath ||
+		record.Roots.ConfigSHA256 != configHash ||
+		record.Roots.AgentSessions != detachedSessionsRoot() ||
+		record.Roots.AgentWorkspaces != cfg.Sessions.WorkspaceShadow.BaseDir {
+		return fmt.Errorf(
+			"Goal resource journal does not match selected AgentSH session, config, and roots",
+		)
+	}
+	return nil
 }
 
 func detachedRuntimeRegistry(
@@ -505,47 +610,101 @@ func startDetachedRuntime(
 	configPath string,
 	cfg *config.Config,
 ) (*detachedSessionStartResult, error) {
-	registry, err := detachedRuntimeRegistry(configPath, cfg)
-	if err != nil {
-		return nil, err
-	}
-	provider, err := registry.Resolve(request.Provider)
-	if err != nil {
-		return nil, err
-	}
-	controller := runtimeprovider.Controller{CleanupTimeout: detachedRuntimeCleanupTimeout}
-	instance, err := controller.Start(ctx, provider, request)
-	if err != nil {
-		return nil, err
-	}
-	cleanupCommitted := func(cause error) error {
-		manifest, readErr := runtimeprovider.ReadManifest(request.StateDir)
-		if readErr != nil {
-			return errors.Join(cause, fmt.Errorf("read committed runtime for cleanup: %w", readErr))
+	if request.GoalResource != nil {
+		journal, ok := request.GoalJournal.(*goalresource.Journal)
+		if !ok || journal == nil {
+			return nil, fmt.Errorf(
+				"Goal session creator lacks its authenticated shared journal lock",
+			)
 		}
-		cleanupErr := controller.Stop(
-			context.Background(),
-			provider,
+		ref := journal.Reference()
+		if ref.ManifestPath != request.GoalResource.ManifestPath ||
+			ref.LauncherPath != request.GoalResource.LauncherPath ||
+			ref.RecordPath != request.GoalResource.RecordPath ||
+			ref.HeaderDigest != request.GoalResource.HeaderDigest {
+			return nil, fmt.Errorf("Goal resource journal handle differs from runtime request")
+		}
+		if err := validateGoalResourceRuntimeRoots(
+			journal.Record(),
+			configPath,
+			cfg,
+			request.SessionID,
 			request.StateDir,
-			manifest,
-			runtimeprovider.StopReasonStartupFailed,
-		)
-		return errors.Join(cause, cleanupErr)
+		); err != nil {
+			return nil, err
+		}
 	}
-	snapshot, err := instance.ControlPlane(ctx)
-	if err != nil {
-		return nil, cleanupCommitted(fmt.Errorf("read runtime provider control plane: %w", err))
+	var result *detachedSessionStartResult
+	startRuntime := func() error {
+		registry, err := detachedRuntimeRegistry(configPath, cfg)
+		if err != nil {
+			return err
+		}
+		provider, err := registry.Resolve(request.Provider)
+		if err != nil {
+			return err
+		}
+		controller := runtimeprovider.Controller{CleanupTimeout: detachedRuntimeCleanupTimeout}
+		instance, err := controller.Start(ctx, provider, request)
+		if err != nil {
+			return err
+		}
+		cleanupCommitted := func(cause error) error {
+			manifest, readErr := runtimeprovider.ReadManifest(request.StateDir)
+			if readErr != nil {
+				return errors.Join(
+					cause,
+					fmt.Errorf("read committed runtime for cleanup: %w", readErr),
+				)
+			}
+			cleanupErr := controller.Stop(
+				context.Background(),
+				provider,
+				request.StateDir,
+				manifest,
+				runtimeprovider.StopReasonStartupFailed,
+			)
+			return errors.Join(cause, cleanupErr)
+		}
+		snapshot, err := instance.ControlPlane(ctx)
+		if err != nil {
+			return cleanupCommitted(fmt.Errorf("read runtime provider control plane: %w", err))
+		}
+		if snapshot.Session.ID == "" {
+			return cleanupCommitted(
+				fmt.Errorf(
+					"runtime provider %q returned no detached session result",
+					request.Provider,
+				),
+			)
+		}
+		result = &detachedSessionStartResult{
+			supervisorMetadata: snapshot.Metadata,
+			Session:            snapshot.Session,
+			StateDir:           snapshot.StateDir,
+		}
+		return nil
 	}
-	if snapshot.Session.ID == "" {
-		return nil, cleanupCommitted(
-			fmt.Errorf("runtime provider %q returned no detached session result", request.Provider),
-		)
+	if request.GoalResource != nil {
+		journal, ok := request.GoalJournal.(*goalresource.Journal)
+		if !ok || journal == nil {
+			return nil, fmt.Errorf(
+				"Goal session creator lacks its authenticated shared journal lock",
+			)
+		}
+		if err := journal.RunReserved("session", request.SessionID, startRuntime); err != nil {
+			return nil, err
+		}
+		if err := journal.DowngradeToShared(); err != nil {
+			return nil, err
+		}
+	} else if err := startRuntime(); err != nil {
+		return nil, err
 	}
-	return &detachedSessionStartResult{
-		supervisorMetadata: snapshot.Metadata,
-		Session:            snapshot.Session,
-		StateDir:           snapshot.StateDir,
-	}, nil
+	if result == nil {
+		return nil, fmt.Errorf("runtime start returned no detached session result")
+	}
+	return result, nil
 }
 
 func runtimeManifestForDetachedSession(
@@ -681,17 +840,94 @@ func inferredRuntimeState(state string) (runtimeprovider.State, bool) {
 	}
 }
 
-func recoverDetachedSession(ctx context.Context, sessionID string) (detached.RuntimeStatus, error) {
+func recoverDetachedSession(
+	ctx context.Context,
+	sessionID string,
+	goalResourceRecord ...string,
+) (detached.RuntimeStatus, error) {
 	_, stateDir, err := readSupervisorMetadata(sessionID)
 	if err != nil {
 		return detached.RuntimeStatus{}, err
 	}
 	manifest, inferred, err := runtimeManifestForDetachedSession(sessionID, stateDir)
 	if errors.Is(err, errLegacyRuntimeProviderIdentity) {
+		if len(goalResourceRecord) > 0 && strings.TrimSpace(goalResourceRecord[0]) != "" {
+			return detached.RuntimeStatus{}, fmt.Errorf(
+				"legacy runtime session has no authenticated prior Goal resource context; automatic Resume backfill is refused",
+			)
+		}
 		return recoverNativeDetachedSession(ctx, sessionID)
 	}
 	if err != nil {
 		return detached.RuntimeStatus{}, err
+	}
+	var goalReference *runtimeprovider.GoalResourceReference
+	var goalJournal *goalresource.Journal
+	if len(goalResourceRecord) > 0 && strings.TrimSpace(goalResourceRecord[0]) != "" {
+		if manifest.GoalResource == nil {
+			return detached.RuntimeStatus{}, fmt.Errorf(
+				"legacy runtime manifest cannot be backfilled with a Goal resource record",
+			)
+		}
+		ref, refErr := referenceForRecord(goalResourceRecord[0])
+		if refErr != nil {
+			return detached.RuntimeStatus{}, refErr
+		}
+		record, inspectErr := goalresource.Inspect(ref, sessionID)
+		if inspectErr != nil {
+			return detached.RuntimeStatus{}, inspectErr
+		}
+		if record.PriorRecord == nil ||
+			record.PriorRecord.Path != manifest.GoalResource.RecordPath ||
+			record.PriorRecord.HeaderDigest != manifest.GoalResource.HeaderDigest ||
+			record.PriorRecord.Manifest.Path != manifest.GoalResource.ManifestPath {
+			return detached.RuntimeStatus{}, fmt.Errorf(
+				"Goal Resume resource record does not extend the exact manifest-bound prior record",
+			)
+		}
+		configPath, _ := findDetachedSupervisorConfigPath()
+		configPath, err = filepath.Abs(configPath)
+		if err != nil {
+			return detached.RuntimeStatus{}, err
+		}
+		configPath = filepath.Clean(configPath)
+		cfg, _, configErr := loadLocalConfig(configPath)
+		if configErr != nil {
+			return detached.RuntimeStatus{}, configErr
+		}
+		if err := validateGoalResourceRuntimeRoots(
+			record,
+			configPath,
+			cfg,
+			sessionID,
+			stateDir,
+		); err != nil {
+			return detached.RuntimeStatus{}, err
+		}
+		goalJournal, err = goalresource.Open(ref, sessionID)
+		if err != nil {
+			return detached.RuntimeStatus{}, err
+		}
+		defer goalJournal.Close()
+		if err := validateGoalResourceRuntimeRoots(
+			goalJournal.Record(),
+			configPath,
+			cfg,
+			sessionID,
+			stateDir,
+		); err != nil {
+			return detached.RuntimeStatus{}, err
+		}
+		goalReference = &runtimeprovider.GoalResourceReference{
+			ManifestPath: ref.ManifestPath,
+			LauncherPath: ref.LauncherPath,
+			RecordPath:   ref.RecordPath,
+			HeaderDigest: ref.HeaderDigest,
+		}
+	} else if manifest.GoalResource != nil {
+		return detached.RuntimeStatus{}, fmt.Errorf(
+			"Goal Resume requires --goal-resource-record; refusing to attach with prior context",
+		)
 	}
 	if inferred {
 		// Preserve the established protocol-v2 recovery path. The replacement
@@ -714,10 +950,23 @@ func recoverDetachedSession(ctx context.Context, sessionID string) (detached.Run
 		selected,
 		stateDir,
 		manifest,
+		runtimeprovider.RecoveryContext{GoalResource: goalReference, GoalJournal: goalJournal},
 	)
 	if err != nil {
 		return detached.RuntimeStatus{}, err
 	}
+	return recoveredRuntimeControlPlane(ctx, instance, manifest.Provider, goalJournal)
+}
+
+// recoveredRuntimeControlPlane keeps the Goal transaction exclusive through
+// recovered metadata publication and status validation, just as fresh creation
+// keeps EX until its parent callback has completed durably.
+func recoveredRuntimeControlPlane(
+	ctx context.Context,
+	instance runtimeprovider.Instance,
+	providerName string,
+	goalJournal *goalresource.Journal,
+) (detached.RuntimeStatus, error) {
 	snapshot, err := instance.ControlPlane(ctx)
 	if err != nil {
 		return detached.RuntimeStatus{}, fmt.Errorf(
@@ -728,8 +977,13 @@ func recoverDetachedSession(ctx context.Context, sessionID string) (detached.Run
 	if snapshot.Status.SessionID == "" {
 		return detached.RuntimeStatus{}, fmt.Errorf(
 			"runtime provider %q returned no detached recovery status",
-			manifest.Provider,
+			providerName,
 		)
+	}
+	if goalJournal != nil {
+		if err := goalJournal.DowngradeToShared(); err != nil {
+			return detached.RuntimeStatus{}, err
+		}
 	}
 	return snapshot.Status, nil
 }

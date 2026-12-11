@@ -143,6 +143,7 @@ func TestHostMonitorV3StartsBrokerBeforeRunnerAndStopsItWithLifecycle(t *testing
 			cid, port uint32,
 			token string,
 			approval *HostEgressApprovalBinding,
+			controlSocketPath string,
 		) (hostEgressBroker, error) {
 			status, statusErr := ReadHostMonitorStatus(stateDir)
 			if statusErr != nil || status.State != HostMonitorInitializing ||
@@ -159,7 +160,9 @@ func TestHostMonitorV3StartsBrokerBeforeRunnerAndStopsItWithLifecycle(t *testing
 				sessionID != request.SessionID ||
 				cid != request.CIDLease.CID ||
 				port != request.EgressPort ||
-				token != manifest.EgressToken {
+				token != manifest.EgressToken ||
+				(approval == nil && controlSocketPath == "") ||
+				(approval != nil && controlSocketPath != "") {
 				t.Fatal("broker startup identity changed")
 			}
 			brokerStarted.Store(true)

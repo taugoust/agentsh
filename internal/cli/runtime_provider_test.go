@@ -143,6 +143,12 @@ func TestRuntimeProviderDefaultsToNativeAndExposesStartFlag(t *testing.T) {
 	if newSessionStartCmd().Flags().Lookup("runtime-profile") == nil {
 		t.Fatal("session start does not expose --runtime-profile")
 	}
+	if newSessionStartCmd().Flags().Lookup("goal-resource-record") == nil {
+		t.Fatal("session start does not expose --goal-resource-record")
+	}
+	if newSessionRecoverCmd().Flags().Lookup("goal-resource-record") == nil {
+		t.Fatal("session recover does not expose --goal-resource-record")
+	}
 }
 
 func TestRuntimeProviderInfersProtocolV2NativeManifestWithoutChangingLegacyFiles(t *testing.T) {

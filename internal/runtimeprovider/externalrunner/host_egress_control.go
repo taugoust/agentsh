@@ -46,14 +46,7 @@ type hostEgressApprovalControl struct {
 	closeOnce sync.Once
 }
 
-func startHostEgressApprovalControl(
-	layout HostMonitorLayout,
-	sessionID string,
-	manager *approvals.Manager,
-) (*hostEgressApprovalControl, error) {
-	if manager == nil || sessionID == "" {
-		return nil, fmt.Errorf("host egress approval control binding is incomplete")
-	}
+func hostEgressControlSocketPrefix(layout HostMonitorLayout) (string, string, error) {
 	identity := layout.StateDir
 	if identity == "" {
 		identity = layout.HostDir
@@ -61,9 +54,70 @@ func startHostEgressApprovalControl(
 	relayIdentityPath := hostMonitorRelayPath(identity, layout.HostDir)
 	privateRelayDir := filepath.Dir(relayIdentityPath)
 	draftKey := strings.TrimSuffix(filepath.Base(relayIdentityPath), ".sock")
-	socketPath := filepath.Join(
-		privateRelayDir, "eg-"+draftKey[:16]+"-"+uuid.NewString()+".sock",
-	)
+	if len(draftKey) < 16 {
+		return "", "", fmt.Errorf("host egress control relay identity is invalid")
+	}
+	return privateRelayDir, "eg-" + draftKey[:16] + "-", nil
+}
+
+func newHostEgressControlSocketPath(layout HostMonitorLayout) (string, error) {
+	dir, prefix, err := hostEgressControlSocketPrefix(layout)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, prefix+uuid.NewString()+".sock"), nil
+}
+
+func reserveHostEgressControlSocketPath(
+	layout HostMonitorLayout,
+	reserve func(string) error,
+) (string, error) {
+	path, err := newHostEgressControlSocketPath(layout)
+	if err != nil {
+		return "", err
+	}
+	if reserve != nil {
+		if err := reserve(path); err != nil {
+			return "", err
+		}
+	}
+	return path, nil
+}
+
+func startHostEgressApprovalControl(
+	layout HostMonitorLayout,
+	sessionID string,
+	manager *approvals.Manager,
+	reservedSocketPaths ...string,
+) (*hostEgressApprovalControl, error) {
+	if manager == nil || sessionID == "" {
+		return nil, fmt.Errorf("host egress approval control binding is incomplete")
+	}
+	socketPath := ""
+	if len(reservedSocketPaths) > 0 {
+		socketPath = reservedSocketPaths[0]
+	}
+	if socketPath == "" {
+		var err error
+		socketPath, err = newHostEgressControlSocketPath(layout)
+		if err != nil {
+			return nil, err
+		}
+	}
+	expectedDir, prefix, err := hostEgressControlSocketPrefix(layout)
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Base(socketPath)
+	idText := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".sock")
+	id, idErr := uuid.Parse(idText)
+	if filepath.Dir(socketPath) != expectedDir || !strings.HasPrefix(name, prefix) ||
+		!strings.HasSuffix(name, ".sock") ||
+		idErr != nil ||
+		id == uuid.Nil ||
+		id.String() != idText {
+		return nil, fmt.Errorf("reserved host egress control socket path is invalid")
+	}
 	if err := prepareHostMonitorRelayPath(socketPath); err != nil {
 		return nil, fmt.Errorf("prepare private host egress socket path: %w", err)
 	}
