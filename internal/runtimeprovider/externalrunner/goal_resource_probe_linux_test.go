@@ -20,6 +20,81 @@ import (
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 )
 
+func TestSystemdJobPropertyDistinguishesEmptyFromMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		props   map[string]string
+		want    string
+		present bool
+	}{
+		{"empty", map[string]string{"Job": ""}, "0", true},
+		{"missing", map[string]string{}, "", false},
+		{"zero", map[string]string{"Job": "0"}, "0", true},
+		{"root", map[string]string{"Job": "/"}, "/", true},
+		{"pending", map[string]string{"Job": "/org/freedesktop/systemd1/job/73"}, "/org/freedesktop/systemd1/job/73", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, present := systemdJobProperty(tc.props)
+			if job != tc.want || present != tc.present {
+				t.Fatalf("job/presence = %q/%t, want %q/%t", job, present, tc.want, tc.present)
+			}
+		})
+	}
+}
+
+func TestHelperProbePresentEmptyJobRetainsQuiescenceFences(t *testing.T) {
+	root := t.TempDir()
+	resource := probeResource{
+		UnitName:       "agentsh-nethelper-ephemeral-empty-job.service",
+		LeaseDir:       filepath.Join(root, "lease"),
+		SocketPath:     filepath.Join(root, "lease", "nethelper.sock"),
+		CredentialPath: filepath.Join(root, "lease", "credential"),
+	}
+	job, present := systemdJobProperty(map[string]string{"Job": ""})
+	if !present {
+		t.Fatal("explicit Job= was lost")
+	}
+	base := unitObservation{
+		manager:     "system",
+		loadState:   "not-found",
+		activeState: "inactive",
+		job:         job,
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*unitObservation)
+		want   string
+	}{
+		{"removed", func(*unitObservation) {}, "gone"},
+		{"unobserved-job", func(s *unitObservation) { s.job = "" }, "unknown"},
+		{"pending-job", func(s *unitObservation) { s.job = "/org/freedesktop/systemd1/job/73" }, "unknown"},
+		{"wrong-manager", func(s *unitObservation) { s.manager = "user" }, "unknown"},
+		{"control-process", func(s *unitObservation) { s.controlPID = 123 }, "unknown"},
+		{"main-process", func(s *unitObservation) { s.mainPID = 123 }, "present"},
+		{"unverified-cgroup", func(s *unitObservation) { s.loadState = "loaded" }, "unknown"},
+		{"populated-cgroup", func(s *unitObservation) {
+			s.loadState = "loaded"
+			s.controlGroup = "/system.slice/example.service"
+			s.cgroupChecked = true
+		}, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := base
+			tc.change(&state)
+			query := func(context.Context, string, string) (unitObservation, error) { return state, nil }
+			status, detail, _ := probeUnitResourceWithQuery(
+				context.Background(),
+				"helper",
+				resource,
+				query,
+			)
+			if status != tc.want {
+				t.Fatalf("status=%q want=%q: %s", status, tc.want, detail)
+			}
+		})
+	}
+}
+
 func TestGoalResourceProbeDoesNotTreatExecutableTransitionAsGone(t *testing.T) {
 	start, boot, err := detached.CurrentProcessIdentity(os.Getpid())
 	if err != nil {

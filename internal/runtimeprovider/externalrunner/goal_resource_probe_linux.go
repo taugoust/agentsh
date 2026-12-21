@@ -504,6 +504,16 @@ func unitQuiescence(kind string, state unitObservation) (bool, string, bool) {
 	return false, "exact systemd unit remains loaded or active", false
 }
 
+// systemctl renders an explicitly empty Job= for the D-Bus no-job value.
+// Keep property presence separate so an omitted property still fails closed.
+func systemdJobProperty(props map[string]string) (string, bool) {
+	job, present := props["Job"]
+	if present && job == "" {
+		job = "0"
+	}
+	return job, present
+}
+
 func querySystemdUnit(ctx context.Context, kind, unit string) (unitObservation, error) {
 	path, err := fixedSystemctl()
 	if err != nil {
@@ -527,7 +537,7 @@ func querySystemdUnit(ctx context.Context, kind, unit string) (unitObservation, 
 	active, hasActive := props["ActiveState"]
 	pidText, hasPID := props["MainPID"]
 	controlText, hasControl := props["ControlPID"]
-	job, hasJob := props["Job"]
+	job, hasJob := systemdJobProperty(props)
 	controlGroup, hasGroup := props["ControlGroup"]
 	if !hasLoad || !hasActive || !hasPID || !hasControl || !hasJob || !hasGroup {
 		return unitObservation{}, fmt.Errorf(

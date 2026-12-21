@@ -6,14 +6,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/detachedtransport"
 	"github.com/agentsh/agentsh/internal/goalresource"
+	"github.com/agentsh/agentsh/internal/guestcontrol"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
+	"github.com/agentsh/agentsh/pkg/types"
 	"golang.org/x/sys/unix"
 )
 
@@ -137,6 +146,31 @@ func recoverGoalFixture(
 	)
 }
 
+// A normal Unix HTTP endpoint lets the production ControlPlane producer publish
+// retained metadata through its real client; guest responses remain fixtures.
+type goalRecoveryHTTPRelay struct {
+	fakeHostRelay
+	listener net.Listener
+	server   *http.Server
+}
+
+func (r *goalRecoveryHTTPRelay) Serve(context.Context) error {
+	err := r.server.Serve(r.listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (r *goalRecoveryHTTPRelay) Close() error {
+	serverErr := r.server.Close()
+	listenerErr := r.listener.Close()
+	if errors.Is(listenerErr, net.ErrClosed) {
+		listenerErr = nil
+	}
+	return errors.Join(serverErr, listenerErr)
+}
+
 // runHostMonitor owns the journal only after its request/profile/layout checks.
 // A test-supplied duplicate must also close when one of those checks fails.
 func runGoalRecoveryTestMonitor(
@@ -180,6 +214,214 @@ func TestGoalRecoveryInheritedMonitorEarlyFailureClosesSuppliedJournal(t *testin
 	}
 	if !errors.Is(probeErr, goalresource.ErrJournalBusy) {
 		t.Fatalf("early monitor close released the parent's EX: %v", probeErr)
+	}
+}
+
+func TestGoalRecoveryControllerProviderMonitorResumesPendingLaunchRelay(t *testing.T) {
+	stateDir, request, provider, prior := goalRecoveryFixture(t)
+	priorRef, priorRecord := prior.Reference(), prior.Record()
+	if err := prior.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ref := newGenerationResumeReference(t, priorRef, priorRecord)
+	journal, err := goalresource.Open(ref, request.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
+	layout := HostMonitorLayoutMust(stateDir)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	started := false
+	joined := false
+	t.Cleanup(func() {
+		cancel()
+		if started && !joined {
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Errorf("monitor teardown: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("monitor did not settle")
+			}
+		}
+	})
+	previous := generationRecoveryCheckpoint
+	defer func() { generationRecoveryCheckpoint = previous }()
+	generationRecoveryCheckpoint = func(at string) error {
+		if at != "request" {
+			return nil
+		}
+		next, err := ReadHostMonitorRequest(stateDir)
+		if err != nil {
+			return err
+		}
+		var guest guestcontrol.Manifest
+		if err := readStrictPrivateJSON(layout.GuestManifest, &guest); err != nil {
+			return err
+		}
+		start, boot, err := detached.CurrentProcessIdentity(os.Getpid())
+		if err != nil {
+			return err
+		}
+		identity := HostProcessIdentity{
+			PID:           os.Getpid(),
+			ProcessGroup:  os.Getpid(),
+			StartIdentity: start,
+			BootID:        boot,
+		}
+		runner := &fakeHostRunner{
+			identity: identity,
+			done:     make(chan hostRunnerResult, 1),
+			waitDone: make(chan struct{}),
+		}
+		control := &fakeHostControl{handshake: testHostHandshake(guest), runner: runner}
+		control.handshake.IncarnationID = fmt.Sprintf(
+			"%08x-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			next.ExpectedGuestGeneration,
+		)
+		// Use a second journal on the same inherited OFD, just like startup-gated
+		// monitor launch, without independently acquiring a blocking EX lock.
+		fd, err := unix.Dup(int(journal.InheritedLockFile().Fd()))
+		if err != nil {
+			return err
+		}
+		inherited, err := goalresource.OpenWithInheritedLock(
+			ref,
+			request.SessionID,
+			os.NewFile(uintptr(fd), "test-goal-monitor-lock"),
+		)
+		if err != nil {
+			return err
+		}
+		deps := hostMonitorDeps{
+			newControl: func(guestcontrol.Manifest) (hostMonitorControl, error) { return control, nil },
+			newRelay: func(path string, _ hostMonitorControl) (hostMonitorRelay, error) {
+				if inherited.HasCompletion("vm_launch", next.SessionID+"/"+next.LaunchNonce) {
+					return nil, errors.New("relay creation escaped pending launch transaction")
+				}
+				status, err := ReadHostMonitorStatus(stateDir)
+				if err != nil || status.State == HostMonitorControlReady {
+					return nil, fmt.Errorf(
+						"relay preceded launch completion but readiness was published: %v",
+						err,
+					)
+				}
+				listener, err := net.Listen("unix", path)
+				if err != nil {
+					return nil, err
+				}
+				relay := &goalRecoveryHTTPRelay{
+					fakeHostRelay: fakeHostRelay{path: path},
+					listener:      listener,
+				}
+				relay.server = &http.Server{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method != http.MethodGet ||
+							r.Header.Get(
+								detachedtransport.ControlTokenHeader,
+							) != relay.frontendToken {
+							http.Error(w, "fixture authentication refused", http.StatusUnauthorized)
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						var value any
+						switch r.URL.Path {
+						case "/api/v1/sessions/" + next.SessionID:
+							value = types.Session{ID: next.SessionID}
+						case "/api/v1/detached/status":
+							value = detached.RuntimeStatus{
+								SessionID:     next.SessionID,
+								Generation:    control.handshake.Generation,
+								IncarnationID: control.handshake.IncarnationID,
+							}
+						case "/api/v1/sessions/" + next.SessionID + "/network-enforcement":
+							value = detached.NetworkEnforcement{}
+						default:
+							http.NotFound(w, r)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(value)
+					}),
+				}
+				return relay, nil
+			},
+			createVolume: func(_ context.Context, got WorkspaceVolumeRequest, id string) (*WorkspaceVolume, error) {
+				return testOpenedHostMonitorVolume(t, got, id, nil), nil
+			},
+			startRunner: func(Profile, HostMonitorLayout, uint32, *WorkspaceVolume, io.Writer) (hostRunner, error) {
+				return runner, nil
+			},
+			validateRunner: func(Profile) error { return nil },
+			lock:           func(ctx context.Context, path string) (io.Closer, error) { return acquireHostMonitorLock(ctx, path) },
+			now:            func() time.Time { return time.Now().UTC() },
+		}
+		started = true
+		go func() {
+			finished <- runGoalRecoveryTestMonitor(ctx, stateDir, deps, inherited)
+		}()
+		_, err = waitForHostMonitorReady(ctx, stateDir, identity, time.Second)
+		return err
+	}
+	instance, err := recoverGoalFixture(t, stateDir, provider, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instance.Identity().Generation != request.ExpectedGuestGeneration+1 {
+		t.Fatal("controller did not commit the resumed generation")
+	}
+	next, err := ReadHostMonitorRequest(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Refresh under EX and retain both completed- and different-launch refusal.
+	called := false
+	for _, nonce := range []string{next.LaunchNonce, strings.Repeat("f", 64)} {
+		if err := journal.RunSessionOwnedRelay(
+			layout.RelayPath,
+			request.SessionID,
+			nonce,
+			func() error {
+				called = true
+				return nil
+			},
+		); err == nil {
+			t.Fatal("relay guard accepted completed or unrelated launch")
+		}
+	}
+	if called || !journal.HasCompletion("vm_launch", next.SessionID+"/"+next.LaunchNonce) {
+		t.Fatal("ControlReady was not backed by a durable exact launch completion")
+	}
+	snapshot, err := instance.ControlPlane(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.Validate(instance.Identity(), instance.Endpoint()); err != nil {
+		t.Fatal(err)
+	}
+	retained, _, err := detached.ReadMetadataFromRoot(filepath.Dir(stateDir), request.SessionID)
+	if err != nil || retained.Generation != next.ExpectedGuestGeneration ||
+		retained.SupervisorSock != layout.RelayPath {
+		t.Fatalf(
+			"resumed production ControlPlane did not publish exact retained metadata: %+v %v",
+			retained,
+			err,
+		)
+	}
+	reader, probeErr := goalresource.TryOpenReadOnly(ref, request.SessionID)
+	if reader != nil {
+		_ = reader.Close()
+	}
+	if !errors.Is(probeErr, goalresource.ErrJournalBusy) {
+		t.Fatalf("monitor recovery released EX before parent publication: %v", probeErr)
+	}
+	cancel()
+	monitorErr := <-finished
+	joined = true
+	if monitorErr != nil {
+		t.Fatal(monitorErr)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 )
 
@@ -89,8 +90,9 @@ func validateGitGenerationRecovery(
 	layout HostMonitorLayout,
 	archive string,
 	recovery v2RecoveryRecord,
+	goalJournals ...*goalresource.Journal,
 ) error {
-	return validateGitGenerationLineage(layout, archive, recovery, true)
+	return validateGitGenerationLineage(layout, archive, recovery, true, goalJournals...)
 }
 
 func validateGitGenerationLineage(
@@ -98,6 +100,7 @@ func validateGitGenerationLineage(
 	archive string,
 	recovery v2RecoveryRecord,
 	reviewable bool,
+	goalJournals ...*goalresource.Journal,
 ) error {
 	if reviewable {
 		if err := rejectGitTerminalEvidence(
@@ -150,6 +153,44 @@ func validateGitGenerationLineage(
 	next.LaunchNonce = old.LaunchNonce
 	next.GuestManifestSHA256 = old.GuestManifestSHA256
 	next.CreatedAt = old.CreatedAt
+	if !reflect.DeepEqual(next.GoalResource, old.GoalResource) {
+		if len(goalJournals) == 0 || goalJournals[0] == nil {
+			return fmt.Errorf("changed Goal resource lineage requires its authenticated journal")
+		}
+		journal := goalJournals[0]
+		if err := journal.ValidateUnchanged(); err != nil {
+			return err
+		}
+		current := journal.Reference()
+		if next.GoalResource == nil || old.GoalResource == nil ||
+			journal.Record().SessionID != old.SessionID ||
+			current != (goalresource.Reference{
+				ManifestPath: next.GoalResource.ManifestPath,
+				LauncherPath: next.GoalResource.LauncherPath,
+				RecordPath:   next.GoalResource.RecordPath,
+				HeaderDigest: next.GoalResource.HeaderDigest,
+			}) {
+			return fmt.Errorf(
+				"generation Goal resource reference differs from authenticated journal",
+			)
+		}
+		refs, err := goalresource.AuthorizedReferences(journal.Record())
+		if err != nil {
+			return err
+		}
+		prior, ok := refs[old.GoalResource.HeaderDigest]
+		if !ok || prior != (goalresource.Reference{
+			ManifestPath: old.GoalResource.ManifestPath,
+			LauncherPath: old.GoalResource.LauncherPath,
+			RecordPath:   old.GoalResource.RecordPath,
+			HeaderDigest: old.GoalResource.HeaderDigest,
+		}) {
+			return fmt.Errorf(
+				"generation Goal resource reference lacks exact authenticated prior lineage",
+			)
+		}
+		next.GoalResource = old.GoalResource
+	}
 	if recovery.FromGeneration == 0 || recovery.FromGeneration != old.ExpectedGuestGeneration ||
 		!reflect.DeepEqual(next, old) {
 		return fmt.Errorf(

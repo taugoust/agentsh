@@ -97,19 +97,16 @@ func validateResumeLineage(current, prior Record, marker launchMarker) error {
 			"new Goal resource record is not an exact continuation of its selected prior record",
 		)
 	}
+	// Child/job IDs rotate per attempt; each remains bound to its own authenticated manifest.
 	var next, old struct {
 		SessionID string      `json:"sessionId"`
 		TaskID    string      `json:"taskId"`
-		ChildID   string      `json:"childId"`
-		JobID     string      `json:"jobId"`
 		Attempt   json.Number `json:"attempt"`
 	}
 	if json.Unmarshal(current.Identity, &next) != nil ||
 		json.Unmarshal(prior.Identity, &old) != nil ||
 		next.SessionID != old.SessionID ||
-		next.TaskID != old.TaskID ||
-		next.ChildID != old.ChildID ||
-		next.JobID != old.JobID {
+		next.TaskID != old.TaskID {
 		return fmt.Errorf("Goal Resume changed parent session or task identity")
 	}
 	nextAttempt, err := strconv.ParseUint(next.Attempt.String(), 10, 64)

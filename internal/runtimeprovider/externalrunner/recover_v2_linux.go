@@ -159,7 +159,7 @@ func (p *Provider) recoverV2(
 				layout,
 				archive,
 				committed,
-			); err != nil {
+				goalJournals...); err != nil {
 				return nil, err
 			}
 			if err := syncDirectory(layout.RuntimeDir); err != nil {
@@ -236,7 +236,7 @@ func (p *Provider) recoverV2(
 		layout,
 		archive,
 		recovery,
-	); err != nil {
+		goalJournals...); err != nil {
 		return nil, err
 	}
 	// Also settles an interrupted atomic intent replacement before any mutation.

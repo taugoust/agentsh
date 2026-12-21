@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -77,6 +78,73 @@ func TestInitAndResumeCopyExactAuthenticatedPriorResources(t *testing.T) {
 	if string(resumed.Resources[0].Resource) != string(priorRecord.Resources[0].Resource) ||
 		resumed.Resources[0].Sequence != 1 {
 		t.Fatal("prior resource reservation changed during Resume copy")
+	}
+}
+
+func TestInitResumeAcceptsRotatedAttemptChildAndJob(t *testing.T) {
+	root, roots := newJournalTestRoots(t)
+	priorDir := filepath.Join(root, "worker-old")
+	if err := os.Mkdir(priorDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	priorOptions := writeJournalAttempt(t, priorDir, roots, 3, "old", launchMarker{})
+	priorRef, err := Init(priorOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resumeDir := filepath.Join(root, "worker-new")
+	if err := os.Mkdir(resumeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := launchMarker{
+		ResumeDraftID: journalTestSession, PriorRecordPath: priorRef.RecordPath,
+		PriorManifestPath: priorRef.ManifestPath,
+	}
+	options := writeJournalAttempt(t, resumeDir, roots, 4, "new", marker)
+	updateJournalIdentity(t, options.ManifestPath, "childId", "child-next")
+	updateJournalIdentity(t, options.ManifestPath, "jobId", "job-next")
+	if _, err := Init(options); err != nil {
+		t.Fatalf("rotated per-attempt child/job identity rejected: %v", err)
+	}
+}
+
+func TestInitResumeRejectsChangedParentSessionAndTask(t *testing.T) {
+	for _, field := range []string{"sessionId", "taskId"} {
+		t.Run(field, func(t *testing.T) {
+			root, roots := newJournalTestRoots(t)
+			priorDir := filepath.Join(root, "worker-old")
+			if err := os.Mkdir(priorDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			priorRef, err := Init(writeJournalAttempt(t, priorDir, roots, 3, "old", launchMarker{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resumeDir := filepath.Join(root, "worker-new")
+			if err := os.Mkdir(resumeDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			marker := launchMarker{
+				ResumeDraftID: journalTestSession, PriorRecordPath: priorRef.RecordPath,
+				PriorManifestPath: priorRef.ManifestPath,
+			}
+			options := writeJournalAttempt(t, resumeDir, roots, 4, "new", marker)
+			updateJournalIdentity(t, options.ManifestPath, field, "changed-identity")
+			if _, err := Init(
+				options,
+			); err == nil ||
+				!strings.Contains(
+					err.Error(),
+					"Goal Resume changed parent session or task identity",
+				) {
+				t.Fatalf(
+					"changed %s identity did not reach the stable parent guard: %v",
+					field,
+					err,
+				)
+			}
+		})
 	}
 }
 
@@ -231,6 +299,19 @@ func writeJournalAttempt(
 		PriorRecordPath: marker.PriorRecordPath,
 	}
 }
+func updateJournalIdentity(t *testing.T, manifestPath, field, value string) {
+	t.Helper()
+	var manifest map[string]any
+	data := mustReadFile(t, manifestPath)
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	binding := manifest["binding"].(map[string]any)
+	identity := binding["identity"].(map[string]any)
+	identity[field] = value
+	writeJSONFile(t, manifestPath, manifest)
+}
+
 func writeJSONFile(t *testing.T, path string, value any) {
 	t.Helper()
 	data, err := json.Marshal(value)
