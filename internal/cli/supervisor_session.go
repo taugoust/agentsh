@@ -607,7 +607,21 @@ func detachedSupervisorUnsupportedNetworkFeatures(cfg *config.Config) []string {
 	return features
 }
 
+type sessionStartLauncher func(
+	ctx context.Context,
+	requestedSessionID string,
+	workspaces []string,
+	workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
+	envInherit []string,
+	runtimeProfile, inputBundle string,
+	goalResourceRecord ...string,
+) (*detachedSessionStartResult, error)
+
 func newSessionStartCmd() *cobra.Command {
+	return newSessionStartCmdWithLauncher(startDetachedSupervisorSessionWithInput)
+}
+
+func newSessionStartCmdWithLauncher(start sessionStartLauncher) *cobra.Command {
 	var detach bool
 	var workspaces []string
 	var policy string
@@ -661,7 +675,11 @@ broker features remain out of scope.`,
 			if len(workspaces) == 0 {
 				workspaces = []string{"."}
 			}
-			res, err := startDetachedSupervisorSessionWithInput(
+			var goalResourceRecords []string
+			if cmd.Flags().Changed("goal-resource-record") {
+				goalResourceRecords = []string{goalResourceRecord}
+			}
+			res, err := start(
 				cmd.Context(),
 				sessionID,
 				workspaces,
@@ -672,7 +690,7 @@ broker features remain out of scope.`,
 				envInherit,
 				runtimeProfile,
 				runtimeInputBundle,
-				goalResourceRecord,
+				goalResourceRecords...,
 			)
 			if err != nil {
 				return err
@@ -1494,6 +1512,12 @@ func validateDetachedRuntimeHandshake(
 }
 
 func newSessionRecoverCmd() *cobra.Command {
+	return newSessionRecoverCmdWithRecovery(recoverDetachedSession)
+}
+
+func newSessionRecoverCmdWithRecovery(
+	recoverSession func(context.Context, string, ...string) (detached.RuntimeStatus, error),
+) *cobra.Command {
 	var outputJSON bool
 	var goalResourceRecord string
 	cmd := &cobra.Command{
@@ -1501,7 +1525,11 @@ func newSessionRecoverCmd() *cobra.Command {
 		Short: "Recover the exact detached supervisor and retained session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			status, err := recoverDetachedSession(cmd.Context(), args[0], goalResourceRecord)
+			var goalResourceRecords []string
+			if cmd.Flags().Changed("goal-resource-record") {
+				goalResourceRecords = []string{goalResourceRecord}
+			}
+			status, err := recoverSession(cmd.Context(), args[0], goalResourceRecords...)
 			if err != nil {
 				return err
 			}

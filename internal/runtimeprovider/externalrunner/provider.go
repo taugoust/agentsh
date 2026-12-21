@@ -534,6 +534,13 @@ func (p *Provider) Recover(
 	}
 	var goalJournal *goalresource.Journal
 	ownsJournal := false
+	if manifest.GoalResourceJournal != nil && manifest.GoalResource == nil {
+		return nil, &runtimeprovider.RecoveryRefusedError{
+			Cause: fmt.Errorf(
+				"runtime manifest Goal journal handle requires its exact resource reference",
+			),
+		}
+	}
 	if manifest.GoalResource != nil {
 		if manifest.GoalResourceJournal != nil {
 			var ok bool
@@ -561,7 +568,8 @@ func (p *Provider) Recover(
 			defer goalJournal.Close()
 		}
 		ref := goalJournal.Reference()
-		if ref.HeaderDigest != manifest.GoalResource.HeaderDigest ||
+		if goalJournal.Record().SessionID != manifest.SessionID ||
+			ref.HeaderDigest != manifest.GoalResource.HeaderDigest ||
 			ref.ManifestPath != manifest.GoalResource.ManifestPath ||
 			ref.LauncherPath != manifest.GoalResource.LauncherPath ||
 			ref.RecordPath != manifest.GoalResource.RecordPath {

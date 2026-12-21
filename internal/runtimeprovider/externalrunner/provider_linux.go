@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -36,10 +35,19 @@ func launchDetachedHostMonitor(
 	if err != nil {
 		return HostProcessIdentity{}, err
 	}
-	log, err := os.OpenFile(
-		filepath.Join(layout.LogsDir, "host-monitor.log"),
-		os.O_WRONLY|os.O_CREATE|os.O_EXCL,
-		0o600,
+	request, err := ReadHostMonitorRequest(stateDir)
+	if err != nil {
+		return HostProcessIdentity{}, err
+	}
+	if err := validateHostMonitorDirectory(layout.LogsDir); err != nil {
+		return HostProcessIdentity{}, fmt.Errorf("validate host monitor log directory: %w", err)
+	}
+	// Each attempt retains its own exclusive private log, including a failed
+	// exec that never produces monitor status. A retry of the SAME durable
+	// generation must neither collide with nor reopen earlier log evidence.
+	log, err := os.CreateTemp(
+		layout.LogsDir,
+		fmt.Sprintf("host-monitor-%020d-*.log", request.ExpectedGuestGeneration),
 	)
 	if err != nil {
 		return HostProcessIdentity{}, err
@@ -81,7 +89,9 @@ func launchDetachedHostMonitor(
 			_ = gateWriter.Close()
 		}
 		_ = log.Close()
-		return HostProcessIdentity{}, err
+		return HostProcessIdentity{}, fmt.Errorf(
+			"start host monitor (log %s): %w", log.Name(), err,
+		)
 	}
 	if gateReader != nil {
 		_ = gateReader.Close()

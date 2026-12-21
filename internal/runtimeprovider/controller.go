@@ -351,9 +351,21 @@ func (c Controller) Recover(
 		if err := WriteManifest(stateDir, manifest); err != nil {
 			return err
 		}
-		var nextErr error
-		manifest, nextErr = ReadManifest(stateDir)
-		return nextErr
+		// Journal handles are deliberately not serialized. Keep the caller's exact
+		// authenticated EX handle across this durable reload, never reopen its lock.
+		prepared, nextErr := ReadManifest(stateDir)
+		if nextErr != nil {
+			return nextErr
+		}
+		if manifest.GoalResourceJournal != nil {
+			if manifest.GoalResource == nil || prepared.GoalResource == nil ||
+				*manifest.GoalResource != *prepared.GoalResource {
+				return fmt.Errorf("Goal resource reference changed while preparing recovery")
+			}
+			prepared.GoalResourceJournal = manifest.GoalResourceJournal
+		}
+		manifest = prepared
+		return nil
 	}); err != nil {
 		return nil, err
 	}

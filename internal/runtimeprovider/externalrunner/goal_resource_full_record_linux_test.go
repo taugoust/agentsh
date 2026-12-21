@@ -168,7 +168,8 @@ func TestGoalResourceActualControlPlaneSnapshotMetadataCompatibility(t *testing.
 		t.Fatal(err)
 	}
 	for name, meta := range map[string]detached.Metadata{"snapshot": snapshot.Metadata, "retained": retained} {
-		if actualState != stateDir || meta.SessionID != request.SessionID || meta.SystemdUnit != "" ||
+		if actualState != stateDir || meta.SessionID != request.SessionID ||
+			meta.SystemdUnit != "" ||
 			meta.SupervisorSock != layout.RelayPath ||
 			meta.OwnerPID != os.Getpid() ||
 			meta.OwnerStartIdentity != start ||

@@ -27,7 +27,9 @@ type recoveryHandoffInstance struct {
 	read func(context.Context) (runtimeprovider.ControlPlaneSnapshot, error)
 }
 
-func (i recoveryHandoffInstance) ControlPlane(ctx context.Context) (runtimeprovider.ControlPlaneSnapshot, error) {
+func (i recoveryHandoffInstance) ControlPlane(
+	ctx context.Context,
+) (runtimeprovider.ControlPlaneSnapshot, error) {
 	return i.read(ctx)
 }
 
@@ -40,22 +42,29 @@ func TestRuntimeGoalResourceRecoveryHandoffWaitsForSnapshot(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var published atomic.Bool
-	instance := recoveryHandoffInstance{read: func(context.Context) (runtimeprovider.ControlPlaneSnapshot, error) {
-		close(entered)
-		<-release
-		reader, probeErr := goalresource.TryOpenReadOnly(ref, sessionID)
-		if reader != nil {
-			_ = reader.Close()
-		}
-		if !errors.Is(probeErr, goalresource.ErrJournalBusy) {
-			return runtimeprovider.ControlPlaneSnapshot{}, fmt.Errorf("recovery snapshot lost EX before publication: %v", probeErr)
-		}
-		published.Store(true)
-		return runtimeprovider.ControlPlaneSnapshot{Status: detached.RuntimeStatus{SessionID: sessionID}}, nil
-	}}
+	instance := recoveryHandoffInstance{
+		read: func(context.Context) (runtimeprovider.ControlPlaneSnapshot, error) {
+			close(entered)
+			<-release
+			reader, probeErr := goalresource.TryOpenReadOnly(ref, sessionID)
+			if reader != nil {
+				_ = reader.Close()
+			}
+			if !errors.Is(probeErr, goalresource.ErrJournalBusy) {
+				return runtimeprovider.ControlPlaneSnapshot{}, fmt.Errorf(
+					"recovery snapshot lost EX before publication: %v",
+					probeErr,
+				)
+			}
+			published.Store(true)
+			return runtimeprovider.ControlPlaneSnapshot{
+				Status: detached.RuntimeStatus{SessionID: sessionID},
+			}, nil
+		},
+	}
 	type result struct {
 		status detached.RuntimeStatus
-		err error
+		err    error
 	}
 	finished := make(chan result, 1)
 	joined := false
@@ -125,9 +134,9 @@ func TestRuntimeGoalResourceRecoveryHandoffWaitsForSnapshot(t *testing.T) {
 func TestRuntimeGoalResourceRecoverySnapshotFailuresKeepExclusive(t *testing.T) {
 	failure := errors.New("snapshot publication failed")
 	for _, test := range []struct {
-		name string
+		name     string
 		snapshot runtimeprovider.ControlPlaneSnapshot
-		err error
+		err      error
 	}{
 		{name: "provider publication error", err: failure},
 		{name: "missing recovery session status"},
@@ -140,17 +149,19 @@ func TestRuntimeGoalResourceRecoverySnapshotFailuresKeepExclusive(t *testing.T) 
 			}
 			defer journal.Close()
 			called := false
-			instance := recoveryHandoffInstance{read: func(context.Context) (runtimeprovider.ControlPlaneSnapshot, error) {
-				called = true
-				reader, probeErr := goalresource.TryOpenReadOnly(ref, sessionID)
-				if reader != nil {
-					_ = reader.Close()
-				}
-				if !errors.Is(probeErr, goalresource.ErrJournalBusy) {
-					t.Errorf("snapshot callback was not protected by EX: %v", probeErr)
-				}
-				return test.snapshot, test.err
-			}}
+			instance := recoveryHandoffInstance{
+				read: func(context.Context) (runtimeprovider.ControlPlaneSnapshot, error) {
+					called = true
+					reader, probeErr := goalresource.TryOpenReadOnly(ref, sessionID)
+					if reader != nil {
+						_ = reader.Close()
+					}
+					if !errors.Is(probeErr, goalresource.ErrJournalBusy) {
+						t.Errorf("snapshot callback was not protected by EX: %v", probeErr)
+					}
+					return test.snapshot, test.err
+				},
+			}
 			_, err = recoveredRuntimeControlPlane(context.Background(), instance, "test", journal)
 			if err == nil || !called || (test.err != nil && !errors.Is(err, test.err)) {
 				t.Fatalf("failed recovery err=%v callback=%t", err, called)
@@ -207,24 +218,30 @@ func newRecoveryHandoffRecord(t *testing.T) (goalresource.Reference, string) {
 				"childId": "child", "jobId": "job", "attempt": 1, "workerEpoch": "epoch",
 			},
 		},
-		"repos": []any{map[string]any{"name": "repo"}},
+		"repos":           []any{map[string]any{"name": "repo"}},
 		"resume_draft_id": "",
 	})
 	write(launcherPath, map[string]any{
 		"piAutoGoal": map[string]any{
 			"resourceRecordVersion": goalresource.SchemaVersion,
-			"resourceRecordPath": recordPath,
-			"stateDirectory": piState,
-			"originBindings": []any{},
-			"repositoryBindings": []any{},
+			"resourceRecordPath":    recordPath,
+			"stateDirectory":        piState,
+			"originBindings":        []any{},
+			"repositoryBindings":    []any{},
 		},
 	})
 	sessionID := "session-11111111-1111-4111-8111-111111111111"
 	ref, err := goalresource.Init(goalresource.InitOptions{
-		ManifestPath: manifestPath, LauncherPath: launcherPath, RecordPath: recordPath, SessionID: sessionID,
+		ManifestPath: manifestPath,
+		LauncherPath: launcherPath,
+		RecordPath:   recordPath,
+		SessionID:    sessionID,
 		Roots: goalresource.Roots{
-			PiAutoState: piState, Config: configPath, ConfigSHA256: fmt.Sprintf("%x", sha256.Sum256(configData)),
-			AgentSessions: sessions, AgentWorkspaces: workspaces,
+			PiAutoState:     piState,
+			Config:          configPath,
+			ConfigSHA256:    fmt.Sprintf("%x", sha256.Sum256(configData)),
+			AgentSessions:   sessions,
+			AgentWorkspaces: workspaces,
 		},
 	})
 	if err != nil {

@@ -526,288 +526,325 @@ func runHostMonitor(
 		}
 		return goalJournal.Reserve("vm_identity", payload)
 	}
-	if goalJournal != nil {
-		vmLaunchKey := request.SessionID + "/" + request.LaunchNonce
-		err = goalJournal.RunReserved("vm_launch", vmLaunchKey, startRunnerAndRecordIdentity)
-	} else {
+	var relay hostMonitorRelay
+	var control hostMonitorControl
+	var runnerResult *hostRunnerResult
+	startupSettled := false
+	// Relay reattachment is an effect of this SAME still-pending launch, not
+	// authority to reuse a completed launch. Complete only after readiness and
+	// relay creation; publish ControlReady only after the completion is durable.
+	launch := func() error {
 		err = startRunnerAndRecordIdentity()
-	}
-	if err != nil {
-		startupErr := err
-		brokerCloseErr := closeBroker()
-		var cleanupErr error
-		if runner != nil {
-			// A non-nil runner paired with a startup error means a direct child may
-			// exist. Reaping uses bounded attempts but fails closed indefinitely: no
-			// terminal failure is published and no volume lease is released until an
-			// exact exit result is available.
-			var startupChildResult *hostRunnerResult
-			startupChildResult, cleanupErr = reapPartiallyStartedHostRunner(
-				runner,
-				func(attemptErr error) {
-					status.LastError = boundedHostMonitorError(
-						errors.Join(startupErr, attemptErr),
-						manifest.ControlToken,
-						manifest.SupervisorToken,
-						manifest.EgressToken,
-						manifest.LaunchNonce,
-					)
-					_ = persist(HostMonitorInitializing)
-				},
-			)
-			if (request.SchemaVersion == HostMonitorSchemaVersionV2 ||
-				request.SchemaVersion == HostMonitorSchemaVersionV3) &&
-				startupChildResult != nil {
-				// A partially-started child has no publishable process identity. Keep
-				// its exact exit separate from true no-child prelaunch evidence.
-				status.StartupChildReaped = true
-				status.RunnerExit = pointerTo(startupChildResult.Exit)
+		if err != nil {
+			startupSettled = true
+			startupErr := err
+			brokerCloseErr := closeBroker()
+			var cleanupErr error
+			if runner != nil {
+				// A non-nil runner paired with a startup error means a direct child may
+				// exist. Reaping uses bounded attempts but fails closed indefinitely: no
+				// terminal failure is published and no volume lease is released until an
+				// exact exit result is available.
+				var startupChildResult *hostRunnerResult
+				startupChildResult, cleanupErr = reapPartiallyStartedHostRunner(
+					runner,
+					func(attemptErr error) {
+						status.LastError = boundedHostMonitorError(
+							errors.Join(startupErr, attemptErr),
+							manifest.ControlToken,
+							manifest.SupervisorToken,
+							manifest.EgressToken,
+							manifest.LaunchNonce,
+						)
+						_ = persist(HostMonitorInitializing)
+					},
+				)
+				if (request.SchemaVersion == HostMonitorSchemaVersionV2 ||
+					request.SchemaVersion == HostMonitorSchemaVersionV3) &&
+					startupChildResult != nil {
+					// A partially-started child has no publishable process identity. Keep
+					// its exact exit separate from true no-child prelaunch evidence.
+					status.StartupChildReaped = true
+					status.RunnerExit = pointerTo(startupChildResult.Exit)
+				}
 			}
-		}
-		logErr := errors.Join(logFile.Sync(), logFile.Close())
-		closeErr := closeVolume()
-		cause := errors.Join(startupErr, cleanupErr, brokerCloseErr, logErr, closeErr)
-		status.LastError = boundedHostMonitorError(
-			cause,
-			manifest.ControlToken,
-			manifest.SupervisorToken,
-			manifest.EgressToken,
-			manifest.LaunchNonce,
-		)
-		persistErr := persist(HostMonitorFailed)
-		return errors.Join(
-			fmt.Errorf("start host monitor runner: %w", startupErr),
-			cleanupErr,
-			brokerCloseErr,
-			logErr,
-			closeErr,
-			persistErr,
-		)
-	}
-	status.Runner = pointerTo(runner.Identity())
-	status.RelayClosed = true
-	if err := persist(HostMonitorBooting); err != nil {
-		status.LastError = boundedHostMonitorError(
-			err,
-			manifest.ControlToken,
-			manifest.SupervisorToken,
-			manifest.EgressToken,
-			manifest.LaunchNonce,
-		)
-		persistRequired(HostMonitorStopping)
-		brokerCloseErr := closeBroker()
-		status.LastError = boundedHostMonitorError(
-			errors.Join(err, brokerCloseErr),
-			manifest.ControlToken,
-			manifest.SupervisorToken,
-			manifest.EgressToken,
-			manifest.LaunchNonce,
-		)
-		persistRequired(HostMonitorStopping)
-		forceErr := runner.ForceStop()
-		var cleanupErr error
-		for {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			result, attemptErr := runner.EnsureStopped(cleanupCtx)
-			cancel()
-			if result != nil {
-				status.RunnerExit = &result.Exit
-			}
-			if result != nil && attemptErr == nil {
-				status.RunnerReaped = true
-				cleanupErr = nil
-				break
-			}
-			if attemptErr == nil {
-				attemptErr = fmt.Errorf("external runner reaping returned no exact exit result")
-			}
-			cleanupErr = attemptErr
+			logErr := errors.Join(logFile.Sync(), logFile.Close())
+			closeErr := closeVolume()
+			cause := errors.Join(startupErr, cleanupErr, brokerCloseErr, logErr, closeErr)
 			status.LastError = boundedHostMonitorError(
-				errors.Join(err, brokerCloseErr, forceErr, cleanupErr),
+				cause,
 				manifest.ControlToken,
 				manifest.SupervisorToken,
 				manifest.EgressToken,
 				manifest.LaunchNonce,
 			)
-			_ = persist(HostMonitorFailed)
-			_ = runner.ForceStop()
-			time.Sleep(time.Second)
+			persistErr := persist(HostMonitorFailed)
+			return errors.Join(
+				fmt.Errorf("start host monitor runner: %w", startupErr),
+				cleanupErr,
+				brokerCloseErr,
+				logErr,
+				closeErr,
+				persistErr,
+			)
 		}
-		volumeCloseErr := closeVolume()
-		status.LastError = boundedHostMonitorError(
-			errors.Join(err, brokerCloseErr, forceErr, cleanupErr, volumeCloseErr),
-			manifest.ControlToken,
-			manifest.SupervisorToken,
-			manifest.EgressToken,
-			manifest.LaunchNonce,
-		)
-		persistRequired(HostMonitorFailed)
-		_ = logFile.Close()
-		return errors.Join(err, brokerCloseErr, forceErr, cleanupErr, volumeCloseErr)
-	}
+		status.Runner = pointerTo(runner.Identity())
+		status.RelayClosed = true
+		if err := persist(HostMonitorBooting); err != nil {
+			startupSettled = true
+			status.LastError = boundedHostMonitorError(
+				err,
+				manifest.ControlToken,
+				manifest.SupervisorToken,
+				manifest.EgressToken,
+				manifest.LaunchNonce,
+			)
+			persistRequired(HostMonitorStopping)
+			brokerCloseErr := closeBroker()
+			status.LastError = boundedHostMonitorError(
+				errors.Join(err, brokerCloseErr),
+				manifest.ControlToken,
+				manifest.SupervisorToken,
+				manifest.EgressToken,
+				manifest.LaunchNonce,
+			)
+			persistRequired(HostMonitorStopping)
+			forceErr := runner.ForceStop()
+			var cleanupErr error
+			for {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				result, attemptErr := runner.EnsureStopped(cleanupCtx)
+				cancel()
+				if result != nil {
+					status.RunnerExit = &result.Exit
+				}
+				if result != nil && attemptErr == nil {
+					status.RunnerReaped = true
+					cleanupErr = nil
+					break
+				}
+				if attemptErr == nil {
+					attemptErr = fmt.Errorf("external runner reaping returned no exact exit result")
+				}
+				cleanupErr = attemptErr
+				status.LastError = boundedHostMonitorError(
+					errors.Join(err, brokerCloseErr, forceErr, cleanupErr),
+					manifest.ControlToken,
+					manifest.SupervisorToken,
+					manifest.EgressToken,
+					manifest.LaunchNonce,
+				)
+				_ = persist(HostMonitorFailed)
+				_ = runner.ForceStop()
+				time.Sleep(time.Second)
+			}
+			volumeCloseErr := closeVolume()
+			status.LastError = boundedHostMonitorError(
+				errors.Join(err, brokerCloseErr, forceErr, cleanupErr, volumeCloseErr),
+				manifest.ControlToken,
+				manifest.SupervisorToken,
+				manifest.EgressToken,
+				manifest.LaunchNonce,
+			)
+			persistRequired(HostMonitorFailed)
+			_ = logFile.Close()
+			return errors.Join(err, brokerCloseErr, forceErr, cleanupErr, volumeCloseErr)
+		}
 
-	var relay hostMonitorRelay
-	var control hostMonitorControl
-	var runnerResult *hostRunnerResult
+		readinessCtx, cancelReadiness := context.WithTimeout(ctx, profile.ReadinessTimeout())
+		control, err = deps.newControl(manifest)
+		if err == nil {
+			var handshake guestcontrol.Handshake
+			requireDirectNetwork := profile.Network.RequireReadyBeforePublish &&
+				profile.Schema != ProfileSchemaV3
+			handshake, err = waitForHostGuest(
+				readinessCtx,
+				control,
+				requireDirectNetwork,
+				runner.Done(),
+				&runnerResult,
+				broker,
+			)
+			if err == nil {
+				err = validateHostMonitorGuestReadiness(
+					request,
+					profile,
+					manifest,
+					volume,
+					handshake,
+				)
+			}
+			if err == nil && goalJournal != nil {
+				payload, marshalErr := json.Marshal(map[string]any{
+					"session_id":    request.SessionID,
+					"guest_boot_id": handshake.GuestBootID,
+					"cid":           request.CIDLease.CID,
+					"volume_id":     request.VolumeID,
+					"launch_nonce":  request.LaunchNonce,
+				})
+				if marshalErr != nil {
+					err = marshalErr
+				} else if reserveErr := goalJournal.Reserve("vm_boot", payload); reserveErr != nil {
+					err = fmt.Errorf("reserve guest boot identity before readiness: %w", reserveErr)
+				}
+			}
+			var worktreeKeys []goalresource.ResourceKey
+			if err == nil && goalJournal != nil {
+				worktreeKeys, err = reserveHostMonitorGuestWorktrees(
+					readinessCtx,
+					stateDir,
+					request,
+					profile,
+					goalJournal,
+				)
+			}
+			if err == nil &&
+				(request.SchemaVersion == HostMonitorSchemaVersionV2 ||
+					request.SchemaVersion == HostMonitorSchemaVersionV3) {
+				importInput := func() error { return importHostMonitorGitInput(readinessCtx, stateDir, request, control) }
+				if goalJournal != nil && len(worktreeKeys) > 0 {
+					err = goalJournal.RunReservedBatch(worktreeKeys, importInput)
+				} else {
+					err = importInput()
+				}
+			}
+			if err == nil {
+				err = hostEgressBrokerHealth(broker)
+			}
+			frontendToken := ""
+			if err == nil {
+				frontendToken, err = newProviderSecret()
+				if err == nil && frontendToken == handshake.EventToken {
+					err = fmt.Errorf("host and guest frontend credentials must be distinct")
+				}
+			}
+			if err == nil {
+				secret := HostMonitorGuestSecret{
+					SchemaVersion:   HostMonitorSchemaVersionV1,
+					MonitorID:       request.MonitorID,
+					SessionID:       request.SessionID,
+					Generation:      handshake.Generation,
+					IncarnationID:   handshake.IncarnationID,
+					EventToken:      frontendToken,
+					GuestEventToken: handshake.EventToken,
+				}
+				if secretErr := WriteHostMonitorGuestSecret(
+					stateDir,
+					request,
+					secret,
+				); secretErr != nil {
+					err = fmt.Errorf(
+						"persist authenticated guest control credential: %w",
+						secretErr,
+					)
+				} else if verifyErr := VerifyCIDLease(
+					readinessCtx,
+					request.CIDLeaseRoot,
+					request.CIDLease,
+					profile.VSock.CIDMin,
+					profile.VSock.CIDMax,
+				); verifyErr != nil {
+					err = fmt.Errorf(
+						"reverify host monitor CID lease before publication: %w",
+						verifyErr,
+					)
+				} else {
+					if goalJournal != nil {
+						err = reserveHostMonitorRelayPath(
+							goalJournal,
+							request.SessionID,
+							layout.RelayPath,
+						)
+					}
+					createRelay := func() error {
+						reserve := func() error { return reserveHostMonitorRelayPath(goalJournal, request.SessionID, layout.RelayPath) }
+						if goalJournal == nil {
+							reserve = nil
+						}
+						return allocateRelayWithReservation(
+							layout.RelayPath,
+							reserve,
+							func() error {
+								var createErr error
+								relay, createErr = deps.newRelay(layout.RelayPath, control)
+								return createErr
+							},
+						)
+					}
+					if err == nil {
+						if goalJournal == nil {
+							err = createRelay()
+						} else if goalJournal.HasCompletion("relay", layout.RelayPath) {
+							err = goalJournal.RunSessionOwnedRelay(
+								layout.RelayPath,
+								request.SessionID,
+								request.LaunchNonce,
+								createRelay,
+							)
+						} else {
+							err = goalJournal.RunReserved("relay", layout.RelayPath, createRelay)
+						}
+					}
+					if err == nil {
+						if configurable, ok := relay.(interface {
+							ConfigureSubagents(
+								string, string, string, *guestcontrol.HostSubagentRuntime, ...string,
+							) error
+						}); ok {
+							err = configurable.ConfigureSubagents(
+								request.SessionID, frontendToken, handshake.EventToken,
+								request.HostSubagents,
+								stateDir,
+							)
+						}
+					}
+					if err == nil {
+						err = hostEgressBrokerHealth(broker)
+					}
+					if err == nil {
+						guestIdentity := publicHostGuestIdentity(handshake)
+						status.Guest = &guestIdentity
+						status.Endpoint = &runtimeprovider.Endpoint{
+							Transport: "unix",
+							Address:   relay.Path(),
+						}
+						status.RelayClosed = false
+						// Publication happens outside the pending launch transaction.
+					}
+				}
+			}
+		}
+		cancelReadiness()
+		return err
+	}
+	if goalJournal != nil {
+		vmLaunchKey := request.SessionID + "/" + request.LaunchNonce
+		err = goalJournal.RunReserved("vm_launch", vmLaunchKey, launch)
+	} else {
+		err = launch()
+	}
+	if startupSettled {
+		return err
+	}
+	if err != nil && runner == nil {
+		// A refused reservation never entered startup. Close only resources this
+		// monitor actually opened; there is no runner or relay to tear down.
+		cause := errors.Join(err, closeBroker(), logFile.Sync(), logFile.Close(), closeVolume())
+		status.LastError = boundedHostMonitorError(
+			cause, manifest.ControlToken, manifest.SupervisorToken,
+			manifest.EgressToken, manifest.LaunchNonce,
+		)
+		return errors.Join(cause, persist(HostMonitorFailed))
+	}
+	if err == nil {
+		// Keep the inherited outer session OFD lock exclusive through parent
+		// ControlPlaneSnapshot publication, as for fresh session creation.
+		err = persist(HostMonitorControlReady)
+	}
 	terminalState := HostMonitorStopped
 	stopRequested := false
 	forced := false
 	cause := error(nil)
-
-	readinessCtx, cancelReadiness := context.WithTimeout(ctx, profile.ReadinessTimeout())
-	control, err = deps.newControl(manifest)
-	if err == nil {
-		var handshake guestcontrol.Handshake
-		requireDirectNetwork := profile.Network.RequireReadyBeforePublish &&
-			profile.Schema != ProfileSchemaV3
-		handshake, err = waitForHostGuest(
-			readinessCtx,
-			control,
-			requireDirectNetwork,
-			runner.Done(),
-			&runnerResult,
-			broker,
-		)
-		if err == nil {
-			err = validateHostMonitorGuestReadiness(request, profile, manifest, volume, handshake)
-		}
-		if err == nil && goalJournal != nil {
-			payload, marshalErr := json.Marshal(map[string]any{
-				"session_id":    request.SessionID,
-				"guest_boot_id": handshake.GuestBootID,
-				"cid":           request.CIDLease.CID,
-				"volume_id":     request.VolumeID,
-				"launch_nonce":  request.LaunchNonce,
-			})
-			if marshalErr != nil {
-				err = marshalErr
-			} else if reserveErr := goalJournal.Reserve("vm_boot", payload); reserveErr != nil {
-				err = fmt.Errorf("reserve guest boot identity before readiness: %w", reserveErr)
-			}
-		}
-		var worktreeKeys []goalresource.ResourceKey
-		if err == nil && goalJournal != nil {
-			worktreeKeys, err = reserveHostMonitorGuestWorktrees(
-				readinessCtx,
-				stateDir,
-				request,
-				profile,
-				goalJournal,
-			)
-		}
-		if err == nil &&
-			(request.SchemaVersion == HostMonitorSchemaVersionV2 ||
-				request.SchemaVersion == HostMonitorSchemaVersionV3) {
-			importInput := func() error { return importHostMonitorGitInput(readinessCtx, stateDir, request, control) }
-			if goalJournal != nil && len(worktreeKeys) > 0 {
-				err = goalJournal.RunReservedBatch(worktreeKeys, importInput)
-			} else {
-				err = importInput()
-			}
-		}
-		if err == nil {
-			err = hostEgressBrokerHealth(broker)
-		}
-		frontendToken := ""
-		if err == nil {
-			frontendToken, err = newProviderSecret()
-			if err == nil && frontendToken == handshake.EventToken {
-				err = fmt.Errorf("host and guest frontend credentials must be distinct")
-			}
-		}
-		if err == nil {
-			secret := HostMonitorGuestSecret{
-				SchemaVersion:   HostMonitorSchemaVersionV1,
-				MonitorID:       request.MonitorID,
-				SessionID:       request.SessionID,
-				Generation:      handshake.Generation,
-				IncarnationID:   handshake.IncarnationID,
-				EventToken:      frontendToken,
-				GuestEventToken: handshake.EventToken,
-			}
-			if secretErr := WriteHostMonitorGuestSecret(
-				stateDir,
-				request,
-				secret,
-			); secretErr != nil {
-				err = fmt.Errorf("persist authenticated guest control credential: %w", secretErr)
-			} else if verifyErr := VerifyCIDLease(
-				readinessCtx,
-				request.CIDLeaseRoot,
-				request.CIDLease,
-				profile.VSock.CIDMin,
-				profile.VSock.CIDMax,
-			); verifyErr != nil {
-				err = fmt.Errorf(
-					"reverify host monitor CID lease before publication: %w",
-					verifyErr,
-				)
-			} else {
-				if goalJournal != nil {
-					err = reserveHostMonitorRelayPath(
-						goalJournal,
-						request.SessionID,
-						layout.RelayPath,
-					)
-				}
-				createRelay := func() error {
-					reserve := func() error { return reserveHostMonitorRelayPath(goalJournal, request.SessionID, layout.RelayPath) }
-					if goalJournal == nil {
-						reserve = nil
-					}
-					return allocateRelayWithReservation(layout.RelayPath, reserve, func() error {
-						var createErr error
-						relay, createErr = deps.newRelay(layout.RelayPath, control)
-						return createErr
-					})
-				}
-				if err == nil {
-					if goalJournal == nil {
-						err = createRelay()
-					} else if goalJournal.HasCompletion("relay", layout.RelayPath) {
-						err = goalJournal.RunSessionOwnedRelay(
-							layout.RelayPath,
-							request.SessionID,
-							request.LaunchNonce,
-							createRelay,
-						)
-					} else {
-						err = goalJournal.RunReserved("relay", layout.RelayPath, createRelay)
-					}
-				}
-				if err == nil {
-					if configurable, ok := relay.(interface {
-						ConfigureSubagents(
-							string, string, string, *guestcontrol.HostSubagentRuntime, ...string,
-						) error
-					}); ok {
-						err = configurable.ConfigureSubagents(
-							request.SessionID, frontendToken, handshake.EventToken,
-							request.HostSubagents,
-							stateDir,
-						)
-					}
-				}
-				if err == nil {
-					err = hostEgressBrokerHealth(broker)
-				}
-				if err == nil {
-					guestIdentity := publicHostGuestIdentity(handshake)
-					status.Guest = &guestIdentity
-					status.Endpoint = &runtimeprovider.Endpoint{
-						Transport: "unix",
-						Address:   relay.Path(),
-					}
-					status.RelayClosed = false
-					// The monitor inherits the outer session OFD lock. Keep it exclusive
-					// until the owning CLI durably appends the session creator completion
-					// and downgrades that same lock after ControlPlaneSnapshot publication.
-					err = persist(HostMonitorControlReady)
-				}
-			}
-		}
-	}
-	cancelReadiness()
 	if err != nil {
 		if ctx.Err() != nil {
 			stopRequested = true

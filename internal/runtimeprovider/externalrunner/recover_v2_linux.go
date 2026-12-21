@@ -155,7 +155,11 @@ func (p *Provider) recoverV2(
 				"generations",
 				fmt.Sprintf("generation-%020d", committed.FromGeneration),
 			)
-			if err := validateGitGenerationRecovery(layout, archive, committed); err != nil {
+			if err := validateGitGenerationRecovery(
+				layout,
+				archive,
+				committed,
+			); err != nil {
 				return nil, err
 			}
 			if err := syncDirectory(layout.RuntimeDir); err != nil {
@@ -178,7 +182,7 @@ func (p *Provider) recoverV2(
 				"external v2 runtime lacks dead terminal generation evidence for recovery",
 			)
 		}
-		recovery, err = newGenerationRecovery(ctx, oldRequest, profile)
+		recovery, err = newGenerationRecovery(ctx, oldRequest, profile, goalJournals...)
 		if err != nil {
 			return nil, err
 		}
@@ -228,14 +232,24 @@ func (p *Provider) recoverV2(
 		"generations",
 		fmt.Sprintf("generation-%020d", recovery.FromGeneration),
 	)
-	if err := validateGitGenerationRecovery(layout, archive, recovery); err != nil {
+	if err := validateGitGenerationRecovery(
+		layout,
+		archive,
+		recovery,
+	); err != nil {
 		return nil, err
 	}
 	// Also settles an interrupted atomic intent replacement before any mutation.
 	if err := syncDirectory(layout.RuntimeDir); err != nil {
 		return nil, err
 	}
-	if rolled, err := p.rollFailedGeneration(ctx, layout, archive, recovery, profile); err != nil {
+	if rolled, err := p.rollFailedGeneration(
+		ctx,
+		layout,
+		archive,
+		recovery,
+		profile,
+		goalJournals...); err != nil {
 		return nil, err
 	} else if rolled {
 		return p.recoverV2(ctx, manifestSessionID, stateDir, profileName, goalJournals...)

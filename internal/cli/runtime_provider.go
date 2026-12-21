@@ -542,10 +542,15 @@ func prepareDetachedRuntimeRequest(
 		realPaths := true
 		req.RealPaths = &realPaths
 	}
-	return runtimeprovider.Request{
+	runtimeRequest := runtimeprovider.Request{
 		SessionID: sessionID, Provider: profile.Provider, Profile: profileName,
-		StateDir: stateDir, Session: req, GoalResource: goalReference, GoalJournal: goalJournal,
-	}, configPath, cfg, nil
+		StateDir: stateDir, Session: req, GoalResource: goalReference,
+	}
+	if goalJournal != nil {
+		// An absent optional journal must be a nil interface, not a typed nil.
+		runtimeRequest.GoalJournal = goalJournal
+	}
+	return runtimeRequest, configPath, cfg, nil
 }
 
 func validateGoalResourceRuntimeRoots(
@@ -851,7 +856,7 @@ func recoverDetachedSession(
 	}
 	manifest, inferred, err := runtimeManifestForDetachedSession(sessionID, stateDir)
 	if errors.Is(err, errLegacyRuntimeProviderIdentity) {
-		if len(goalResourceRecord) > 0 && strings.TrimSpace(goalResourceRecord[0]) != "" {
+		if len(goalResourceRecord) > 0 {
 			return detached.RuntimeStatus{}, fmt.Errorf(
 				"legacy runtime session has no authenticated prior Goal resource context; automatic Resume backfill is refused",
 			)
@@ -863,7 +868,12 @@ func recoverDetachedSession(
 	}
 	var goalReference *runtimeprovider.GoalResourceReference
 	var goalJournal *goalresource.Journal
-	if len(goalResourceRecord) > 0 && strings.TrimSpace(goalResourceRecord[0]) != "" {
+	if len(goalResourceRecord) > 0 {
+		if strings.TrimSpace(goalResourceRecord[0]) == "" {
+			return detached.RuntimeStatus{}, fmt.Errorf(
+				"Goal Resume requires a nonempty resource record",
+			)
+		}
 		if manifest.GoalResource == nil {
 			return detached.RuntimeStatus{}, fmt.Errorf(
 				"legacy runtime manifest cannot be backfilled with a Goal resource record",
@@ -877,13 +887,8 @@ func recoverDetachedSession(
 		if inspectErr != nil {
 			return detached.RuntimeStatus{}, inspectErr
 		}
-		if record.PriorRecord == nil ||
-			record.PriorRecord.Path != manifest.GoalResource.RecordPath ||
-			record.PriorRecord.HeaderDigest != manifest.GoalResource.HeaderDigest ||
-			record.PriorRecord.Manifest.Path != manifest.GoalResource.ManifestPath {
-			return detached.RuntimeStatus{}, fmt.Errorf(
-				"Goal Resume resource record does not extend the exact manifest-bound prior record",
-			)
+		if err := validateGoalRecoveryReference(ref, record, manifest.GoalResource); err != nil {
+			return detached.RuntimeStatus{}, err
 		}
 		configPath, _ := findDetachedSupervisorConfigPath()
 		configPath, err = filepath.Abs(configPath)
@@ -909,6 +914,13 @@ func recoverDetachedSession(
 			return detached.RuntimeStatus{}, err
 		}
 		defer goalJournal.Close()
+		if err := validateGoalRecoveryReference(
+			ref,
+			goalJournal.Record(),
+			manifest.GoalResource,
+		); err != nil {
+			return detached.RuntimeStatus{}, err
+		}
 		if err := validateGoalResourceRuntimeRoots(
 			goalJournal.Record(),
 			configPath,
@@ -943,6 +955,12 @@ func recoverDetachedSession(
 	if err != nil {
 		return detached.RuntimeStatus{}, err
 	}
+	recoveryContext := runtimeprovider.RecoveryContext{GoalResource: goalReference}
+	if goalJournal != nil {
+		// Do not put a typed nil *Journal into the optional handle interface:
+		// the controller correctly rejects a handle without an exact reference.
+		recoveryContext.GoalJournal = goalJournal
+	}
 	instance, err := (runtimeprovider.Controller{
 		CleanupTimeout: detachedRuntimeCleanupTimeout,
 	}).Recover(
@@ -950,12 +968,42 @@ func recoverDetachedSession(
 		selected,
 		stateDir,
 		manifest,
-		runtimeprovider.RecoveryContext{GoalResource: goalReference, GoalJournal: goalJournal},
+		recoveryContext,
 	)
 	if err != nil {
 		return detached.RuntimeStatus{}, err
 	}
 	return recoveredRuntimeControlPlane(ctx, instance, manifest.Provider, goalJournal)
+}
+
+// validateGoalRecoveryReference accepts either the next authenticated lineage
+// entry or the exact already-persisted entry when recovery failed after binding
+// it. Inspect/Open still authenticate the entire record, lineage and origins;
+// runtime-root/config validation remains mandatory for both cases.
+func validateGoalRecoveryReference(
+	ref goalresource.Reference,
+	record goalresource.Record,
+	bound *runtimeprovider.GoalResourceReference,
+) error {
+	if bound != nil {
+		if ref.ManifestPath == bound.ManifestPath && ref.LauncherPath == bound.LauncherPath &&
+			ref.RecordPath == bound.RecordPath && ref.HeaderDigest == bound.HeaderDigest {
+			return nil
+		}
+		if record.PriorRecord != nil &&
+			record.PriorRecord.Path == bound.RecordPath &&
+			record.PriorRecord.HeaderDigest == bound.HeaderDigest &&
+			record.PriorRecord.Manifest.Path == bound.ManifestPath &&
+			filepath.Join(
+				filepath.Dir(record.PriorRecord.Manifest.Path),
+				goalresource.LauncherName,
+			) == bound.LauncherPath {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"Goal Resume resource record is neither the exact current record nor its authenticated successor",
+	)
 }
 
 // recoveredRuntimeControlPlane keeps the Goal transaction exclusive through

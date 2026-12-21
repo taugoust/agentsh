@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
 )
 
@@ -22,8 +23,12 @@ func newGenerationRecovery(
 	ctx context.Context,
 	old HostMonitorRequest,
 	profile Profile,
+	goalJournals ...*goalresource.Journal,
 ) (v2RecoveryRecord, error) {
 	var record v2RecoveryRecord
+	if old.GoalResource != nil && (len(goalJournals) == 0 || goalJournals[0] == nil) {
+		return record, fmt.Errorf("Goal generation recovery requires its authenticated journal")
+	}
 	secrets := make([]string, 4)
 	for index := range secrets {
 		secret, err := newProviderSecret()
@@ -51,13 +56,19 @@ func newGenerationRecovery(
 		profile.VSock.CIDMin,
 		profile.VSock.CIDMax,
 	); err != nil {
-		lease, err = AllocateCID(
-			ctx,
-			old.CIDLeaseRoot,
-			old.SessionID,
-			profile.VSock.CIDMin,
-			profile.VSock.CIDMax,
-		)
+		if len(goalJournals) > 0 && goalJournals[0] != nil {
+			// Use the SAME launch nonce in the CID WAL and the generation intent.
+			// Reservation must precede even creation of the replacement lease root.
+			lease, err = allocateCIDWithGoalJournal(
+				ctx, old.CIDLeaseRoot, old.SessionID,
+				profile.VSock.CIDMin, profile.VSock.CIDMax, secrets[0], goalJournals[0],
+			)
+		} else {
+			lease, err = AllocateCID(
+				ctx, old.CIDLeaseRoot, old.SessionID,
+				profile.VSock.CIDMin, profile.VSock.CIDMax,
+			)
+		}
 		if err != nil {
 			return record, fmt.Errorf("allocate resumed external runner CID: %w", err)
 		}
@@ -229,6 +240,7 @@ func (p *Provider) rollFailedGeneration(
 	archive string,
 	record v2RecoveryRecord,
 	profile Profile,
+	goalJournals ...*goalresource.Journal,
 ) (bool, error) {
 	current, err := ReadHostMonitorRequest(layout.StateDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -266,9 +278,19 @@ func (p *Provider) rollFailedGeneration(
 	if err := snapshotGenerationRecovery(archive, record); err != nil {
 		return false, err
 	}
-	next, err := newGenerationRecovery(ctx, current, profile)
+	next, err := newGenerationRecovery(ctx, current, profile, goalJournals...)
 	if err != nil {
 		return false, err
+	}
+	if len(goalJournals) > 0 && goalJournals[0] != nil {
+		if err := reserveRecoveryResources(
+			goalJournals[0],
+			layout.StateDir,
+			profile,
+			next.Request,
+		); err != nil {
+			return false, err
+		}
 	}
 	if err := writeGenerationRecovery(
 		filepath.Join(layout.RuntimeDir, v2RecoveryRecordName),
