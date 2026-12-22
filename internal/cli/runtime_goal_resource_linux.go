@@ -298,7 +298,7 @@ func newRuntimeGoalResourceInspectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			journal, err := goalresource.OpenReadOnly(ref, sessionID)
+			journal, err := goalresource.TryOpenReadOnly(ref, sessionID)
 			if err != nil {
 				return goalRecordReadError(err)
 			}
@@ -325,7 +325,7 @@ func newRuntimeGoalResourceProbeCmd() *cobra.Command {
 			if recordPath == "" || sessionID == "" || !jsonOutput {
 				return fmt.Errorf("--record, --session-id, and --json are required")
 			}
-			journal, err := openGoalResourceDiagnostic(recordPath, sessionID, true)
+			journal, err := openGoalResourceDiagnostic(recordPath, sessionID)
 			if err != nil {
 				return err
 			}
@@ -366,7 +366,7 @@ func newRuntimeGoalResourceReportCmd() *cobra.Command {
 			if recordPath == "" || sessionID == "" || !jsonOutput {
 				return fmt.Errorf("--record, --session-id, and --json are required")
 			}
-			journal, err := openGoalResourceDiagnostic(recordPath, sessionID, false)
+			journal, err := openGoalResourceDiagnostic(recordPath, sessionID)
 			if err != nil {
 				return err
 			}
@@ -391,17 +391,12 @@ func newRuntimeGoalResourceReportCmd() *cobra.Command {
 	return cmd
 }
 
-func openGoalResourceDiagnostic(path, sessionID string, try bool) (*goalresource.Journal, error) {
+func openGoalResourceDiagnostic(path, sessionID string) (*goalresource.Journal, error) {
 	ref, err := referenceForRecord(path)
 	if err != nil {
 		return nil, goalRecordReadError(err)
 	}
-	var journal *goalresource.Journal
-	if try {
-		journal, err = goalresource.TryOpenReadOnly(ref, sessionID)
-	} else {
-		journal, err = goalresource.OpenReadOnly(ref, sessionID)
-	}
+	journal, err := goalresource.TryOpenReadOnly(ref, sessionID)
 	if err != nil {
 		return nil, goalRecordReadError(err)
 	}
