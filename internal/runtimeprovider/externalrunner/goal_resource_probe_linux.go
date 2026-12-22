@@ -1423,7 +1423,10 @@ func probeVolumeResource(
 	boot string,
 	refs map[string]goalresource.Reference,
 ) (string, string, map[string]any) {
-	launches := matchingLaunches(record, r.SessionID, r.VolumeID, r.Generation, 0, "")
+	// A volume can be reused by later VM generations. Treat any recorded
+	// launch for this exact session and volume as an owner before inspecting the
+	// shared allocator, even when this reservation names an older generation.
+	launches := matchingLaunches(record, r.SessionID, r.VolumeID, 0, 0, "")
 	if len(launches) == 0 {
 		return "unknown", "volume has no exact recorded VM launch scope", nil
 	}
@@ -1496,7 +1499,7 @@ func matchingLaunches(
 			continue
 		}
 		if r.SessionID == sessionID && (volumeID == "" || r.VolumeID == volumeID) &&
-			(volumeID == "" || r.Generation == generation) &&
+			(generation == 0 || r.Generation == generation) &&
 			(cid == 0 || r.CID == cid) &&
 			(holder == "" || r.HolderNonce == holder) {
 			out = append(out, r)

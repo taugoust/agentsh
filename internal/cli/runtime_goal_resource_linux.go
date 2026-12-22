@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -13,12 +14,15 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/nethelper"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/externalrunner"
 	"github.com/spf13/cobra"
 )
+
+const goalResourceDiagnosticTimeout = 5 * time.Second
 
 func newRuntimeGoalResourceCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -334,8 +338,13 @@ func newRuntimeGoalResourceProbeCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("read current host boot identity: %w", err)
 			}
-			probe, err := externalrunner.ProbeGoalResources(
+			diagnosticCtx, cancel := context.WithTimeout(
 				cmd.Context(),
+				goalResourceDiagnosticTimeout,
+			)
+			defer cancel()
+			probe, err := externalrunner.ProbeGoalResources(
+				diagnosticCtx,
 				journal.Record(),
 				journal.RecordSHA256(),
 				boot,
@@ -372,8 +381,13 @@ func newRuntimeGoalResourceReportCmd() *cobra.Command {
 			}
 			defer journal.Close()
 			boot, _ := goalresource.CurrentHostBootID()
-			report := externalrunner.ReportGoalResources(
+			diagnosticCtx, cancel := context.WithTimeout(
 				cmd.Context(),
+				goalResourceDiagnosticTimeout,
+			)
+			defer cancel()
+			report := externalrunner.ReportGoalResources(
+				diagnosticCtx,
 				journal.Record(),
 				journal.RecordSHA256(),
 				boot,

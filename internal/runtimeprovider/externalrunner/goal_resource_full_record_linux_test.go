@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -613,6 +614,237 @@ func TestFullAuthenticatedRetiredGoalRecordWithRetainedMetadata(t *testing.T) {
 	if _, ok := goalresource.CreatorCompletion(record, "vm_launch", vmLaunchKey); !ok {
 		t.Fatal("full record lacks the VM creator completion row")
 	}
+
+	t.Run("allocator contention and resumed generation stay conservative", func(t *testing.T) {
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writer, err := goalresource.Open(ref, request.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		query := func(_ context.Context, kind, _ string) (unitObservation, error) {
+			manager := "system"
+			if kind == "session" {
+				manager = "user"
+			}
+			return unitObservation{
+				manager: manager, loadState: "not-found", activeState: "inactive", job: "0",
+			}, nil
+		}
+		checkDiagnostics := func(phase, volumeStatus string, probeMustFail bool) {
+			t.Helper()
+			record := writer.Record()
+			probeCtx, cancelProbe := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			probe, probeErr := probeGoalResourcesWithUnitQuery(
+				probeCtx, record, writer.RecordSHA256(), bootID, query,
+			)
+			cancelProbe()
+			if probeMustFail {
+				if probeErr == nil || probe.Kind != "" || len(probe.Checks) != 0 {
+					t.Fatalf(
+						"%s emitted an absence certificate for present/unknown resources: probe=%+v err=%v",
+						phase,
+						probe,
+						probeErr,
+					)
+				}
+			} else {
+				if probeErr != nil || len(probe.Checks) != len(record.Resources) {
+					t.Fatalf(
+						"%s probe rows=%d, authenticated record rows=%d, err=%v",
+						phase,
+						len(probe.Checks),
+						len(record.Resources),
+						probeErr,
+					)
+				}
+				for i, row := range probe.Checks {
+					if row.Sequence != uint64(i+1) {
+						t.Fatalf("%s probe row[%d] sequence=%d", phase, i, row.Sequence)
+					}
+				}
+			}
+			reportCtx, cancelReport := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			report := reportGoalResourcesWithUnitQuery(
+				reportCtx, record, writer.RecordSHA256(), bootID, query,
+			)
+			cancelReport()
+			if len(report.Entries) != len(record.Resources) {
+				t.Fatalf(
+					"%s report rows=%d, authenticated record rows=%d",
+					phase,
+					len(report.Entries),
+					len(record.Resources),
+				)
+			}
+			volumeSeen := false
+			for i, row := range report.Entries {
+				if row.Sequence != uint64(i+1) {
+					t.Fatalf("%s report row[%d] sequence=%d", phase, i, row.Sequence)
+				}
+				if row.Kind == "volume" {
+					volumeSeen = true
+					if row.Status != volumeStatus {
+						t.Fatalf(
+							"%s volume status=%q detail=%q; want %q",
+							phase,
+							row.Status,
+							row.Detail,
+							volumeStatus,
+						)
+					}
+				}
+			}
+			if !volumeSeen {
+				t.Fatalf("%s report omitted authenticated volume row", phase)
+			}
+		}
+
+		allocatorWriter, err := acquireWorkspaceVolumeLock(
+			context.Background(), volumeLayout, unix.LOCK_EX,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if allocatorWriter != nil {
+				_ = allocatorWriter.Close()
+			}
+		}()
+		closeAllocator := func() {
+			t.Helper()
+			err := allocatorWriter.Close()
+			allocatorWriter = nil
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkDiagnostics("retired generation with allocator writer held", "unknown", true)
+		closeAllocator()
+		checkDiagnostics("retired generation after allocator release", "gone", false)
+
+		resumedNonce, err := newProviderSecret()
+		if err != nil {
+			t.Fatal(err)
+		}
+		resumedGeneration := request.ExpectedGuestGeneration + 1
+		resumedArchive := filepath.Join(
+			layout.RuntimeDir,
+			"generations",
+			fmt.Sprintf("generation-%020d", resumedGeneration),
+			"host",
+		)
+		executable, err := os.Readlink("/proc/self/exe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, hostBoot, err := detached.CurrentProcessIdentity(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		starttime, err := strconv.ParseUint(start, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resumedVolume := mustJSON(t, map[string]any{
+			"session_id": request.SessionID, "volume_id": volumeID,
+			"volume_path": volumePath, "artifact_path": artifactRoot,
+			"generation": resumedGeneration,
+		})
+		resumedVolumeKey, err := goalresource.ValidateResourceForSession(
+			"volume", resumedVolume, request.SessionID,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Reserve("volume", resumedVolume); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.RunReserved(
+			"volume",
+			resumedVolumeKey,
+			func() error { return os.Mkdir(volumePath, 0o700) },
+		); err != nil {
+			t.Fatal(err)
+		}
+		resumedKey := request.SessionID + "/" + resumedNonce
+		if err := writer.Reserve("vm_launch", mustJSON(t, map[string]any{
+			"session_id": request.SessionID, "launch_nonce": resumedNonce,
+			"runner_path": executable, "runtime_dir": layout.RuntimeDir,
+			"monitor_status_path": layout.StatusPath, "cid": request.CIDLease.CID,
+			"volume_id": request.VolumeID, "holder_nonce": request.CIDLease.LeaseID,
+			"generation": resumedGeneration, "record_header_digest": ref.HeaderDigest,
+			"generation_archive_host_path": resumedArchive,
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.RunReserved(
+			"vm_launch",
+			resumedKey,
+			func() error { return nil },
+		); err != nil {
+			t.Fatal(err)
+		}
+		// Use distinct real processes: PID is part of the authenticated resource
+		// key, so one process cannot stand in for two different launch roles.
+		fixtureRoot := t.TempDir()
+		ready := filepath.Join(fixtureRoot, "runner-ready")
+		release := filepath.Join(fixtureRoot, "runner-release")
+		runner := exec.Command(
+			os.Args[0],
+			"-test.run=^TestGoalResourceProbeCreatorProcessFixture$",
+		)
+		runner.Env = append(os.Environ(),
+			"AGENTSH_TEST_GOALRESOURCE_PROBE_CREATOR=1",
+			"AGENTSH_TEST_GOALRESOURCE_PROBE_READY="+ready,
+			"AGENTSH_TEST_GOALRESOURCE_PROBE_RELEASE="+release,
+		)
+		if err := runner.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.WriteFile(release, []byte("release"), 0o600)
+			_ = runner.Process.Kill()
+			_ = runner.Wait()
+		})
+		waitProbeCreatorFile(t, ready)
+		for _, role := range []string{"host-monitor", "runner"} {
+			pid, processStart, processBoot := os.Getpid(), starttime, hostBoot
+			if role == "runner" {
+				pid = runner.Process.Pid
+				identity, boot, err := detached.CurrentProcessIdentity(pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				processStart, err = strconv.ParseUint(identity, 10, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				processBoot = boot
+			}
+			if err := writer.Reserve("vm_identity", mustJSON(t, map[string]any{
+				"session_id": request.SessionID, "launch_nonce": resumedNonce,
+				"pid": pid, "starttime": processStart, "host_boot_id": processBoot,
+				"exe_path": executable, "process_role": role, "process_uid": os.Getuid(),
+			})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.DowngradeToShared(); err != nil {
+			t.Fatal(err)
+		}
+		allocatorWriter, err = acquireWorkspaceVolumeLock(
+			context.Background(), volumeLayout, unix.LOCK_EX,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDiagnostics("resumed generation with allocator writer held", "present", true)
+		closeAllocator()
+		checkDiagnostics("resumed generation after allocator release", "present", true)
+	})
 }
 
 func newAuthenticatedProbeReference(
