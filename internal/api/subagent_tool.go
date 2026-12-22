@@ -708,9 +708,9 @@ func validateSpawnSubagentRequest(
 	if hasDisposition {
 		action := strings.TrimSpace(req.Action)
 		switch action {
-		case "review", "apply", "discard":
+		case "review", "apply", "discard", "publish":
 		default:
-			return "", nil, errors.New("Draft disposition action must be review, apply, or discard")
+			return "", nil, errors.New("Draft disposition action must be review, apply, discard, or publish")
 		}
 		draftID := strings.TrimSpace(req.DraftID)
 		if !strings.HasPrefix(draftID, "session-") {
