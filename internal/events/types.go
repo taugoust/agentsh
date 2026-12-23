@@ -27,6 +27,7 @@ const (
 	EventDNSRedirect             EventType = "dns_redirect"
 	EventConnectRedirect         EventType = "connect_redirect"
 	EventConnectRedirectFallback EventType = "connect_redirect_fallback"
+	EventTorControl              EventType = "tor_control"
 )
 
 // Process operation events.
@@ -205,6 +206,7 @@ var EventCategory = map[EventType]string{
 	EventDNSRedirect:             "network",
 	EventConnectRedirect:         "network",
 	EventConnectRedirectFallback: "network",
+	EventTorControl:              "network",
 
 	// Process
 	EventProcessStart: "process",
@@ -317,6 +319,7 @@ var AllEventTypes = []EventType{
 	EventDNSRedirect,
 	EventConnectRedirect,
 	EventConnectRedirectFallback,
+	EventTorControl,
 	// Process
 	EventProcessStart,
 	EventProcessSpawn,
