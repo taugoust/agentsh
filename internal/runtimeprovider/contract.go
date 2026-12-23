@@ -5,12 +5,12 @@ package runtimeprovider
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/artifact"
 	"github.com/agentsh/agentsh/pkg/types"
 )
@@ -44,15 +44,8 @@ const (
 	StopReasonRecoveryFailed StopReason = "recovery_failed"
 )
 
-// Request contains only validated logical inputs. Provider constructors carry
-// operator-owned executable/profile configuration; callers cannot pass raw
-// hypervisor arguments, shares, devices, or arbitrary host paths here.
-type GoalResourceReference struct {
-	ManifestPath string `json:"manifest_path"`
-	LauncherPath string `json:"launcher_path"`
-	RecordPath   string `json:"record_path"`
-	HeaderDigest string `json:"header_digest"`
-}
+// GoalResourceReference names the Goal resource record a runtime belongs to.
+type GoalResourceReference = goalresource.Reference
 
 type GoalResourceJournalHandle interface{ Close() error }
 
@@ -61,27 +54,9 @@ type RecoveryContext struct {
 	GoalJournal  GoalResourceJournalHandle
 }
 
-func (r GoalResourceReference) Validate() error {
-	decoded, digestErr := hex.DecodeString(r.HeaderDigest)
-	if !filepath.IsAbs(r.ManifestPath) || filepath.Clean(r.ManifestPath) != r.ManifestPath ||
-		!filepath.IsAbs(r.LauncherPath) || filepath.Clean(r.LauncherPath) != r.LauncherPath ||
-		!filepath.IsAbs(r.RecordPath) || filepath.Clean(r.RecordPath) != r.RecordPath ||
-		filepath.Dir(
-			r.ManifestPath,
-		) != filepath.Dir(
-			r.LauncherPath,
-		) || filepath.Dir(r.LauncherPath) != filepath.Dir(r.RecordPath) ||
-		filepath.Base(
-			r.ManifestPath,
-		) != "pi-auto-goal-manifest.json" || filepath.Base(r.LauncherPath) != "manifest.json" ||
-		filepath.Base(
-			r.RecordPath,
-		) != "pi-auto-goal-resources.json" || len(decoded) != 32 || digestErr != nil || strings.ToLower(r.HeaderDigest) != r.HeaderDigest {
-		return fmt.Errorf("Goal resource reference is invalid")
-	}
-	return nil
-}
-
+// Request contains only validated logical inputs. Provider constructors carry
+// operator-owned executable/profile configuration; callers cannot pass raw
+// hypervisor arguments, shares, devices, or arbitrary host paths here.
 type Request struct {
 	SessionID          string                     `json:"session_id"`
 	Provider           string                     `json:"provider"`

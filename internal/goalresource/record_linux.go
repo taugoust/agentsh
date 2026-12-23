@@ -31,18 +31,8 @@ var (
 const (
 	SchemaVersion  = 1
 	RecordKind     = "pi-auto-goal-resource-record"
-	ManifestName   = "pi-auto-goal-manifest.json"
-	LauncherName   = "manifest.json"
-	RecordName     = "pi-auto-goal-resources.json"
 	MaxRecordBytes = 4 << 20
 )
-
-type Reference struct {
-	ManifestPath string `json:"manifest_path"`
-	LauncherPath string `json:"launcher_path"`
-	RecordPath   string `json:"record_path"`
-	HeaderDigest string `json:"header_digest"`
-}
 
 type Roots struct {
 	PiAutoState     string `json:"pi_auto_state"`
@@ -357,7 +347,7 @@ func openWithLockMode(
 	mode int,
 	createLock bool,
 ) (*Journal, error) {
-	if err := validateReference(ref); err != nil {
+	if err := ref.Validate(); err != nil {
 		return nil, err
 	}
 	if !validSessionID(sessionID) {
@@ -425,7 +415,7 @@ func openWithLockMode(
 }
 
 func OpenWithInheritedLock(ref Reference, sessionID string, lock *os.File) (*Journal, error) {
-	if err := validateReference(ref); err != nil {
+	if err := ref.Validate(); err != nil {
 		if lock != nil {
 			lock.Close()
 		}
@@ -2330,26 +2320,6 @@ func canonicalTargetPath(path string) (string, error) {
 	}
 	return path, nil
 }
-func validateReference(r Reference) error {
-	if _, err := canonicalFilePath(r.ManifestPath); err != nil {
-		return err
-	}
-	if _, err := canonicalFilePath(r.LauncherPath); err != nil {
-		return err
-	}
-	if _, err := canonicalTargetPath(r.RecordPath); err != nil {
-		return err
-	}
-	if !validSHA256(r.HeaderDigest) ||
-		filepath.Dir(r.ManifestPath) != filepath.Dir(r.LauncherPath) ||
-		filepath.Dir(r.LauncherPath) != filepath.Dir(r.RecordPath) ||
-		filepath.Base(r.ManifestPath) != ManifestName ||
-		filepath.Base(r.LauncherPath) != LauncherName ||
-		filepath.Base(r.RecordPath) != RecordName {
-		return fmt.Errorf("Goal resource reference is invalid")
-	}
-	return nil
-}
 func validateRoots(r Roots) error {
 	for _, p := range []string{r.PiAutoState, r.Config, r.AgentSessions, r.AgentWorkspaces} {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsAny(p, "\x00\r\n") {
@@ -2432,13 +2402,6 @@ func validRawJSON(raw json.RawMessage) bool {
 	return len(raw) > 0 && json.Unmarshal(raw, &v) == nil
 }
 func digest(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
-func validSHA256(s string) bool {
-	if len(s) != 64 || strings.ToLower(s) != s {
-		return false
-	}
-	b, e := hex.DecodeString(s)
-	return e == nil && len(b) == 32
-}
 func hostBootID() (string, error) {
 	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
