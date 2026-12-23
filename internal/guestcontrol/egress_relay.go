@@ -98,15 +98,16 @@ func (r *EgressRelay) ProbeHost(ctx context.Context) error {
 	if r == nil || r.dial == nil {
 		return fmt.Errorf("guest egress relay is not initialized")
 	}
-	connection, err := r.dial(ctx, HostVSockCID, r.hostPort)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	connection, err := dialControlConnection(ctx, r.dial, HostVSockCID, r.hostPort)
 	if err != nil {
 		return fmt.Errorf("probe host egress VSOCK broker: %w", err)
 	}
 	defer connection.Close()
-	deadline := time.Now().Add(5 * time.Second)
-	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
+	stopWatch := watchControlCancellation(ctx, connection)
+	defer stopWatch()
+	deadline, _ := ctx.Deadline()
 	if err := connection.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set host egress VSOCK probe deadline: %w", err)
 	}
@@ -215,27 +216,41 @@ func (r *EgressRelay) Serve(ctx context.Context) error {
 		connections.Add(1)
 		go func() {
 			defer connections.Done()
-			host, dialErr := r.dial(ctx, HostVSockCID, r.hostPort)
+			host, dialErr := func() (controlConn, error) {
+				authCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				host, err := dialControlConnection(authCtx, r.dial, HostVSockCID, r.hostPort)
+				if err != nil {
+					return nil, err
+				}
+				ok := false
+				defer func() {
+					if !ok {
+						_ = host.Close()
+					}
+				}()
+				stopWatch := watchControlCancellation(authCtx, host)
+				defer stopWatch()
+				authDeadline, _ := authCtx.Deadline()
+				if err := host.SetDeadline(authDeadline); err != nil {
+					return nil, err
+				}
+				if err := WriteEgressAuthentication(host, r.token); err != nil {
+					return nil, contextOrError(authCtx, err)
+				}
+				stopWatch()
+				if err := authCtx.Err(); err != nil {
+					return nil, err
+				}
+				if err := host.SetDeadline(time.Time{}); err != nil {
+					return nil, err
+				}
+				ok = true
+				return host, nil
+			}()
 			if dialErr != nil {
 				r.untrack(guest)
 				_ = guest.Close()
-				return
-			}
-			authDeadline := time.Now().Add(5 * time.Second)
-			if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(authDeadline) {
-				authDeadline = contextDeadline
-			}
-			if deadlineErr := host.SetDeadline(authDeadline); deadlineErr != nil {
-				dialErr = deadlineErr
-			} else if authErr := WriteEgressAuthentication(host, r.token); authErr != nil {
-				dialErr = authErr
-			} else {
-				dialErr = host.SetDeadline(time.Time{})
-			}
-			if dialErr != nil {
-				r.untrack(guest)
-				_ = guest.Close()
-				_ = host.Close()
 				return
 			}
 			if !r.track(host) {

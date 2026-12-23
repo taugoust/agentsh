@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -158,30 +159,22 @@ func (c *Client) exchangeRequest(ctx context.Context, request Request) (Response
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	requestID := request.RequestID
 	operation := request.Type
-	conn, err := c.dial(ctx, c.manifest.VSockCID, c.manifest.VSockPort)
+	conn, err := dialControlConnection(ctx, c.dial, c.manifest.VSockCID, c.manifest.VSockPort)
 	if err != nil {
 		return Response{}, fmt.Errorf("dial guest control endpoint: %w", err)
 	}
 	defer conn.Close()
 
-	deadline := time.Now().Add(c.timeout)
-	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
+	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return Response{}, fmt.Errorf("set guest control deadline: %w", err)
 	}
-	closed := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-closed:
-		}
-	}()
-	defer close(closed)
+	stopWatch := watchControlCancellation(ctx, conn)
+	defer stopWatch()
 
 	if err := json.NewEncoder(conn).Encode(request); err != nil {
 		return Response{}, contextOrError(ctx, fmt.Errorf("write guest control request: %w", err))
@@ -227,6 +220,47 @@ func (c *Client) newRequest(operation string) Request {
 		LaunchNonce:     c.manifest.LaunchNonce,
 		ControlToken:    c.manifest.ControlToken,
 		RequestID:       uuid.NewString(),
+	}
+}
+
+// dialControlConnection rejects late connections, including dialers that return
+// both a connection and an error. The caller supplies the operation's context.
+func dialControlConnection(
+	ctx context.Context,
+	dial dialControlFunc,
+	cid, port uint32,
+) (controlConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := dial(ctx, cid, port)
+	err = contextOrError(ctx, err)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+// Stopping waits for an in-flight close, so an authenticated stream cannot be
+// handed off while its authentication cancellation watcher can still close it.
+func watchControlCancellation(ctx context.Context, conn io.Closer) func() {
+	stopped := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stopped:
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stopped) })
+		<-done
 	}
 }
 

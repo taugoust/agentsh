@@ -13,6 +13,26 @@ import (
 	"time"
 )
 
+func TestCIDReservationFailurePreventsLeaseAllocation(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cid-leases")
+	failure := errors.New("injected journal fsync failure")
+	lease, err := allocateCIDWithReservation(
+		context.Background(), root, "session-11111111-1111-4111-8111-111111111111", 51000, 51000,
+		func(candidate CIDLease) error {
+			if candidate.CID != 51000 || candidate.LeaseID == "" {
+				t.Fatalf("candidate = %+v", candidate)
+			}
+			return failure
+		},
+	)
+	if !errors.Is(err, failure) || lease != (CIDLease{}) {
+		t.Fatalf("allocation = %+v, %v; want injected reservation failure", lease, err)
+	}
+	if _, err := os.Lstat(cidLeasePath(root, 51000)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CID lease was created after reservation failure: %v", err)
+	}
+}
+
 func TestCIDLeasesAreDurableAndConcurrent(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "cid-leases")
 	const count = 16

@@ -9,7 +9,10 @@ helpers.goTest {
     pkgs.qemu-utils
     pkgs.coreutils
   ];
-  nativeBuildInputs = [ pkgs.qemu-utils ];
+  nativeBuildInputs = [
+    pkgs.qemu-utils
+    pkgs.git
+  ];
   env = {
     CGO_ENABLED = "0";
     GOTELEMETRY = "off";

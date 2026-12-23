@@ -214,6 +214,11 @@ var childPeerRoutes = []childPeerRoute{
 		"sessions/{id}/tools/request_draft_landing_approval",
 		childPeerAttribute,
 	),
+	newChildPeerRoute(
+		http.MethodPost,
+		"sessions/{id}/tools/request_draft_publication_approval",
+		childPeerAttribute,
+	),
 }
 
 // childPeerRouteAccess classifies a request path the way chi routes it.

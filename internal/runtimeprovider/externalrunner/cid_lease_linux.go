@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,6 +26,161 @@ func allocateCID(
 	root, sessionID string,
 	cidMin, cidMax uint32,
 ) (CIDLease, error) {
+	return allocateCIDWithReservation(ctx, root, sessionID, cidMin, cidMax, nil)
+}
+
+func allocateCIDWithGoalJournal(
+	ctx context.Context,
+	root, sessionID string,
+	cidMin, cidMax uint32,
+	launchNonce string,
+	journal *goalresource.Journal,
+) (CIDLease, error) {
+	if journal == nil {
+		return CIDLease{}, fmt.Errorf("Goal CID allocation requires an authenticated journal")
+	}
+	if err := validateCIDLeaseRequest(root, sessionID, cidMin, cidMax); err != nil {
+		return CIDLease{}, err
+	}
+	for cid := cidMin; ; cid++ {
+		if err := ctx.Err(); err != nil {
+			return CIDLease{}, err
+		}
+		leaseID, err := randomLeaseID()
+		if err != nil {
+			return CIDLease{}, err
+		}
+		lease := CIDLease{
+			SchemaVersion: cidLeaseSchemaVersion,
+			CID:           cid,
+			SessionID:     sessionID,
+			LeaseID:       leaseID,
+			CreatedAt:     time.Now().UTC(),
+		}
+		payload, err := json.Marshal(
+			goalresource.Resource{
+				SessionID:   sessionID,
+				CID:         cid,
+				LeasePath:   cidLeasePath(root, cid),
+				LeaseRoot:   root,
+				HolderNonce: leaseID,
+				LaunchNonce: launchNonce,
+			},
+		)
+		if err != nil {
+			return CIDLease{}, err
+		}
+		collision := false
+		result, runErr := journal.ReserveAndRun(
+			"cid",
+			payload,
+			func() goalresource.CreatorRunResult {
+				if err := ctx.Err(); err != nil {
+					return goalresource.CreatorRunResult{ExitStatus: -1, Completed: false, Err: err}
+				}
+				lock, dir, err := acquireCIDLock(ctx, root, true)
+				if err != nil {
+					return goalresource.CreatorRunResult{ExitStatus: 1, Completed: true, Err: err}
+				}
+				defer lock.Close()
+				defer dir.Close()
+				err = persistCIDLeaseCandidate(root, dir, lease)
+				if errors.Is(err, errCIDLeaseCollision) {
+					collision = true
+					return goalresource.CreatorRunResult{ExitStatus: 0, Completed: true}
+				}
+				if err != nil {
+					return goalresource.CreatorRunResult{ExitStatus: 1, Completed: true, Err: err}
+				}
+				return goalresource.CreatorRunResult{ExitStatus: 0, Completed: true}
+			},
+		)
+		if runErr != nil {
+			return CIDLease{}, runErr
+		}
+		if result.Err != nil {
+			return CIDLease{}, result.Err
+		}
+		if !collision {
+			return lease, nil
+		}
+		if cid == cidMax {
+			break
+		}
+	}
+	return CIDLease{}, fmt.Errorf(
+		"external runner VSOCK CID range %d-%d is exhausted",
+		cidMin,
+		cidMax,
+	)
+}
+
+var errCIDLeaseCollision = errors.New("external runner CID is already leased")
+
+func persistCIDLeaseCandidate(root string, dir *os.File, lease CIDLease) error {
+	path := cidLeasePath(root, lease.CID)
+	fd, err := unix.Open(
+		path,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW,
+		0o600,
+	)
+	if err == unix.EEXIST {
+		return errCIDLeaseCollision
+	}
+	if err != nil {
+		return fmt.Errorf("reserve external runner CID %d: %w", lease.CID, err)
+	}
+	file := os.NewFile(uintptr(fd), filepath.Base(path))
+	identity, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return fmt.Errorf("inspect reserved external runner CID lease: %w", err)
+	}
+	data, err := json.Marshal(lease)
+	if err == nil {
+		_, err = file.Write(append(data, '\n'))
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err = errors.Join(err, closeErr); err != nil {
+		_ = removeCIDLeaseIfSame(path, identity)
+		return fmt.Errorf("persist external runner CID lease: %w", err)
+	}
+	if err := dir.Sync(); err != nil {
+		return errors.Join(
+			fmt.Errorf("sync external runner CID lease directory: %w", err),
+			removeCIDLeaseIfSame(path, identity),
+		)
+	}
+	return nil
+}
+
+func allocateCIDWithReservation(
+	ctx context.Context,
+	root, sessionID string,
+	cidMin, cidMax uint32,
+	reserve func(CIDLease) error,
+) (CIDLease, error) {
+	var firstCandidate *CIDLease
+	if reserve != nil {
+		leaseID, randomErr := randomLeaseID()
+		if randomErr != nil {
+			return CIDLease{}, randomErr
+		}
+		candidate := CIDLease{
+			SchemaVersion: cidLeaseSchemaVersion,
+			CID:           cidMin,
+			SessionID:     sessionID,
+			LeaseID:       leaseID,
+			CreatedAt:     time.Now().UTC(),
+		}
+		if err := reserve(candidate); err != nil {
+			return CIDLease{}, fmt.Errorf("reserve external runner CID journal identity: %w", err)
+		}
+		firstCandidate = &candidate
+	}
 	lock, dir, err := acquireCIDLock(ctx, root, true)
 	if err != nil {
 		return CIDLease{}, err
@@ -35,6 +191,30 @@ func allocateCID(
 	for cid := cidMin; ; cid++ {
 		if err := ctx.Err(); err != nil {
 			return CIDLease{}, err
+		}
+		var lease CIDLease
+		if firstCandidate != nil && cid == cidMin {
+			lease = *firstCandidate
+		} else {
+			leaseID, randomErr := randomLeaseID()
+			if randomErr != nil {
+				return CIDLease{}, randomErr
+			}
+			lease = CIDLease{
+				SchemaVersion: cidLeaseSchemaVersion,
+				CID:           cid,
+				SessionID:     sessionID,
+				LeaseID:       leaseID,
+				CreatedAt:     time.Now().UTC(),
+			}
+			if reserve != nil {
+				if err := reserve(lease); err != nil {
+					return CIDLease{}, fmt.Errorf(
+						"reserve external runner CID journal identity: %w",
+						err,
+					)
+				}
+			}
 		}
 		path := cidLeasePath(root, cid)
 		fd, openErr := unix.Open(
@@ -56,16 +236,6 @@ func allocateCID(
 		if statErr != nil {
 			_ = file.Close()
 			return CIDLease{}, fmt.Errorf("inspect reserved external runner CID lease: %w", statErr)
-		}
-		leaseID, randomErr := randomLeaseID()
-		if randomErr != nil {
-			_ = file.Close()
-			_ = removeCIDLeaseIfSame(path, identity)
-			return CIDLease{}, randomErr
-		}
-		lease := CIDLease{
-			SchemaVersion: cidLeaseSchemaVersion,
-			CID:           cid, SessionID: sessionID, LeaseID: leaseID, CreatedAt: time.Now().UTC(),
 		}
 		data, marshalErr := json.Marshal(lease)
 		writeErr := marshalErr
@@ -179,7 +349,11 @@ func acquireCIDLock(ctx context.Context, root string, create bool) (io.Closer, *
 		return nil, nil, fmt.Errorf("external runner CID lease root identity changed while opening")
 	}
 	lockPath := filepath.Join(root, cidLeaseLockName)
-	fd, err := unix.Open(lockPath, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if create {
+		flags |= unix.O_CREAT
+	}
+	fd, err := unix.Open(lockPath, flags, 0o600)
 	if err != nil {
 		_ = dir.Close()
 		return nil, nil, fmt.Errorf("open external runner CID lease lock: %w", err)

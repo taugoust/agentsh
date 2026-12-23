@@ -708,9 +708,11 @@ func validateSpawnSubagentRequest(
 	if hasDisposition {
 		action := strings.TrimSpace(req.Action)
 		switch action {
-		case "review", "apply", "discard":
+		case "review", "apply", "discard", "publish":
 		default:
-			return "", nil, errors.New("Draft disposition action must be review, apply, or discard")
+			return "", nil, errors.New(
+				"Draft disposition action must be review, apply, discard, or publish",
+			)
 		}
 		draftID := strings.TrimSpace(req.DraftID)
 		if !strings.HasPrefix(draftID, "session-") {
@@ -1500,8 +1502,11 @@ func applyDraftWorkerOutput(result *subagentResult, raw string) error {
 	if _, err := uuid.Parse(strings.TrimPrefix(output.DraftID, "session-")); err != nil {
 		return errors.New("Draft worker returned invalid session identity")
 	}
-	if output.Status != "completed" {
+	if output.Status != "completed" && output.Status != "denied" {
 		return fmt.Errorf("Draft worker returned status %q", output.Status)
+	}
+	if output.Status == "denied" && strings.TrimSpace(output.Final) == "" {
+		return errors.New("Draft worker returned denial without a response")
 	}
 	result.DraftID = output.DraftID
 	result.DraftStatus = output.Status
@@ -1511,7 +1516,7 @@ func applyDraftWorkerOutput(result *subagentResult, raw string) error {
 	if result.Final == "" {
 		result.Final = "Draft subagent completed without a textual response."
 	}
-	if output.Sealed {
+	if output.Sealed && output.Status == "completed" {
 		result.Final += "\n\nDraft: " + output.DraftID
 		if summary := strings.TrimSpace(output.Summary); summary != "" {
 			result.Final += "\n\n" + summary

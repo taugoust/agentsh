@@ -48,6 +48,9 @@ func dialHostVSock(ctx context.Context, cid, port uint32) (controlConn, error) {
 	if cid != HostVSockCID || port < 1024 || port > 65535 {
 		return nil, fmt.Errorf("guest egress VSOCK endpoint is invalid")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("create guest egress VSOCK client: %w", err)
@@ -99,6 +102,9 @@ func dialHostVSock(ctx context.Context, cid, port uint32) (controlConn, error) {
 			break
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	connected = true
 	return newVSockConn(fd, "agentsh-guest-egress-vsock"), nil
 }
@@ -106,6 +112,9 @@ func dialHostVSock(ctx context.Context, cid, port uint32) (controlConn, error) {
 func dialVSock(ctx context.Context, cid, port uint32) (controlConn, error) {
 	if cid < 3 || cid == ^uint32(0) || port < 1024 || port > 65535 {
 		return nil, fmt.Errorf("guest control VSOCK endpoint is invalid")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
@@ -157,6 +166,9 @@ func dialVSock(ctx context.Context, cid, port uint32) (controlConn, error) {
 			}
 			break
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	connected = true
 	return newVSockConn(fd, "agentsh-host-control-vsock"), nil

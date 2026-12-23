@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/agentsh/agentsh/internal/detached"
+	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/artifact"
 	"github.com/agentsh/agentsh/pkg/types"
 )
@@ -43,6 +44,16 @@ const (
 	StopReasonRecoveryFailed StopReason = "recovery_failed"
 )
 
+// GoalResourceReference names the Goal resource record a runtime belongs to.
+type GoalResourceReference = goalresource.Reference
+
+type GoalResourceJournalHandle interface{ Close() error }
+
+type RecoveryContext struct {
+	GoalResource *GoalResourceReference
+	GoalJournal  GoalResourceJournalHandle
+}
+
 // Request contains only validated logical inputs. Provider constructors carry
 // operator-owned executable/profile configuration; callers cannot pass raw
 // hypervisor arguments, shares, devices, or arbitrary host paths here.
@@ -54,6 +65,9 @@ type Request struct {
 	Session            types.CreateSessionRequest `json:"session"`
 	InputArtifact      *artifact.Descriptor       `json:"input_artifact,omitempty"`
 	ExpectedGeneration uint64                     `json:"expected_generation,omitempty"`
+	GoalResource       *GoalResourceReference     `json:"goal_resource,omitempty"`
+	GoalJournal        GoalResourceJournalHandle  `json:"-"`
+	WorkspaceVolumeID  string                     `json:"workspace_volume_id,omitempty"`
 }
 
 func (r Request) Validate() error {
@@ -75,6 +89,13 @@ func (r Request) Validate() error {
 	}
 	if r.Session.ID != r.SessionID {
 		return fmt.Errorf("runtime request session identities differ")
+	}
+	if r.GoalResource != nil {
+		if err := r.GoalResource.Validate(); err != nil {
+			return fmt.Errorf("runtime request: %w", err)
+		}
+	} else if r.WorkspaceVolumeID != "" {
+		return fmt.Errorf("workspace volume identity requires an authenticated Goal context")
 	}
 	if strings.TrimSpace(r.Session.Workspace) == "" || !filepath.IsAbs(r.Session.Workspace) {
 		return fmt.Errorf("runtime request workspace must be absolute")
