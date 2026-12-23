@@ -66,8 +66,8 @@ type GitResultRecord struct {
 }
 
 func (r GitResultRecord) Validate(request HostMonitorRequest) error {
-	// Legacy results have provable provenance only in the initial generation.
-	// Resume archives them; it must never bless an unbound result as current.
+	// A legacy result has no generation, so it is only valid for generation 1.
+	// After Resume it is archived, not used as the current result.
 	if (r.GuestGeneration == 0 && request.ExpectedGuestGeneration != 1) ||
 		(r.GuestGeneration != 0 && r.GuestGeneration != request.ExpectedGuestGeneration) {
 		return fmt.Errorf(

@@ -14,7 +14,7 @@ import (
 )
 
 // Explicit discard may reconcile a fully published, consumed failed candidate
-// without launching another guest. This is proof, not a cleanup/state shortcut.
+// without launching another guest. It only checks state; it cleans nothing up.
 // The caller holds the common runtime operation lock through finalization.
 func failedGenerationDiscardProof(
 	layout HostMonitorLayout,

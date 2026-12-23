@@ -5,14 +5,14 @@ import (
 	"fmt"
 )
 
-// RecoveryRefusedError opts a provider into retained, unsettled ownership on a
-// recovery error. A returned Instance identifies the exact current owner, not a
-// request to stop it. A nil Instance means ownership could not be authenticated;
-// it is NOT evidence that no resources exist. This contract does not apply to
-// Start failures or ordinary provider errors.
+// RecoveryRefusedError is returned by Recover when the provider could not
+// confirm who owns the runtime. A returned Instance names the current owner;
+// it is not a request to stop it. A nil Instance means ownership is unknown,
+// and resources may still exist. Start failures and other provider errors do
+// not use this type.
 //
-// Controller retains a retryable recovering manifest with cleanup incomplete.
-// Only explicit Stop may commit exact cleanup; no storage deletion is implied.
+// The Controller keeps the manifest in the recovering state so recovery can be
+// retried. Only an explicit Stop cleans up; nothing is deleted here.
 type RecoveryRefusedError struct {
 	Cause error
 }
