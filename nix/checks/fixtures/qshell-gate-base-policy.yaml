@@ -77,7 +77,7 @@ file_rules:
     paths:
       - /etc/hosts
       - /etc/resolv.conf
-      - /etc/ssl/**
+      - /etc/ssl/certs/**
       - /etc/localtime
       - /etc/profile
       - /etc/bashrc

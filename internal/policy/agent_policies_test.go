@@ -66,7 +66,7 @@ func TestAgentPolicies(t *testing.T) {
 			file:             "agent-default.yaml",
 			name:             "agent-default",
 			wantCommandRules: 26,
-			wantFileRules:    28,
+			wantFileRules:    29,
 			wantNetworkRules: 17,
 		},
 		{
@@ -175,12 +175,12 @@ func TestAgentPolicies_DefaultRuleDetails(t *testing.T) {
 	assert.Contains(t, p.FileRules[1].Paths, "${PROJECT_ROOT}/**")
 
 	// Other SSH files, such as config and public keys, require approval
-	assert.Equal(t, "approve-ssh-keys", p.FileRules[8].Name)
-	assert.Equal(t, "approve", p.FileRules[8].Decision)
+	assert.Equal(t, "approve-ssh-keys", p.FileRules[9].Name)
+	assert.Equal(t, "approve", p.FileRules[9].Decision)
 
 	// Default deny at the end
-	assert.Equal(t, "default-deny-files", p.FileRules[10].Name)
-	assert.Equal(t, "deny", p.FileRules[10].Decision)
+	assert.Equal(t, "default-deny-files", p.FileRules[11].Name)
+	assert.Equal(t, "deny", p.FileRules[11].Decision)
 
 	// --- Network rules ---
 
@@ -811,6 +811,29 @@ func TestAgentDefault_FileDecisions(t *testing.T) {
 			dec := e.CheckFile(tt.path, tt.op)
 			assert.Equal(t, tt.wantDec, dec.PolicyDecision, "decision mismatch")
 			assert.Equal(t, tt.wantRule, dec.Rule, "rule mismatch")
+		})
+	}
+}
+
+func TestBundledPolicies_SSLPaths(t *testing.T) {
+	root := findProjectRoot(t)
+	for _, rel := range []string{
+		"configs/policies/default.yaml",
+		"configs/policies/dev-safe.yaml",
+		"configs/policies/ci-strict.yaml",
+		"configs/policies/agent-default.yaml",
+		"configs/policies/bench-realistic.yaml",
+	} {
+		t.Run(rel, func(t *testing.T) {
+			p, err := LoadFromFile(filepath.Join(root, rel))
+			require.NoError(t, err)
+			e, err := NewEngine(p, false, true)
+			require.NoError(t, err)
+			assert.NotEqual(
+				t,
+				types.DecisionAllow,
+				e.CheckFile("/etc/ssl/private/x", "read").PolicyDecision,
+			)
 		})
 	}
 }
