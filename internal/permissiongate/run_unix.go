@@ -101,11 +101,6 @@ func run(ctx context.Context, options RunOptions) (RunResult, error) {
 	}
 	defer func() { _ = cleanupRendezvous() }()
 
-	handshakeDeadline := time.Now().Add(handshakeTimeout)
-	if err := listener.SetDeadline(handshakeDeadline); err != nil {
-		return result, fmt.Errorf("bound permission gate rendezvous: %w", err)
-	}
-
 	command := exec.Command(options.Command[0], options.Command[1:]...)
 	command.Env = withPermissionGateSocket(os.Environ(), socketPath)
 	command.Stdin = options.Stdin
@@ -216,6 +211,10 @@ func run(ctx context.Context, options RunOptions) (RunResult, error) {
 		return result, ctx.Err()
 	}
 	defer transport.Close()
+	// Browsing a resumed session happens before the Pi extension connects, so
+	// do not spend the hello budget while waiting on a live child to connect.
+	// Once connected, however, require the verified hello within a bounded time.
+	handshakeDeadline := time.Now().Add(handshakeTimeout)
 	if err := transport.SetReadDeadline(handshakeDeadline); err != nil {
 		killProcessGroup(command.Process.Pid)
 		waitErr := <-waitCh
