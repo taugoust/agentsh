@@ -20,7 +20,7 @@ import (
 	"github.com/agentsh/agentsh/internal/detachedtransport"
 	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
-	"github.com/agentsh/agentsh/internal/nethelper"
+	"github.com/agentsh/agentsh/internal/nethelper/leasepaths"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
 	"github.com/agentsh/agentsh/internal/runtimeprovider/artifact"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -310,7 +310,7 @@ func TestFullAuthenticatedRetiredGoalRecordWithRetainedMetadata(t *testing.T) {
 	}
 
 	leaseID := "lease-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	leasePaths, err := nethelper.EphemeralPathsForUID(uint32(os.Getuid()), leaseID)
+	leasePaths, err := leasepaths.ForUID(uint32(os.Getuid()), leaseID)
 	if err != nil {
 		t.Fatal(err)
 	}

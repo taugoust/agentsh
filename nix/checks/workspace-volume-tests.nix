@@ -2,19 +2,19 @@
   pkgs,
   helpers,
 }:
-let
-  goChecks = import ./go-unit-tests.nix { inherit pkgs helpers; };
-in
-# The resource journal tests import the real helper path derivation. Compile
-# them with the same generated eBPF objects as the other focused Go checks.
-goChecks.go-unit-tests.overrideAttrs (old: {
+helpers.goTest {
   pname = "agentsh-workspace-volume-tests";
-  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
-    pkgs.qemu-utils
-    pkgs.git
-  ];
-  checkPhase = helpers.runScript ./workspace-volume-tests.sh [
+  script = ./workspace-volume-tests.sh;
+  args = [
     pkgs.qemu-utils
     pkgs.coreutils
   ];
-})
+  nativeBuildInputs = [
+    pkgs.qemu-utils
+    pkgs.git
+  ];
+  env = {
+    CGO_ENABLED = "0";
+    GOTELEMETRY = "off";
+  };
+}

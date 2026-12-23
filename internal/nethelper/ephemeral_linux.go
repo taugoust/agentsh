@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/google/uuid"
+	"github.com/agentsh/agentsh/internal/nethelper/leasepaths"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,24 +19,13 @@ import (
 const EphemeralRuntimeBase = ephemeralRuntimeBase
 
 const (
-	ephemeralRuntimeBase = "/run/agentsh/nethelper"
-	ephemeralPinBase     = "/sys/fs/bpf/agentsh/nethelper-ephemeral"
+	ephemeralRuntimeBase = leasepaths.RuntimeBase
+	ephemeralPinBase     = leasepaths.PinBase
 )
 
 // EphemeralLeasePaths are fixed helper-selected locations for one transient
 // SSH bootstrap. Callers may select only the lease ID and target UID.
-type EphemeralLeasePaths struct {
-	LeaseID                string `json:"lease_id"`
-	UnitName               string `json:"unit_name"`
-	RuntimeDir             string `json:"runtime_dir"`
-	SocketPath             string `json:"socket_path"`
-	CredentialFile         string `json:"credential_file"`
-	RootCredential         string `json:"-"`
-	ResultFile             string `json:"result_file"`
-	CompositionScratchRoot string `json:"composition_scratch_root"`
-	PinLeaseDir            string `json:"-"`
-	PinRoot                string `json:"pin_root"`
-}
+type EphemeralLeasePaths = leasepaths.Paths
 
 // ValidateCompositionScratchMetadata is the single raw Linux inode predicate
 // shared by privileged lease provisioning and unprivileged supervisor
@@ -87,41 +76,11 @@ func ValidateCompositionLeaseDirectoryMetadata(mode, uid, gid uint32) error {
 }
 
 func ValidateEphemeralLeaseID(leaseID string) error {
-	leaseID = strings.TrimSpace(leaseID)
-	if !strings.HasPrefix(leaseID, "lease-") {
-		return fmt.Errorf("ephemeral lease id must start with lease-")
-	}
-	parsed, err := uuid.Parse(strings.TrimPrefix(leaseID, "lease-"))
-	if err != nil || parsed == uuid.Nil {
-		return fmt.Errorf("ephemeral lease id must contain a non-zero UUID")
-	}
-	if "lease-"+parsed.String() != leaseID {
-		return fmt.Errorf("ephemeral lease id must use canonical lowercase UUID form")
-	}
-	return nil
+	return leasepaths.ValidateLeaseID(leaseID)
 }
 
 func EphemeralPathsForUID(uid uint32, leaseID string) (EphemeralLeasePaths, error) {
-	if err := ValidateEphemeralLeaseID(leaseID); err != nil {
-		return EphemeralLeasePaths{}, err
-	}
-	uidText := strconv.FormatUint(uint64(uid), 10)
-	leaseDir := filepath.Join(ephemeralRuntimeBase, uidText, leaseID)
-	pinLeaseDir := filepath.Join(ephemeralPinBase, uidText, leaseID)
-	leaseSuffix := strings.TrimPrefix(leaseID, "lease-")
-	return EphemeralLeasePaths{
-		LeaseID: leaseID,
-		UnitName: "agentsh-nethelper-ephemeral-" + uidText + "-" + leaseSuffix +
-			".service",
-		RuntimeDir:             leaseDir,
-		SocketPath:             filepath.Join(leaseDir, "nethelper.sock"),
-		CredentialFile:         filepath.Join(leaseDir, "instance-credential"),
-		RootCredential:         filepath.Join(leaseDir, "root-credential"),
-		ResultFile:             filepath.Join(leaseDir, "bootstrap.json"),
-		CompositionScratchRoot: filepath.Join(leaseDir, "composition"),
-		PinLeaseDir:            pinLeaseDir,
-		PinRoot:                filepath.Join(pinLeaseDir, "pins"),
-	}, nil
+	return leasepaths.ForUID(uid, leaseID)
 }
 
 // EphemeralUIDRuntimeRoot returns the per-UID runtime root,
