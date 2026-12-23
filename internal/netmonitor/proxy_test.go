@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,11 +15,13 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/config"
 	dbevents "github.com/agentsh/agentsh/internal/db/events"
 	dbservice "github.com/agentsh/agentsh/internal/db/service"
 	"github.com/agentsh/agentsh/internal/mcpregistry"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/internal/tor"
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
@@ -1562,4 +1565,175 @@ func TestMCPConnectionTaggingNilEmitter(t *testing.T) {
 		"mcp.example.com:443",
 		443,
 	)
+}
+
+func TestProxyTorDenyPrecedesApprovalDNSAndDial(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		name := "legacy"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			torPol, err := tor.New(config.ResolveTorConfig(config.TorConfig{}))
+			if err != nil {
+				t.Fatalf("tor.New: %v", err)
+			}
+			engine, err := policy.NewEngine(&policy.Policy{
+				NetworkRules: []policy.NetworkRule{{Name: "approve-all", Decision: "approve"}},
+			}, true, true)
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			engine.SetTorPolicy(&tor.PolicyAdapter{Policy: torPol})
+
+			em := &strictAuditTestEmitter{}
+			lookups, dials := 0, 0
+			p := &Proxy{
+				sessionID: "tor-session", policy: engine, emit: em, strictPublicEgress: strict,
+				lookupIPAddr: func(context.Context, string) ([]net.IPAddr, error) {
+					lookups++
+					return nil, errors.New("unexpected DNS lookup")
+				},
+				dialContext: func(context.Context, string, string) (net.Conn, error) {
+					dials++
+					return nil, errors.New("unexpected dial")
+				},
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+			done := make(chan error, 1)
+			go func() {
+				done <- p.handleHTTP(server, httptest.NewRequest("GET", "http://blocked.onion/", nil))
+			}()
+			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("handleHTTP: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("handleHTTP did not return")
+			}
+			if resp.StatusCode != http.StatusForbidden || lookups != 0 || dials != 0 {
+				t.Fatalf(
+					"status=%d lookups=%d dials=%d; want 403 without DNS/dial",
+					resp.StatusCode,
+					lookups,
+					dials,
+				)
+			}
+			_, events := em.snapshot()
+			torEvents, denialEvents := 0, 0
+			for _, ev := range events {
+				if ev.Type == "tor_control" && ev.Fields["vector"] == "onion_http" &&
+					ev.Fields["decision"] == "deny" {
+					torEvents++
+				}
+				if ev.Type == "net_connect" && ev.Policy != nil &&
+					ev.Policy.Rule == "tor:onion_dns" &&
+					ev.Policy.EffectiveDecision == types.DecisionDeny {
+					denialEvents++
+				}
+			}
+			if torEvents != 1 || denialEvents != 1 {
+				t.Fatalf(
+					"Tor controls=%d policy denials=%d; want one of each: %+v",
+					torEvents,
+					denialEvents,
+					events,
+				)
+			}
+		})
+	}
+}
+
+// TestProxyHandleHTTPOnionRemapsVectorToOnionHTTP drives handleHTTP against a
+// .onion host and asserts the emitted tor_control event carries
+// vector == "onion_http". CheckNetworkCtx tags the Tor verdict with the
+// onion_dns vector (EvalOnionName always returns VectorOnionDNS); the HTTP
+// proxy path in handleHTTP (proxy.go:392-401) is the layer responsible for
+// relabeling it to onion_http. This guards that remap — the only non-trivial
+// logic among the five emit sites.
+func TestProxyHandleHTTPOnionRemapsVectorToOnionHTTP(t *testing.T) {
+	// Deny-by-default Tor policy with the onion vector on (zero TorConfig
+	// resolves to enabled, mode=deny, all vectors true).
+	torPol, err := tor.New(config.ResolveTorConfig(config.TorConfig{}))
+	if err != nil {
+		t.Fatalf("tor.New: %v", err)
+	}
+
+	// Allow-all base policy so the only deny comes from the Tor checker.
+	basePolicy := &policy.Policy{
+		Version: 1,
+		Name:    "allow-all",
+		NetworkRules: []policy.NetworkRule{
+			{Name: "allow-all", Domains: []string{"*"}, Decision: "allow"},
+		},
+	}
+	engine, err := policy.NewEngine(basePolicy, false, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	engine.SetTorPolicy(&tor.PolicyAdapter{Policy: torPol})
+
+	em := &stubEmitter{}
+	p := &Proxy{sessionID: "tor-session", policy: engine, emit: em}
+
+	// EvalOnionName matches any .onion suffix; use a syntactically valid
+	// v3-style onion host.
+	const onionHost = "abcdefghij234567abcdefghij234567abcdefghij234567abcdefghij234567.onion"
+	req := httptest.NewRequest("GET", "http://"+onionHost+"/", nil)
+
+	client, server := net.Pipe()
+
+	done := make(chan struct{})
+	go func() {
+		_ = p.handleHTTP(server, req)
+		close(done)
+	}()
+
+	// Drain the client side so handleHTTP's 403 write doesn't block the pipe.
+	go func() {
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 512)
+		for {
+			if _, e := client.Read(buf); e != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleHTTP did not return")
+	}
+	client.Close()
+
+	var torEv *types.Event
+	for i := range em.events {
+		if em.events[i].Type == "tor_control" {
+			torEv = &em.events[i]
+			break
+		}
+	}
+	if torEv == nil {
+		t.Fatalf("no tor_control event emitted; got %d events: %+v", len(em.events), em.events)
+	}
+	if torEv.Type != "tor_control" {
+		t.Fatalf("event type = %q, want tor_control", torEv.Type)
+	}
+	if got := torEv.Fields["vector"]; got != "onion_http" {
+		t.Fatalf("vector = %v, want onion_http (the handleHTTP remap from onion_dns)", got)
+	}
+	if got := torEv.Fields["decision"]; got != "deny" {
+		t.Fatalf("decision = %v, want deny", got)
+	}
 }

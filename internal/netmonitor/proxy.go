@@ -23,6 +23,7 @@ import (
 	dbevents "github.com/agentsh/agentsh/internal/db/events"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/internal/tor"
 	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/google/uuid"
 	"golang.org/x/net/idna"
@@ -1343,6 +1344,19 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	ctx := req.Context()
 	dec := p.checkNetwork(ctx, host, port)
 	dec = p.maybeApprove(ctx, commandID, dec, "network", hostPort)
+	// Emit before the policy-denial return and before DNS: a blocked onion
+	// request must never be resolved just to produce its Tor control event.
+	if dec.Tor != nil && p.emit != nil {
+		vector := dec.Tor.Vector
+		if vector == tor.VectorOnionDNS {
+			vector = tor.VectorOnionHTTP
+		}
+		tev := tor.BuildControlEvent(p.sessionID, commandID, 0, tor.Verdict{
+			Vector: vector, Mode: dec.Tor.Mode, Decision: dec.Tor.Decision, Target: dec.Tor.Target,
+		})
+		_ = p.emit.AppendEvent(context.Background(), tev)
+		p.emit.Publish(tev)
+	}
 	connectFields := map[string]any{
 		"method":      req.Method,
 		"resolved_ip": "",
