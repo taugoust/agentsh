@@ -207,9 +207,17 @@ func TestValidateSpawnSubagentRequestModes(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "disposition invalid action",
+			name: "disposition publish",
 			req: spawnSubagentToolRequest{
 				Action:  "publish",
+				DraftID: "session-11111111-1111-4111-8111-111111111111",
+			},
+			mode: "disposition",
+		},
+		{
+			name: "disposition invalid action",
+			req: spawnSubagentToolRequest{
+				Action:  "invalid",
 				DraftID: "session-11111111-1111-4111-8111-111111111111",
 			},
 			wantErr: true,
