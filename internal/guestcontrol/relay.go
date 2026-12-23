@@ -203,7 +203,9 @@ func (c *Client) ConnectSupervisor(ctx context.Context) (io.ReadWriteCloser, err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	conn, err := c.dial(ctx, c.manifest.VSockCID, c.manifest.SupervisorPort)
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	conn, err := dialControlConnection(ctx, c.dial, c.manifest.VSockCID, c.manifest.SupervisorPort)
 	if err != nil {
 		return nil, fmt.Errorf("dial guest supervisor endpoint: %w", err)
 	}
@@ -213,20 +215,9 @@ func (c *Client) ConnectSupervisor(ctx context.Context) (io.ReadWriteCloser, err
 			_ = conn.Close()
 		}
 	}()
-	cancelWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-cancelWatch:
-		}
-	}()
-	defer close(cancelWatch)
-	deadline := time.Now().Add(c.timeout)
-	if contextDeadline, hasDeadline := ctx.Deadline(); hasDeadline &&
-		contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
+	stopWatch := watchControlCancellation(ctx, conn)
+	defer stopWatch()
+	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
@@ -256,6 +247,10 @@ func (c *Client) ConnectSupervisor(ctx context.Context) (io.ReadWriteCloser, err
 	}
 	if !response.OK || response.Error != "" {
 		return nil, fmt.Errorf("guest supervisor authentication failed")
+	}
+	stopWatch()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return nil, err

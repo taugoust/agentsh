@@ -300,19 +300,37 @@ func (c *Client) openArtifactConnection(
 	}
 	request := c.newRequest(operation)
 	request.Artifact = transfer
-	conn, err := c.dial(ctx, c.manifest.VSockCID, c.manifest.VSockPort)
+	ctx, cancel := context.WithTimeout(ctx, artifactTransferTimeout)
+	conn, err := dialControlConnection(ctx, c.dial, c.manifest.VSockCID, c.manifest.VSockPort)
 	if err != nil {
+		cancel()
 		return nil, Request{}, fmt.Errorf("dial guest control endpoint: %w", err)
 	}
-	deadline := time.Now().Add(artifactTransferTimeout)
-	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
+	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
+		cancel()
 		_ = conn.Close()
 		return nil, Request{}, err
 	}
-	return conn, request, nil
+	return &artifactConnection{
+		controlConn: conn,
+		cancel:      cancel,
+		stopWatch:   watchControlCancellation(ctx, conn),
+	}, request, nil
+}
+
+// Keep the transfer context alive beyond dialing, until the caller closes the
+// completed (or failed) transfer. Its deadline is never restarted after dial.
+type artifactConnection struct {
+	controlConn
+	cancel    context.CancelFunc
+	stopWatch func()
+}
+
+func (c *artifactConnection) Close() error {
+	c.stopWatch()
+	c.cancel()
+	return c.controlConn.Close()
 }
 
 func readArtifactResponse(

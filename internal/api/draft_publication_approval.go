@@ -16,19 +16,20 @@ var (
 	draftPublicationSessionPattern = regexp.MustCompile(
 		`^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
 	)
-	draftPublicationCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+	draftPublicationCommitPattern     = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 	draftPublicationRepositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	draftPublicationForgePattern = regexp.MustCompile(
+	draftPublicationForgePattern      = regexp.MustCompile(
 		`^[A-Za-z0-9.-]{1,253}/[A-Za-z0-9_.-]{1,100}(?:/[A-Za-z0-9_.-]{1,100})+$`,
 	)
 )
 
 type draftPublicationApprovalRequest struct {
-	DraftID        string `json:"draft_id"`
-	Repository     string `json:"repository"`
+	DraftID         string `json:"draft_id"`
+	Repository      string `json:"repository"`
 	ForgeRepository string `json:"forge_repository"`
-	Branch         string `json:"branch"`
-	ResultCommit   string `json:"result_commit"`
+	Branch          string `json:"branch"`
+	BaseBranch      string `json:"base_branch"`
+	ResultCommit    string `json:"result_commit"`
 }
 
 func validDraftPublicationText(value string, max int) bool {
@@ -50,7 +51,8 @@ func validateDraftPublicationRequest(req draftPublicationApprovalRequest) bool {
 		!validDraftPublicationText(req.ForgeRepository, 512) ||
 		!draftPublicationForgePattern.MatchString(req.ForgeRepository) ||
 		!validForgeRepositorySegments(req.ForgeRepository) ||
-		!validDraftPublicationText(req.Branch, 256) {
+		!validDraftPublicationText(req.Branch, 256) ||
+		!validDraftPublicationText(req.BaseBranch, 256) {
 		return false
 	}
 	_, err := uuid.Parse(strings.TrimPrefix(req.DraftID, "session-"))
@@ -79,7 +81,11 @@ func (a *App) requestDraftPublicationApproval(w http.ResponseWriter, r *http.Req
 	}
 	claim, err := a.authenticateChildCapabilityProcessGroup(r, sessionID)
 	if err != nil {
-		writeToolError(w, http.StatusUnauthorized, "valid active child process-group capability required")
+		writeToolError(
+			w,
+			http.StatusUnauthorized,
+			"valid active child process-group capability required",
+		)
 		return
 	}
 	if err := a.validateChildCapabilityClaim(claim); err != nil {
@@ -106,16 +112,21 @@ func (a *App) requestDraftPublicationApproval(w http.ResponseWriter, r *http.Req
 		// Do not inherit a command-wide landing grant. Publication must always
 		// register its own prompt; Origin and child context retain attribution
 		// and cancellation for the actual authenticated process group.
-		Kind:      "approval",
-		Target:    fmt.Sprintf("%s (%s)", req.Repository, req.Branch),
-		Rule:      "approve-draft-publication",
+		Kind:   "approval",
+		Target: fmt.Sprintf("%s (%s)", req.Repository, req.Branch),
+		Rule:   "approve-draft-publication",
 		Message: fmt.Sprintf(
-			"Pi wants to publish a MicroVM Draft to %s (forge %s), branch %s, at commit %s.\n\nThis approval authorizes publication only; it is separate from Draft landing approval.",
-			req.Repository, req.ForgeRepository, req.Branch, strings.ToLower(req.ResultCommit),
+			"Pi wants to push a MicroVM Draft to %s (forge %s), branch %s, at commit %s, and open a pull request into %s.\n\nThis approval authorizes push and pull request creation only; it is separate from Draft landing approval.",
+			req.Repository,
+			req.ForgeRepository,
+			req.Branch,
+			strings.ToLower(req.ResultCommit),
+			req.BaseBranch,
 		),
 		Fields: map[string]any{
 			"draft_id": req.DraftID, "repository": req.Repository,
 			"forge_repository": req.ForgeRepository, "branch": req.Branch,
+			"base_branch":   req.BaseBranch,
 			"result_commit": strings.ToLower(req.ResultCommit), "subagent_id": claim.laneID,
 		},
 		Origin: &approvals.Origin{SubagentID: claim.laneID, PID: claim.peerPID},

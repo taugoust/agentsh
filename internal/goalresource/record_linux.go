@@ -2279,7 +2279,10 @@ func readPrivateFile(path string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("Goal identity file changed while opening")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(data)) > limit {
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("Goal identity file exceeds size limit")
 	}
 	return data, nil
@@ -2306,7 +2309,10 @@ func readConfigBinding(path string) ([]byte, error) {
 		return nil, fmt.Errorf("selected AgentSH config changed while opening")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, MaxRecordBytes+1))
-	if err != nil || int64(len(data)) > MaxRecordBytes {
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > MaxRecordBytes {
 		return nil, fmt.Errorf("selected AgentSH config exceeds size limit")
 	}
 	return data, nil
