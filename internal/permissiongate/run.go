@@ -15,8 +15,9 @@ var ErrUnsupported = errors.New("permission-gate run is unsupported on this plat
 type RunOptions struct {
 	Command   []string
 	AuditPath string
-	// HandshakeTimeout bounds the Pi rendezvous and initial hello. Zero uses the
-	// secure platform default.
+	// HandshakeTimeout bounds the initial hello after rendezvous. A live child
+	// may take longer to connect (for example, while a resume picker is open).
+	// Zero uses the secure platform default.
 	HandshakeTimeout time.Duration
 
 	// Nil streams inherit the agentsh process streams. The explicit fields are

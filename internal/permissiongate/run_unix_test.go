@@ -47,10 +47,16 @@ func TestPermissionGateHelperProcess(t *testing.T) {
 			os.Exit(92)
 		}
 	}
+	if mode == "silent-exit" {
+		os.Exit(0)
+	}
 	if mode == "silent" {
 		time.Sleep(5 * time.Second)
 		_ = os.WriteFile(os.Getenv(helperMarkerEnv), []byte("survived\n"), 0o600)
 		os.Exit(99)
+	}
+	if mode == "delayed-rendezvous" {
+		time.Sleep(150 * time.Millisecond)
 	}
 	if mode == "rendezvous" {
 		directoryInfo, err := os.Stat(filepath.Dir(socketPath))
@@ -110,7 +116,7 @@ func TestPermissionGateHelperProcess(t *testing.T) {
 	}
 
 	switch mode {
-	case "rendezvous":
+	case "rendezvous", "delayed-rendezvous":
 		os.Exit(0)
 	case "normal":
 		cwd, _ := os.Getwd()
@@ -338,7 +344,6 @@ func TestPermissionGateRunHandshakeFailuresFailClosed(t *testing.T) {
 		name string
 		mode string
 	}{
-		{name: "no connection", mode: "silent"},
 		{name: "connected without hello", mode: "connected-silent"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -369,6 +374,43 @@ func TestPermissionGateRunHandshakeFailuresFailClosed(t *testing.T) {
 				t.Fatalf("child survived missing handshake: %v", statErr)
 			}
 		})
+	}
+}
+
+func TestPermissionGateRunWaitsForLateRendezvousAndBoundsHello(t *testing.T) {
+	t.Setenv(helperEnabledEnv, "1")
+	t.Setenv(helperModeEnv, "delayed-rendezvous")
+	result, err := Run(t.Context(), RunOptions{
+		Command:          permissionGateHelperCommand(),
+		AuditPath:        filepath.Join(t.TempDir(), "audit.jsonl"),
+		HandshakeTimeout: 50 * time.Millisecond,
+		Stdin:            strings.NewReader(""),
+		Stdout:           &bytes.Buffer{},
+		Stderr:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v; late rendezvous should be accepted while child is alive", err)
+	}
+	if result.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0", result.ExitCode)
+	}
+}
+
+func TestPermissionGateRunReturnsWhenChildExitsBeforeRendezvous(t *testing.T) {
+	t.Setenv(helperEnabledEnv, "1")
+	t.Setenv(helperModeEnv, "silent-exit")
+	result, err := Run(t.Context(), RunOptions{
+		Command:   permissionGateHelperCommand(),
+		AuditPath: filepath.Join(t.TempDir(), "audit.jsonl"),
+		Stdin:     strings.NewReader(""),
+		Stdout:    &bytes.Buffer{},
+		Stderr:    &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want child exit without rendezvous", err)
+	}
+	if result.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0", result.ExitCode)
 	}
 }
 

@@ -95,12 +95,24 @@ file_rules:
       - readlink
     decision: allow
 
+  - name: deny-ssl-private
+    description: Deny access to private SSL keys
+    paths:
+      - "/etc/ssl/private/**"
+    operations:
+      - read
+      - open
+      - stat
+      - list
+      - readlink
+    decision: deny
+
   - name: allow-etc-read-safe
     description: Read common safe config files
     paths:
       - "/etc/hosts"
       - "/etc/resolv.conf"
-      - "/etc/ssl/**"
+      - "/etc/ssl/certs/**"
       - "/etc/ca-certificates/**"
       - "/etc/localtime"
       - "/etc/timezone"

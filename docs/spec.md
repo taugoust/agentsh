@@ -584,7 +584,7 @@ filesystem:
   passthrough_paths:
     - "/usr"         # Read-only system binaries
     - "/lib"         # Read-only libraries
-    - "/etc/ssl"     # SSL certificates
+    - "/etc/ssl/certs"     # SSL certificates
     
   # Blocked entirely
   blocked_paths:
