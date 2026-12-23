@@ -193,6 +193,11 @@ func New(mode string, timeout time.Duration, emit Emitter) *Manager {
 	return m
 }
 
+// SetTTYPath sets the terminal that local_tty prompts use instead of /dev/tty.
+func (m *Manager) SetTTYPath(path string) {
+	m.ttyPath = path
+}
+
 // SetTOTPSecretLookup sets the callback for retrieving TOTP secrets by session ID.
 // Required when using TOTP approval mode.
 func (m *Manager) SetTOTPSecretLookup(lookup func(sessionID string) string) {
