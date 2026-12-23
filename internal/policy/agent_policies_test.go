@@ -815,6 +815,18 @@ func TestAgentDefault_FileDecisions(t *testing.T) {
 	}
 }
 
+func TestDefaultPolicy_SSLPaths(t *testing.T) {
+	root := findProjectRoot(t)
+	path := filepath.Join(root, "configs", "policies", "default.yaml")
+	p, err := LoadFromFile(path)
+	require.NoError(t, err)
+	e, err := NewEngine(p, false, true)
+	require.NoError(t, err)
+
+	assert.Equal(t, types.DecisionDeny, e.CheckFile("/etc/ssl/private/x", "read").PolicyDecision)
+	assert.Equal(t, types.DecisionAllow, e.CheckFile("/etc/ssl/certs/x", "read").PolicyDecision)
+}
+
 func TestAgentDefault_NetworkDecisions(t *testing.T) {
 	e := loadAgentDefaultEngine(t)
 

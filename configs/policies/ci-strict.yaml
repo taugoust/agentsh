@@ -73,7 +73,7 @@ file_rules:
     paths:
       - "/etc/hosts"
       - "/etc/resolv.conf"
-      - "/etc/ssl/**"
+      - "/etc/ssl/certs/**"
       - "/etc/ca-certificates/**"
       - "/etc/localtime"
       - "/etc/timezone"

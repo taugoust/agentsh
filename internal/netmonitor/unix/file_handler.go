@@ -1159,7 +1159,7 @@ var loaderSafeReadPrefixes = []string{
 // read-only stat/open every dynamically-linked program performs at startup
 // (the shell walking `/`, libc consulting `/proc/self`, programs touching
 // `/dev`, `/etc`). In a deny-by-default policy, allow rules typically write
-// `"/etc/ssl/**"` style globs that match contents but not the bare node, so
+// `"/etc/ssl/certs/**"` style globs that match contents but not the bare node, so
 // the node's `openat(O_DIRECTORY)` or `stat` falls to the catch-all (or to a
 // broad `deny-proc-sys`-style explicit rule) and is denied — preventing the
 // program from starting. The override is EXACT match only, so reads of
