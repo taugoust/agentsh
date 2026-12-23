@@ -153,6 +153,7 @@ func newGuestControlRunCmd(version string) *cobra.Command {
 				runtimeprovider.DefaultProfile,
 				"",
 				manifest.ExpectedGeneration,
+				"",
 			)
 			if err != nil {
 				return fmt.Errorf("start guest AgentSH supervisor: %w", err)

@@ -367,7 +367,7 @@ func prepareDetachedRuntimeRequest(
 	workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
 	envInherit []string,
 	requestedProfile string,
-	goalResourceRecord ...string,
+	goalResourceRecord string,
 ) (runtimeprovider.Request, string, *config.Config, error) {
 	if len(workspaces) == 0 {
 		workspaces = []string{"."}
@@ -439,13 +439,13 @@ func prepareDetachedRuntimeRequest(
 	}
 	var goalReference *runtimeprovider.GoalResourceReference
 	var goalJournal *goalresource.Journal
-	if len(goalResourceRecord) > 0 {
-		if requestedSessionID == "" || strings.TrimSpace(goalResourceRecord[0]) == "" {
+	if goalResourceRecord != "" {
+		if requestedSessionID == "" {
 			return runtimeprovider.Request{}, "", nil, fmt.Errorf(
 				"Goal resource launch requires an exact preallocated --session-id and record",
 			)
 		}
-		ref, refErr := referenceForRecord(goalResourceRecord[0])
+		ref, refErr := referenceForRecord(goalResourceRecord)
 		if refErr != nil {
 			return runtimeprovider.Request{}, "", nil, refErr
 		}
@@ -848,7 +848,7 @@ func inferredRuntimeState(state string) (runtimeprovider.State, bool) {
 func recoverDetachedSession(
 	ctx context.Context,
 	sessionID string,
-	goalResourceRecord ...string,
+	goalResourceRecord string,
 ) (detached.RuntimeStatus, error) {
 	_, stateDir, err := readSupervisorMetadata(sessionID)
 	if err != nil {
@@ -856,7 +856,7 @@ func recoverDetachedSession(
 	}
 	manifest, inferred, err := runtimeManifestForDetachedSession(sessionID, stateDir)
 	if errors.Is(err, errLegacyRuntimeProviderIdentity) {
-		if len(goalResourceRecord) > 0 {
+		if goalResourceRecord != "" {
 			return detached.RuntimeStatus{}, fmt.Errorf(
 				"legacy runtime session has no authenticated prior Goal resource context; automatic Resume backfill is refused",
 			)
@@ -868,18 +868,13 @@ func recoverDetachedSession(
 	}
 	var goalReference *runtimeprovider.GoalResourceReference
 	var goalJournal *goalresource.Journal
-	if len(goalResourceRecord) > 0 {
-		if strings.TrimSpace(goalResourceRecord[0]) == "" {
-			return detached.RuntimeStatus{}, fmt.Errorf(
-				"Goal Resume requires a nonempty resource record",
-			)
-		}
+	if goalResourceRecord != "" {
 		if manifest.GoalResource == nil {
 			return detached.RuntimeStatus{}, fmt.Errorf(
 				"legacy runtime manifest cannot be backfilled with a Goal resource record",
 			)
 		}
-		ref, refErr := referenceForRecord(goalResourceRecord[0])
+		ref, refErr := referenceForRecord(goalResourceRecord)
 		if refErr != nil {
 			return detached.RuntimeStatus{}, refErr
 		}

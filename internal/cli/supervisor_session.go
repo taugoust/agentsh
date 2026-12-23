@@ -614,7 +614,7 @@ type sessionStartLauncher func(
 	workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
 	envInherit []string,
 	runtimeProfile, inputBundle string,
-	goalResourceRecord ...string,
+	goalResourceRecord string,
 ) (*detachedSessionStartResult, error)
 
 func newSessionStartCmd() *cobra.Command {
@@ -675,9 +675,8 @@ broker features remain out of scope.`,
 			if len(workspaces) == 0 {
 				workspaces = []string{"."}
 			}
-			var goalResourceRecords []string
-			if cmd.Flags().Changed("goal-resource-record") {
-				goalResourceRecords = []string{goalResourceRecord}
+			if err := requireGoalResourceRecordValue(cmd, goalResourceRecord); err != nil {
+				return err
 			}
 			res, err := start(
 				cmd.Context(),
@@ -690,7 +689,7 @@ broker features remain out of scope.`,
 				envInherit,
 				runtimeProfile,
 				runtimeInputBundle,
-				goalResourceRecords...,
+				goalResourceRecord,
 			)
 			if err != nil {
 				return err
@@ -880,7 +879,7 @@ func startDetachedSupervisorSessionWithInput(
 	workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
 	envInherit []string,
 	runtimeProfile, inputBundle string,
-	goalResourceRecord ...string,
+	goalResourceRecord string,
 ) (*detachedSessionStartResult, error) {
 	return startDetachedSupervisorSessionAtGeneration(
 		ctx,
@@ -894,7 +893,7 @@ func startDetachedSupervisorSessionWithInput(
 		runtimeProfile,
 		inputBundle,
 		1,
-		goalResourceRecord...,
+		goalResourceRecord,
 	)
 }
 
@@ -906,14 +905,14 @@ func startDetachedSupervisorSessionAtGeneration(
 	envInherit []string,
 	runtimeProfile, inputBundle string,
 	expectedGeneration uint64,
-	goalResourceRecord ...string,
+	goalResourceRecord string,
 ) (*detachedSessionStartResult, error) {
 	if expectedGeneration == 0 {
 		return nil, fmt.Errorf("detached supervisor expected generation must be positive")
 	}
 	request, configPath, cfg, err := prepareDetachedRuntimeRequest(
 		requestedSessionID, workspaces, workspaceMode, policyName,
-		runtimeHomeMode, envBaseMode, envInherit, runtimeProfile, goalResourceRecord...,
+		runtimeHomeMode, envBaseMode, envInherit, runtimeProfile, goalResourceRecord,
 	)
 	if err != nil {
 		return nil, err
@@ -1511,12 +1510,21 @@ func validateDetachedRuntimeHandshake(
 	return nil
 }
 
+// requireGoalResourceRecordValue rejects an explicitly empty
+// --goal-resource-record; an empty value otherwise means "no Goal".
+func requireGoalResourceRecordValue(cmd *cobra.Command, record string) error {
+	if cmd.Flags().Changed("goal-resource-record") && strings.TrimSpace(record) == "" {
+		return fmt.Errorf("--goal-resource-record must not be empty")
+	}
+	return nil
+}
+
 func newSessionRecoverCmd() *cobra.Command {
 	return newSessionRecoverCmdWithRecovery(recoverDetachedSession)
 }
 
 func newSessionRecoverCmdWithRecovery(
-	recoverSession func(context.Context, string, ...string) (detached.RuntimeStatus, error),
+	recoverSession func(context.Context, string, string) (detached.RuntimeStatus, error),
 ) *cobra.Command {
 	var outputJSON bool
 	var goalResourceRecord string
@@ -1525,11 +1533,10 @@ func newSessionRecoverCmdWithRecovery(
 		Short: "Recover the exact detached supervisor and retained session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var goalResourceRecords []string
-			if cmd.Flags().Changed("goal-resource-record") {
-				goalResourceRecords = []string{goalResourceRecord}
+			if err := requireGoalResourceRecordValue(cmd, goalResourceRecord); err != nil {
+				return err
 			}
-			status, err := recoverSession(cmd.Context(), args[0], goalResourceRecords...)
+			status, err := recoverSession(cmd.Context(), args[0], goalResourceRecord)
 			if err != nil {
 				return err
 			}

@@ -18,14 +18,15 @@ func TestRuntimeProviderSessionStartCLIOptionalGoalArgument(t *testing.T) {
 		name         string
 		args         []string
 		wantID       string
-		wantRecords  []string
+		wantRecord   string
+		wantCalls    int
 		wantPrepared bool
 	}{
-		{name: "ordinary generated identity", wantPrepared: true},
-		{name: "ordinary explicit identity", args: []string{"--session-id", sessionID}, wantID: sessionID, wantPrepared: true},
-		{name: "explicit empty Goal record", args: []string{"--session-id", sessionID, "--goal-resource-record="}, wantID: sessionID, wantRecords: []string{""}},
-		{name: "empty Goal record without identity", args: []string{"--goal-resource-record="}, wantRecords: []string{""}},
-		{name: "Goal record without identity", args: []string{"--goal-resource-record", "record.json"}, wantRecords: []string{"record.json"}},
+		{name: "ordinary generated identity", wantCalls: 1, wantPrepared: true},
+		{name: "ordinary explicit identity", args: []string{"--session-id", sessionID}, wantID: sessionID, wantCalls: 1, wantPrepared: true},
+		{name: "explicit empty Goal record", args: []string{"--session-id", sessionID, "--goal-resource-record="}},
+		{name: "empty Goal record without identity", args: []string{"--goal-resource-record="}},
+		{name: "Goal record without identity", args: []string{"--goal-resource-record", "record.json"}, wantRecord: "record.json", wantCalls: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -42,20 +43,15 @@ func TestRuntimeProviderSessionStartCLIOptionalGoalArgument(t *testing.T) {
 			cmd := newSessionStartCmdWithLauncher(func(
 				ctx context.Context, requestedID string, workspaces []string,
 				workspaceMode, policyName, runtimeHomeMode, envBaseMode string,
-				envInherit []string, runtimeProfile, inputBundle string, records ...string,
+				envInherit []string, runtimeProfile, inputBundle string, record string,
 			) (*detachedSessionStartResult, error) {
 				calls++
-				if requestedID != test.wantID || len(records) != len(test.wantRecords) {
-					t.Fatalf("CLI forwarded identity=%q records=%q", requestedID, records)
-				}
-				for index := range records {
-					if records[index] != test.wantRecords[index] {
-						t.Fatalf("CLI changed explicit Goal record %q", records)
-					}
+				if requestedID != test.wantID || record != test.wantRecord {
+					t.Fatalf("CLI forwarded identity=%q record=%q", requestedID, record)
 				}
 				request, _, _, err := prepareDetachedRuntimeRequest(
 					requestedID, workspaces, workspaceMode, policyName,
-					runtimeHomeMode, envBaseMode, envInherit, runtimeProfile, records...,
+					runtimeHomeMode, envBaseMode, envInherit, runtimeProfile, record,
 				)
 				if err != nil {
 					return nil, err
@@ -74,7 +70,8 @@ func TestRuntimeProviderSessionStartCLIOptionalGoalArgument(t *testing.T) {
 			cmd.SetErr(io.Discard)
 			cmd.SetArgs(append([]string{"--detach", "--workspace", workspace}, test.args...))
 			err := cmd.Execute()
-			if calls != 1 || err == nil || errors.Is(err, preparedOnly) != test.wantPrepared {
+			if calls != test.wantCalls || err == nil ||
+				errors.Is(err, preparedOnly) != test.wantPrepared {
 				t.Fatalf("CLI preparation calls=%d err=%v", calls, err)
 			}
 			if !test.wantPrepared {

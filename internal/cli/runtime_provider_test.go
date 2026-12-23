@@ -37,7 +37,7 @@ sessions:
 
 	request, gotConfigPath, cfg, err := prepareDetachedRuntimeRequest(
 		sessionID, []string{workspace}, string(types.WorkspaceModeShadow), "default",
-		"", "", nil, "compatibility",
+		"", "", nil, "compatibility", "",
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ sessions:
 	unknownID := "session-" + uuid.NewString()
 	_, _, _, err = prepareDetachedRuntimeRequest(
 		unknownID, []string{workspace}, string(types.WorkspaceModeShadow), "default",
-		"", "", nil, "project-selected",
+		"", "", nil, "project-selected", "",
 	)
 	if err == nil || !strings.Contains(err.Error(), "not configured") {
 		t.Fatalf("unknown runtime profile error = %v", err)
@@ -97,7 +97,7 @@ sessions:
 	sessionID := "session-" + uuid.NewString()
 	_, _, _, err := prepareDetachedRuntimeRequest(
 		sessionID, []string{t.TempDir()}, string(types.WorkspaceModeShadow), "default",
-		"", "", nil, "pi-linux-qemu-v1",
+		"", "", nil, "pi-linux-qemu-v1", "",
 	)
 	if err == nil || !strings.Contains(err.Error(), "operator ceiling") {
 		t.Fatalf("external runtime error = %v", err)
@@ -128,6 +128,7 @@ func TestRuntimeProviderDefaultsToNativeAndExposesStartFlag(t *testing.T) {
 		"",
 		"",
 		nil,
+		"",
 		"",
 	)
 	if err != nil {

@@ -20,39 +20,31 @@ import (
 )
 
 func TestRuntimeGoalResourceRecoverCLIOptionalArgument(t *testing.T) {
-	for _, args := range [][]string{nil, {"--goal-resource-record="}, {"--goal-resource-record", "record.json"}} {
+	for _, test := range []struct {
+		args       []string
+		wantRecord string
+		wantCalls  int
+	}{
+		{wantCalls: 1},
+		{args: []string{"--goal-resource-record="}},
+		{args: []string{"--goal-resource-record", "record.json"}, wantRecord: "record.json", wantCalls: 1},
+	} {
 		calls := 0
 		cmd := newSessionRecoverCmdWithRecovery(
-			func(_ context.Context, id string, records ...string) (detached.RuntimeStatus, error) {
+			func(_ context.Context, id string, record string) (detached.RuntimeStatus, error) {
 				calls++
-				wantCount := 0
-				if len(args) != 0 {
-					wantCount = 1
-				}
-				if id != "session-test" || len(records) != wantCount {
-					t.Fatalf(
-						"recovery CLI changed optional argument: id=%q records=%q",
-						id,
-						records,
-					)
-				}
-				if wantCount == 1 {
-					want := ""
-					if len(args) == 2 {
-						want = args[1]
-					}
-					if records[0] != want {
-						t.Fatalf("recovery CLI changed explicit argument: %q", records)
-					}
+				if id != "session-test" || record != test.wantRecord {
+					t.Fatalf("recovery CLI forwarded id=%q record=%q", id, record)
 				}
 				return detached.RuntimeStatus{SessionID: id}, nil
 			},
 		)
 		cmd.SetOut(io.Discard)
 		cmd.SetErr(io.Discard)
-		cmd.SetArgs(append([]string{"session-test"}, args...))
-		if err := cmd.Execute(); err != nil || calls != 1 {
-			t.Fatalf("ordinary/native-compatible recovery forwarding: calls=%d err=%v", calls, err)
+		cmd.SetArgs(append([]string{"session-test"}, test.args...))
+		err := cmd.Execute()
+		if calls != test.wantCalls || (err == nil) != (test.wantCalls == 1) {
+			t.Fatalf("recovery %v: calls=%d err=%v", test.args, calls, err)
 		}
 	}
 }
