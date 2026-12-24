@@ -44,6 +44,9 @@ type NixDaemonManagerOptions struct {
 	// stop whenever the helper unit becomes inactive, including when the
 	// helper is killed. Leased helpers set it because nothing restarts them.
 	BindToHelper bool
+	// ExtraSandboxPaths are added to every daemon's extra-sandbox-paths. Only
+	// the helper's operator sets them.
+	ExtraSandboxPaths []string
 	// TargetUID is the only user whose supervisors may start daemons.
 	TargetUID uint32
 	// GateTimeout bounds how long the wrapper waits for the helper to attach
@@ -286,6 +289,9 @@ func (o NixDaemonManagerOptions) validate() error {
 		(!filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/") {
 		return fmt.Errorf("nix daemon socket dir must be an absolute, clean, non-root path")
 	}
+	if err := ValidateNixDaemonExtraSandboxPaths(o.ExtraSandboxPaths); err != nil {
+		return err
+	}
 	if o.BindToHelper && !strings.HasSuffix(o.HelperUnit, ".service") {
 		return fmt.Errorf("binding nix daemons to the helper needs the helper's service unit")
 	}
@@ -502,6 +508,9 @@ func (m *NixDaemonManager) launchLocked(
 	}
 	if m.opts.BindToHelper {
 		spec.BindsTo = m.opts.HelperUnit
+	}
+	for _, path := range m.opts.ExtraSandboxPaths {
+		spec.ExecStart = append(spec.ExecStart, "--extra-sandbox-path", path)
 	}
 	if err := m.units.Start(ctx, spec); err != nil {
 		return m.abortLocked(ctx, rec, fmt.Errorf("start nix daemon unit: %w", err))
