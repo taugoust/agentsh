@@ -113,6 +113,10 @@ type FileRule struct {
 	// Disabled drops the base rule with this name. Only valid in a policy
 	// that extends one.
 	Disabled bool `yaml:"disabled,omitempty"`
+
+	// ExactApproval makes each approval of this rule its own prompt. A
+	// command-wide approval or a directory or tree grant does not cover it.
+	ExactApproval bool `yaml:"exact_approval,omitempty"`
 }
 
 type NetworkRule struct {
