@@ -171,6 +171,9 @@ type ExecGuidance struct {
 	Retryable bool   `json:"retryable,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 
+	// Message is the matched policy rule's message, when the rule sets one.
+	Message string `json:"message,omitempty"`
+
 	PolicyRule       string `json:"policy_rule,omitempty"`
 	BlockedOperation string `json:"blocked_operation,omitempty"`
 	BlockedTarget    string `json:"blocked_target,omitempty"`
