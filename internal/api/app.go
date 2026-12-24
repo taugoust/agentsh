@@ -1965,6 +1965,17 @@ func policyDeniedMessage(pre policy.Decision) string {
 	return "command denied by policy"
 }
 
+// policyDeniedText is the denial text for PTY and gRPC clients. The CLI detects
+// policy denials by the "command denied" marker, so the rule's message follows
+// that marker rather than replacing it.
+func policyDeniedText(pre policy.Decision) string {
+	const marker = "command denied by policy"
+	if msg := policyDeniedMessage(pre); msg != marker {
+		return marker + ": " + msg
+	}
+	return marker
+}
+
 func guidanceForPolicyDenied(
 	req types.ExecRequest,
 	pre policy.Decision,
