@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -402,11 +403,47 @@ func (p *Proxy) acceptLoop() {
 
 type bufferedReadConn struct {
 	net.Conn
-	reader io.Reader
+	reader *bufio.Reader
 }
 
 func (c *bufferedReadConn) Read(buf []byte) (int, error) {
 	return c.reader.Read(buf)
+}
+
+// watchConnectClientClose returns a context that is cancelled when the CONNECT
+// client closes its connection, so a pending approval is withdrawn instead of
+// outliving the client. Bytes the client sends meanwhile stay buffered for the
+// tunnel. stop must be called before anything else reads from client.
+func watchConnectClientClose(
+	parent context.Context,
+	client net.Conn,
+) (ctx context.Context, stop func()) {
+	c, ok := client.(*bufferedReadConn)
+	if !ok || c.Conn.SetReadDeadline(time.Time{}) != nil {
+		return parent, func() {}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := 1; n <= c.reader.Size(); n = c.reader.Buffered() + 1 {
+			if _, err := c.reader.Peek(n); err != nil {
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					cancel()
+				}
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			_ = c.Conn.SetReadDeadline(time.Unix(1, 0))
+			<-done
+			_ = c.Conn.SetReadDeadline(time.Time{})
+			cancel()
+		})
+	}
 }
 
 func (p *Proxy) handleConn(c net.Conn) error {
@@ -902,7 +939,9 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	}
 
 	ctx := req.Context()
-	dec := p.checkConnectNetwork(ctx, commandID, host, hostPort, port, redirectResult)
+	approvalCtx, stopClientWatch := watchConnectClientClose(ctx, client)
+	defer stopClientWatch()
+	dec := p.checkConnectNetwork(approvalCtx, commandID, host, hostPort, port, redirectResult)
 	eventFields := map[string]any{
 		"method":      "CONNECT",
 		"resolved_ip": "",
@@ -1045,7 +1084,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			eventFields["dial_resolved_ip"] = dialResolvedIP
 		}
 		exactDecision := p.checkNetworkExactIP(host, dialResolvedIP, port)
-		exactDecision = p.maybeApprove(ctx, commandID, exactDecision, "network", hostPort)
+		exactDecision = p.maybeApprove(approvalCtx, commandID, exactDecision, "network", hostPort)
 		if exactDecision.EffectiveDecision != types.DecisionAllow {
 			exactDecision.EffectiveDecision = types.DecisionDeny
 			eventFields["policy_ip"] = dialResolvedIP
@@ -1073,6 +1112,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		}
 		dec = exactDecision
 	}
+	stopClientWatch()
 
 	strictHTTPS := p.strictPublicEgress && port == 443
 	var firstClientHello []byte
