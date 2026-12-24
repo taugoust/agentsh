@@ -161,6 +161,7 @@ type App struct {
 
 	guestEgressApprovalMu          sync.Mutex
 	guestEgressApprovalDelegations map[[32]byte]*guestEgressApprovalDelegation
+	goalEgressApprovals            map[goalEgressApprovalKey]*guestEgressApprovalHandle
 
 	approvalUIMu sync.Mutex
 	approvalUIs  map[string]*approvalUIEndpoint
@@ -649,6 +650,11 @@ func (a *App) Router() http.Handler {
 			a.requestDraftPublicationApproval,
 		)
 		r.Post("/sessions/{id}/tools/request_guest_egress_approval", a.requestGuestEgressApproval)
+		r.Post("/sessions/{id}/tools/goal_egress_approval", a.createGoalEgressApproval)
+		r.Delete(
+			"/sessions/{id}/tools/goal_egress_approval/{goalID}",
+			a.deleteGoalEgressApproval,
+		)
 		r.Post("/sessions/{id}/tools/request_approval", a.requestApprovalTool)
 
 		r.Get("/events/search", a.searchEvents)
