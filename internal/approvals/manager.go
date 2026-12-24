@@ -122,6 +122,11 @@ type Manager struct {
 	// active cooldowns and is guarded by mu.
 	onceOnlyCooldown time.Duration
 	onceOnlyDenied   map[onceOnlyKey]time.Time
+
+	// onceRoutes lets the next request for a scope pass once, for allows whose
+	// client had left before the decision: sessionID -> scope key -> expiry.
+	// Guarded by mu.
+	onceRoutes map[string]map[string]time.Time
 }
 
 type terminalCause uint8
@@ -782,7 +787,7 @@ func (m *Manager) RequestApproval(ctx context.Context, req Request) (Resolution,
 		commandRun := NewCommandRunScope()
 		cacheScope = &commandRun
 	}
-	return m.requestApproval(ctx, req, cacheScope)
+	return m.requestApproval(ctx, req, cacheScope, false, nil)
 }
 
 // RequestApprovalScoped checks the exact requested scope (including covering
@@ -831,13 +836,20 @@ func (m *Manager) RequestApprovalScoped(
 	for key, value := range ScopeFields(scope) {
 		req.Fields[key] = value
 	}
-	return m.requestApproval(ctx, req, &scope)
+	return m.requestApproval(ctx, req, &scope, false, nil)
 }
 
+// requestApproval registers req as pending and waits for its terminal
+// resolution. When join is set and an undecided approval already covers the same
+// session, kind and target, the request waits on that approval and raises no
+// prompt. approvalID, when non-nil, receives the ID of the approval the call is
+// answered by.
 func (m *Manager) requestApproval(
 	ctx context.Context,
 	req Request,
 	cacheScope *Scope,
+	join bool,
+	approvalID *string,
 ) (Resolution, error) {
 	if m == nil {
 		err := fmt.Errorf("approval manager is unavailable")
@@ -901,6 +913,18 @@ func (m *Manager) requestApproval(
 			m.emitScopedEvent(ctx, eventType, req.CommandID, cached)
 			return resolutionFromScopedDecision(cached, eventType), nil
 		}
+	}
+	if join {
+		if existing := m.pendingForTargetLocked(req); existing != nil {
+			m.mu.Unlock()
+			if approvalID != nil {
+				*approvalID = existing.req.ID
+			}
+			return m.awaitJoinedApproval(ctx, existing)
+		}
+	}
+	if approvalID != nil {
+		*approvalID = req.ID
 	}
 	if _, exists := m.pending[req.ID]; exists {
 		m.mu.Unlock()
@@ -1327,6 +1351,7 @@ func (m *Manager) ClearSession(ctx context.Context, sessionID string) {
 	}
 	delete(m.scoped, sessionID)
 	delete(m.commandScoped, sessionID)
+	delete(m.onceRoutes, sessionID)
 	for key := range m.onceOnlyDenied {
 		if key.sessionID == sessionID {
 			delete(m.onceOnlyDenied, key)

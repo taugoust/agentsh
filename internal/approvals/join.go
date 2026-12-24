@@ -1,0 +1,111 @@
+package approvals
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// RequestApprovalJoin is RequestApproval for a request that may repeat an
+// approval already pending. If an undecided approval exists for the same
+// session, kind and target, the call waits on it and raises no second prompt.
+// The returned string is the ID of the approval the call was answered by.
+//
+// Cancelling ctx ends only this call. The approval it joined, or the one it
+// raised, stays pending until it is decided or its timeout expires.
+func (m *Manager) RequestApprovalJoin(
+	ctx context.Context,
+	req Request,
+) (Resolution, string, error) {
+	var cacheScope *Scope
+	if req.SessionID != "" && req.CommandID != "" {
+		commandRun := NewCommandRunScope()
+		cacheScope = &commandRun
+	}
+	var approvalID string
+	res, err := m.requestApproval(ctx, req, cacheScope, true, &approvalID)
+	return res, approvalID, err
+}
+
+// pendingForTargetLocked returns the undecided approval that req repeats: same
+// session, kind and target. The caller holds m.mu.
+func (m *Manager) pendingForTargetLocked(req Request) *pending {
+	if req.SessionID == "" || req.Target == "" {
+		return nil
+	}
+	for _, p := range m.pending {
+		if p != nil && p.terminal == nil && p.req.SessionID == req.SessionID &&
+			p.req.Kind == req.Kind && p.req.Target == req.Target {
+			return p
+		}
+	}
+	return nil
+}
+
+// awaitJoinedApproval waits for the approval p that a duplicate request joined.
+// Only p's own decision, timeout or session close ends the wait, or ctx.
+func (m *Manager) awaitJoinedApproval(ctx context.Context, p *pending) (Resolution, error) {
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+		return Resolution{
+			Reason: ctx.Err().Error(),
+			Scope:  ScopeOnce,
+			At:     time.Now().UTC(),
+		}, ctx.Err()
+	}
+	terminal := m.observePending(p)
+	var err error
+	switch terminal.cause {
+	case terminalCauseDecision:
+	case terminalCauseTimedOut:
+		err = ErrTimeout
+	case terminalCauseSessionClosed:
+		err = ErrSessionClosed
+	default:
+		err = fmt.Errorf("joined approval ended: %s", terminal.resolution.Reason)
+	}
+	return terminal.resolution, err
+}
+
+// AddOnceRoute lets the next request for scope in sessionID pass without a
+// prompt, once, until window has elapsed. A non-positive window uses the
+// manager's approval timeout. It records an allow whose client had left, so
+// that the client's retry can pass without a new prompt.
+func (m *Manager) AddOnceRoute(sessionID string, scope Scope, window time.Duration) {
+	if m == nil || sessionID == "" || !validScope(scope) {
+		return
+	}
+	if window <= 0 {
+		window = m.timeout
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.onceRoutes == nil {
+		m.onceRoutes = make(map[string]map[string]time.Time)
+	}
+	if m.onceRoutes[sessionID] == nil {
+		m.onceRoutes[sessionID] = make(map[string]time.Time)
+	}
+	m.onceRoutes[sessionID][scope.Key] = time.Now().Add(window)
+}
+
+// ConsumeOnceRoute reports whether an unexpired once route covers scope in
+// sessionID, and spends it. A route passes exactly one request.
+func (m *Manager) ConsumeOnceRoute(sessionID string, scope Scope) bool {
+	if m == nil || sessionID == "" || !validScope(scope) {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	routes := m.onceRoutes[sessionID]
+	until, ok := routes[scope.Key]
+	if !ok {
+		return false
+	}
+	delete(routes, scope.Key)
+	if len(routes) == 0 {
+		delete(m.onceRoutes, sessionID)
+	}
+	return !time.Now().After(until)
+}
