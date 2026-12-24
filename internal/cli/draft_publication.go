@@ -25,10 +25,13 @@ func newDraftApprovePublicationCmd() *cobra.Command {
 	var timeout time.Duration
 	command := &cobra.Command{
 		Use:   "approve-publication",
-		Short: "Ask on this terminal before pushing a Draft and opening its PR",
+		Short: "Ask on this terminal before pushing a Draft (and opening its PR)",
 		Long: `Shows the Draft publication approval on the controlling terminal and
 waits for the answer. It is the same approval that supervised Pi shows for
 request_draft_publication_approval.
+
+Give either --forge-repository with --base-branch (push and open a PR) or
+--push-destination (push only), not both.
 
 Exit status: 0 approved, 77 denied, 1 error (for example, no terminal).
 It refuses to run inside an AgentSH session.`,
@@ -46,6 +49,8 @@ It refuses to run inside an AgentSH session.`,
 		"forge repository, for example github.com/owner/repo")
 	flags.StringVar(&publication.Branch, "branch", "", "branch to push")
 	flags.StringVar(&publication.BaseBranch, "base-branch", "", "PR base branch")
+	flags.StringVar(&publication.PushDestination, "push-destination", "",
+		"git remote name to push to without opening a PR, for example origin")
 	flags.StringVar(&publication.ResultCommit, "result-commit", "", "commit to push")
 	flags.DurationVar(&timeout, "timeout", 5*time.Minute, "how long to wait for an answer")
 	return command
