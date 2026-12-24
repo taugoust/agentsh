@@ -138,6 +138,13 @@ func ExportGitDraftRepositoryResult(
 		if err != nil {
 			return err
 		}
+		if verified.Changed {
+			if err := refuseIgnoredCollisions(
+				ctx, git, inputFile, resultFile, repository, verified, output,
+			); err != nil {
+				return err
+			}
+		}
 		report = GitRepositoryResultReport{
 			SchemaVersion: 2, SessionID: sessionID, VolumeID: request.VolumeID,
 			Name: verified.Name, BaselineCommit: verified.BaselineCommit,
@@ -148,6 +155,40 @@ func ExportGitDraftRepositoryResult(
 		return nil
 	})
 	return report, err
+}
+
+// refuseIgnoredCollisions removes the exported bundle when the verified result
+// would overwrite ignored files in its source checkout.
+func refuseIgnoredCollisions(
+	ctx context.Context,
+	git string,
+	inputFile, resultFile *os.File,
+	name string,
+	verified gitdraft.RepositoryResult,
+	output string,
+) error {
+	envelope, err := gitdraft.ReadInputEnvelopeFromArchive(inputFile)
+	if err != nil {
+		_ = os.Remove(output)
+		return err
+	}
+	source := ""
+	for _, mapping := range envelope.Repositories {
+		if mapping.Name == name {
+			source = mapping.Repository
+		}
+	}
+	if source == "" {
+		_ = os.Remove(output)
+		return fmt.Errorf("Git Draft result repository is not mapped")
+	}
+	if err := gitdraft.CheckIgnoredPathCollisions(
+		ctx, git, source, inputFile, resultFile, verified.BaselineCommit, verified.ResultCommit,
+	); err != nil {
+		_ = os.Remove(output)
+		return err
+	}
+	return nil
 }
 
 func SealGitDraft(
