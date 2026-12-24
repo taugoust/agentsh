@@ -1484,7 +1484,9 @@ func (a *App) enforceFilePolicyPaths(
 	// The target's approval covers the paths matching its rule, but a
 	// stored deny of one of them still refuses the request.
 	for _, approval := range covered {
-		scope, ok, _ := fileApprovalScopeOptions(operation, approval.path, approval.decision.Rule)
+		scope, ok, _ := fileApprovalScopeOptions(
+			operation, approval.path, approval.decision.Rule, approval.decision.ExactApproval,
+		)
 		if !ok {
 			continue
 		}
@@ -1499,7 +1501,9 @@ func (a *App) enforceFilePolicyPaths(
 	var needed []readLeaseRule
 	for _, approval := range pending {
 		path, rule := approval.path, approval.decision.Rule
-		scope, ok, scopeOptions := fileApprovalScopeOptions(operation, path, rule)
+		scope, ok, scopeOptions := fileApprovalScopeOptions(
+			operation, path, rule, approval.decision.ExactApproval,
+		)
 		if !ok {
 			return http.StatusForbidden, errors.New(
 				"operation requires approval but no valid approval scope exists",

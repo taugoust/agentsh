@@ -306,6 +306,8 @@ file_rules:
     decision: approve
     message: "Agent wants to change the project's git config: {{.Path}}"
     timeout: 5m
+    # An approval for the whole command or a directory never covers it.
+    exact_approval: true
 
   - name: base-project-git-hooks-writes
     description: Everything under the opened project's hooks directories, including submodule hooks

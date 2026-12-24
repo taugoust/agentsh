@@ -211,6 +211,9 @@ type Decision struct {
 	// not be unique: it is the rule's position in the policy plus one, or 0
 	// when no file rule matched.
 	FileRuleIndex int
+	// ExactApproval is set on an approve decision whose file rule asks that
+	// only an approval of this exact scope answers it.
+	ExactApproval bool
 }
 
 func NewEngine(p *Policy, enforceApprovals bool, enforceRedirects bool) (*Engine, error) {
@@ -1252,6 +1255,8 @@ func (e *Engine) CheckFile(p string, operation string) Decision {
 				dec := e.wrapDecision(r.rule.Decision, r.rule.Name, msg, nil)
 				dec = withApprovalTimeout(dec, r.rule.Timeout.Duration)
 				dec.FileRuleIndex = i + 1
+				dec.ExactApproval = r.rule.ExactApproval &&
+					dec.PolicyDecision == types.DecisionApprove
 
 				// Handle file redirect if configured
 				if r.redirectTo != "" && dec.PolicyDecision == types.DecisionRedirect {
