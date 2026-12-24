@@ -60,11 +60,23 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 		writeToolError(w, http.StatusNotFound, "session not found")
 		return
 	}
+	// A child's import is stored under its own lane and merged only into that
+	// lane's commands, so a worker's .envrc never changes the parent's
+	// environment or another worker's.
+	claim, capabilityErr := a.authenticateChildCapability(r.Context(), r, id)
+	if capabilityErr != nil {
+		writeChildCapabilityError(w, capabilityErr)
+		return
+	}
+	lane := ""
+	if claim != nil {
+		lane = claim.laneID
+	}
 	engine := a.policyEngineFor(s)
 	cfg := engine.DirenvImportPolicy()
 	if !cfg.Enabled {
-		old, _ := s.DirenvEnvironment()
-		_, generation, revoked := pruneDirenvEnvironment(cfg, s, old)
+		old, _ := s.DirenvEnvironmentForLane(lane)
+		_, generation, revoked := pruneDirenvEnvironment(cfg, s, lane, old)
 		writeJSON(w, http.StatusForbidden, toolResponse{
 			OK: false,
 			Result: refreshDirenvResult{
@@ -87,17 +99,24 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 	// supervised session that both escapes the workspace import boundary and
 	// turns harmless probes such as /.envrc into approval prompts. Search only
 	// through the effective workspace. If no .envrc exists there, clear any
-	// prior imported snapshot without dispatching direnv at all.
-	hasEnvrc, discoveryErr := direnvFileWithinWorkspace(workdir, s.WorkspaceMountPath())
+	// prior imported snapshot without dispatching direnv at all. A working
+	// directory outside the workspace, which a real-paths session's commands
+	// may use (for example a worker's own git worktree), is searched alone:
+	// direnv then loads only that directory's .envrc.
+	searchRoot := s.WorkspaceMountPath()
+	if !session.IsRealPathUnder(filepath.Clean(workdir), filepath.Clean(searchRoot)) {
+		searchRoot = workdir
+	}
+	hasEnvrc, discoveryErr := direnvFileWithinWorkspace(workdir, searchRoot)
 	if discoveryErr != nil {
-		_, generation := s.DirenvEnvironment()
+		_, generation := s.DirenvEnvironmentForLane(lane)
 		result := refreshDirenvResult{State: "unavailable", Generation: generation}
 		writeJSON(w, http.StatusOK, toolResponse{OK: false, Result: result})
 		return
 	}
 	if !hasEnvrc {
-		old, _ := s.DirenvEnvironment()
-		generation, _ := s.ReplaceDirenvEnvironment(map[string]string{})
+		old, _ := s.DirenvEnvironmentForLane(lane)
+		generation, _ := s.ReplaceDirenvEnvironmentForLane(lane, map[string]string{})
 		result := refreshDirenvResult{
 			State:      "no_envrc",
 			UnsetCount: len(old),
@@ -116,7 +135,7 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 				"rejected_count": 0, "generation": result.Generation, "duration_ms": 0,
 			},
 		)
-		if err := a.persistDetachedDirenvState(s, true); err != nil {
+		if err := a.persistDetachedDirenvLane(s, lane); err != nil {
 			writeToolError(
 				w,
 				http.StatusInternalServerError,
@@ -134,12 +153,20 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 	var generation uint64
 	callbackRan := false
 	ignoreBackground, _ := a.sessionSharedExecutionSupport(s)
+	ctx := r.Context()
+	var admissionCheck func() error
+	if claim != nil {
+		admissionCheck = claim.validate
+		var cleanupCapabilityContext func()
+		ctx, cleanupCapabilityContext = contextForChildCapability(ctx, claim)
+		defer cleanupCapabilityContext()
+	}
 	execReq := types.ExecRequest{
 		Command: "direnv", Args: []string{"export", "json"}, WorkingDir: req.Cwd,
 		Timeout: cfg.EvaluationTimeout.String(), IncludeEvents: "summary",
 		Actor: map[string]any{"kind": "extension", "label": "Pi direnv refresh"},
 	}
-	resp, code, err := a.execInSessionCoreWithOptions(r.Context(), id, execReq, internalExecOptions{
+	resp, code, err := a.execInSessionCoreWithOptions(ctx, id, execReq, internalExecOptions{
 		sensitive:  true,
 		provenance: policy.CommandProvenanceDirenvRefresh,
 		stdoutCaptureBytes: int64(
@@ -151,19 +178,26 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 		// Pi refreshes after every bash result; never wait behind background
 		// lanes when the session attributes them per command.
 		ignoreBackground: ignoreBackground,
+		admissionCheck:   admissionCheck,
+		direnvLaneID:     lane,
 		onAdmitted: func() {
-			old, generation = s.DirenvEnvironment()
-			old, generation, result.UnsetCount = pruneDirenvEnvironment(cfg, s, old)
+			old, generation = s.DirenvEnvironmentForLane(lane)
+			old, generation, result.UnsetCount = pruneDirenvEnvironment(cfg, s, lane, old)
 			result.Generation = generation
 		},
 		onSensitiveResult: func(run internalSensitiveExecResult) {
 			callbackRan = true
 			revoked := result.UnsetCount
-			result = evaluateDirenvResult(cfg, s, old, generation, run)
+			result = evaluateDirenvResult(cfg, s, lane, old, generation, run)
 			result.UnsetCount += revoked
 		},
 	})
 	result.DurationMS = time.Since(start).Milliseconds()
+	if claim != nil && claim.validate() != nil {
+		// The claim was revoked while direnv ran. Do not keep an import that
+		// revocation has already dropped.
+		s.DropLaneDirenvEnvironment(lane)
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) ||
 			strings.Contains(err.Error(), "queue timeout") {
@@ -192,7 +226,7 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 	okResult := result.State == "loaded" || result.State == "unchanged" ||
 		result.State == "no_envrc"
 	if okResult {
-		if err := a.persistDetachedDirenvState(s, true); err != nil {
+		if err := a.persistDetachedDirenvLane(s, lane); err != nil {
 			writeToolError(
 				w,
 				http.StatusInternalServerError,
@@ -202,6 +236,15 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, toolResponse{OK: okResult, Result: result})
+}
+
+// persistDetachedDirenvLane records the parent's import for detached
+// recovery. A child lane's import ends with its claim and is not recovered.
+func (a *App) persistDetachedDirenvLane(s *session.Session, lane string) error {
+	if lane != "" {
+		return nil
+	}
+	return a.persistDetachedDirenvState(s, true)
 }
 
 func direnvFileWithinWorkspace(workdir, workspaceRoot string) (bool, error) {
@@ -234,6 +277,7 @@ func direnvFileWithinWorkspace(workdir, workspaceRoot string) (bool, error) {
 func pruneDirenvEnvironment(
 	cfg policy.ResolvedDirenvImportPolicy,
 	s *session.Session,
+	lane string,
 	old map[string]string,
 ) (map[string]string, uint64, int) {
 	next := cloneStringMap(old)
@@ -247,13 +291,14 @@ func pruneDirenvEnvironment(
 		deleteFold(next, name)
 		removed++
 	}
-	generation, _ := s.ReplaceDirenvEnvironment(next)
+	generation, _ := s.ReplaceDirenvEnvironmentForLane(lane, next)
 	return next, generation, removed
 }
 
 func evaluateDirenvResult(
 	cfg policy.ResolvedDirenvImportPolicy,
 	s *session.Session,
+	lane string,
 	old map[string]string,
 	generation uint64,
 	run internalSensitiveExecResult,
@@ -318,7 +363,7 @@ func evaluateDirenvResult(
 		out.State = "invalid_output"
 		return out
 	}
-	newGeneration, changed := s.ReplaceDirenvEnvironment(next)
+	newGeneration, changed := s.ReplaceDirenvEnvironmentForLane(lane, next)
 	out.Generation = newGeneration
 	if changed {
 		out.State = "loaded"

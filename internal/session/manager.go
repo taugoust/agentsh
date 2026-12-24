@@ -118,6 +118,10 @@ type Session struct {
 	// commands but never copied into types.Session snapshots.
 	direnvEnv        map[string]string
 	direnvGeneration uint64
+	// laneDirenv holds each child lane's own direnv import, keyed by lane
+	// ID. A child's .envrc never reaches the parent's or another lane's
+	// commands.
+	laneDirenv map[string]laneDirenvState
 
 	workspaceUnmount func() error
 	runtimeCleanup   func() error
@@ -1835,16 +1839,33 @@ func (s *Session) FirstCwdEscapeWarn() bool {
 	return first
 }
 
+// laneDirenvState is one child lane's direnv import.
+type laneDirenvState struct {
+	env        map[string]string
+	generation uint64
+}
+
 // DirenvEnvironment returns a private copy for child-environment construction.
 // Callers must not serialize or log the returned values.
 func (s *Session) DirenvEnvironment() (map[string]string, uint64) {
+	return s.DirenvEnvironmentForLane("")
+}
+
+// DirenvEnvironmentForLane returns a private copy of the direnv import of one
+// child lane. The empty lane is the parent's session import.
+func (s *Session) DirenvEnvironmentForLane(lane string) (map[string]string, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make(map[string]string, len(s.direnvEnv))
-	for k, v := range s.direnvEnv {
+	env, generation := s.direnvEnv, s.direnvGeneration
+	if lane != "" {
+		state := s.laneDirenv[lane]
+		env, generation = state.env, state.generation
+	}
+	out := make(map[string]string, len(env))
+	for k, v := range env {
 		out[k] = v
 	}
-	return out, s.direnvGeneration
+	return out, generation
 }
 
 // DirenvNames returns names only; sensitive direnv values are never exposed to
@@ -1864,26 +1885,59 @@ func (s *Session) DirenvNames() []string {
 func (s *Session) ReplaceDirenvEnvironment(
 	next map[string]string,
 ) (generation uint64, changed bool) {
+	return s.ReplaceDirenvEnvironmentForLane("", next)
+}
+
+// ReplaceDirenvEnvironmentForLane atomically installs one complete generation
+// for one child lane. The empty lane is the parent's session import.
+func (s *Session) ReplaceDirenvEnvironmentForLane(
+	lane string,
+	next map[string]string,
+) (generation uint64, changed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(next) == len(s.direnvEnv) {
+	current, generation := s.direnvEnv, s.direnvGeneration
+	if lane != "" {
+		state := s.laneDirenv[lane]
+		current, generation = state.env, state.generation
+	}
+	if len(next) == len(current) {
 		equal := true
 		for k, v := range next {
-			if old, ok := s.direnvEnv[k]; !ok || old != v {
+			if old, ok := current[k]; !ok || old != v {
 				equal = false
 				break
 			}
 		}
 		if equal {
-			return s.direnvGeneration, false
+			return generation, false
 		}
 	}
-	s.direnvEnv = make(map[string]string, len(next))
+	installed := make(map[string]string, len(next))
 	for k, v := range next {
-		s.direnvEnv[k] = v
+		installed[k] = v
 	}
-	s.direnvGeneration++
-	return s.direnvGeneration, true
+	generation++
+	if lane == "" {
+		s.direnvEnv = installed
+		s.direnvGeneration = generation
+		return generation, true
+	}
+	if s.laneDirenv == nil {
+		s.laneDirenv = make(map[string]laneDirenvState)
+	}
+	s.laneDirenv[lane] = laneDirenvState{env: installed, generation: generation}
+	return generation, true
+}
+
+// DropLaneDirenvEnvironment forgets a child lane's direnv import.
+func (s *Session) DropLaneDirenvEnvironment(lane string) {
+	if lane == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.laneDirenv, lane)
 }
 
 func (s *Session) GetCwdEnvHistory() (cwd string, env map[string]string, history []string) {
