@@ -50,6 +50,9 @@ pkgs.lib.mergeAttrsList [
     approval-regression-tests = onLinux "agentsh-approval-regression-tests" (
       import ./approval-regression-tests.nix { inherit pkgs helpers; }
     );
+    remote-subagent-tests = onLinux "agentsh-remote-subagent-tests" (
+      import ./remote-subagent-tests.nix { inherit pkgs helpers; }
+    );
     workspace-volume-tests = onLinux "agentsh-workspace-volume-tests" (
       import ./workspace-volume-tests.nix { inherit pkgs helpers; }
     );
