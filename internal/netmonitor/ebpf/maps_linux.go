@@ -715,3 +715,23 @@ func isNoEntry(err error) bool {
 	return strings.Contains(err.Error(), "no such file or directory") ||
 		strings.Contains(err.Error(), "not found")
 }
+
+// AddAllowEntry inserts one exact TCP allow entry for key.CgroupID. Unlike
+// PopulateAllowlist it neither locks the cgroup nor replaces other entries, so
+// no deny-all window opens while a connect is held.
+func AddAllowEntry(coll *ebpf.Collection, key AllowKey) error {
+	if coll == nil {
+		return fmt.Errorf("nil collection")
+	}
+	if err := validatePolicyEntries(key.CgroupID, []AllowKey{key}, nil, "allow"); err != nil {
+		return err
+	}
+	if key.Protocol != 6 || key.Dport == 0 {
+		return fmt.Errorf("allow entry must be an exact TCP address and port")
+	}
+	m := coll.Maps["allowlist"]
+	if m == nil {
+		return fmt.Errorf("allowlist map missing")
+	}
+	return m.Put(key, uint8(1))
+}

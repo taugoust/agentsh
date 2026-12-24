@@ -784,7 +784,11 @@ func startNotifyHandlerForState(
 				"has_policy",
 				pol != nil,
 			)
-			unixmon.ServeNotifyWithExecve(ctx, notifyFD, sessID, pol, emitter, h, fileHandler, bl)
+			gate := connectGateFor(sessID, approvalsMgr, emitter)
+			unixmon.ServeNotifyWithExecve(
+				ctx, notifyFD, sessID, pol, emitter, h, fileHandler, bl,
+				unixmon.WithConnectGate(gate),
+			)
 			slog.Debug("ServeNotifyWithExecve returned", "session_id", sessID)
 		}()
 

@@ -348,6 +348,7 @@ func applyCgroupV2WithProxyEndpoints(
 	var helperCleanupDeferred *nethelperCleanupDeferredError
 	var attachmentEvidence map[string]any
 	cleanupEBPFResources := func() error {
+		connectGateDetach(sessionID, app.approvals, emit)
 		var cleanupErr error
 		if refreshCancel != nil {
 			refreshCancel()
@@ -810,6 +811,8 @@ func applyCgroupV2WithProxyEndpoints(
 							emit.Publish(ev)
 						}
 
+						connectGateAttachLocal(sessionID, app.approvals, emit, coll, cgid)
+
 						// Optional DNS refresh loop for domain-based rules.
 						if hasDomains && strict && refreshInterval > 0 {
 							refreshCtx, cancel := context.WithCancel(ctx)
@@ -1170,6 +1173,9 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 	}
 	if err := validateNethelperUpdateResponse(updReq, updResp); err != nil {
 		return failRegisteredSetup(err)
+	}
+	if defaultDeny {
+		connectGateAttachHelper(sessionID, app.approvals, emit)
 	}
 
 	helperWarnings := append([]string{}, regResp.Warnings...)
