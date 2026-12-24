@@ -1154,8 +1154,8 @@ func findFileScopedDecision(
 			delete(decisions, key)
 			continue
 		}
-		if dec.Operation == "" || requested.Operation == "" ||
-			dec.Operation != requested.Operation {
+		if kind != "file-tree" && (dec.Operation == "" || requested.Operation == "" ||
+			dec.Operation != requested.Operation) {
 			continue
 		}
 		// Directory approvals are deliberately rule-aware: approving a broad
@@ -1533,8 +1533,8 @@ func scopeCovers(granted Scope, requested Scope) bool {
 	if requested.Kind != "file" || requested.Exact {
 		return false
 	}
-	if granted.Operation == "" || requested.Operation == "" ||
-		granted.Operation != requested.Operation {
+	if granted.Kind != "file-tree" && (granted.Operation == "" || requested.Operation == "" ||
+		granted.Operation != requested.Operation) {
 		return false
 	}
 	if granted.Rule == "" || requested.Rule == "" || granted.Rule != requested.Rule {

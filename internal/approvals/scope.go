@@ -299,11 +299,13 @@ func NewFileTreeScope(operation, dirPath, rule string) (Scope, bool) {
 		return Scope{}, false
 	}
 	rule = strings.TrimSpace(rule)
-	key := "file-tree:" + operation + ":" + rule + ":" + dirPath
+	// A tree grant covers every operation of its rule under the directory, so
+	// the key leaves the operation out. Operation records the one asked about.
+	key := "file-tree:" + rule + ":" + dirPath
 	return Scope{
 		Kind:      "file-tree",
 		Key:       key,
-		Label:     operation + " directory recursively " + dirPath,
+		Label:     "any operation of this rule recursively under " + dirPath,
 		Operation: operation,
 		Path:      dirPath,
 		Rule:      rule,
