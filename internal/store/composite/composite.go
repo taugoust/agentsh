@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/agentsh/agentsh/internal/audit"
+	"github.com/agentsh/agentsh/internal/eventredact"
 	"github.com/agentsh/agentsh/internal/store"
 	"github.com/agentsh/agentsh/internal/store/sqlite"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -85,6 +86,8 @@ func (s *Store) SetAppendErrorHook(fn func(error)) {
 // effect at allocation time and that the same generation is observed by
 // every sink in this fanout.
 func (s *Store) AppendEvent(ctx context.Context, ev types.Event) error {
+	// Mask credentials before any sink sees the event. Policy already ran on the raw args.
+	ev = eventredact.Event(ev)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
