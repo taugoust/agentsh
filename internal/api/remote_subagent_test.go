@@ -542,3 +542,92 @@ func TestRemoteCapabilityTimeoutRevokesPendingAndActiveChildren(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteSubagentPrepareAcceptsDirectHostWorkspace(t *testing.T) {
+	store := newSQLiteStore(t)
+	manager := session.NewManager(4)
+	sess, runtimeState, _ := newDetachedExpiryFixture(t, manager)
+	project := t.TempDir()
+	worktree := filepath.Join(t.TempDir(), "feature", "pkg")
+	if err := os.MkdirAll(worktree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notDirectory := filepath.Join(worktree, "not-directory")
+	if err := os.WriteFile(notDirectory, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Host direct sessions use their real workspace path as the virtual root.
+	sess.Workspace = project
+	sess.WorkspaceMount = project
+	sess.WorkspaceMode = string(types.WorkspaceModeDirect)
+	sess.VirtualRoot = project
+	if err := runtimeState.SetControlCredential("detached-event-token"); err != nil {
+		t.Fatal(err)
+	}
+	app := newTestApp(t, manager, composite.New(store, store))
+	app.detachedRuntime = runtimeState
+	handler := MarkUnixSocketRequests(app.Router())
+
+	for _, tc := range []struct {
+		name string
+		cwd  string
+	}{
+		{name: "relative", cwd: "feature/pkg"},
+		{name: "unclean", cwd: worktree + "/../pkg"},
+		{name: "trailing slash", cwd: worktree + "/"},
+		{name: "nonexistent", cwd: filepath.Join(worktree, "missing")},
+		{name: "not directory", cwd: notDirectory},
+	} {
+		if _, err := resolveRemoteSubagentCwd(sess, tc.cwd); err == nil {
+			t.Fatalf("%s host cwd %q was accepted", tc.name, tc.cwd)
+		}
+	}
+	// Guest sessions keep requiring a /workspace path, even when direct.
+	sess.VirtualRoot = "/workspace"
+	if _, err := resolveRemoteSubagentCwd(sess, worktree); err == nil {
+		t.Fatal("guest /workspace session accepted an absolute host cwd")
+	}
+	sess.VirtualRoot = project
+	// Other workspace modes keep the guest-only rule.
+	sess.WorkspaceMode = string(types.WorkspaceModeShadow)
+	if _, err := resolveRemoteSubagentCwd(sess, worktree); err == nil {
+		t.Fatal("shadow host session accepted an absolute host cwd")
+	}
+	sess.WorkspaceMode = string(types.WorkspaceModeDirect)
+
+	body, err := json.Marshal(remoteSubagentPrepareRequest{
+		SubagentID: "subagent-host", RequestID: "request-host", Cwd: worktree, Depth: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost,
+		"/api/v1/sessions/"+sess.ID+"/tools/remote_subagent/prepare", bytes.NewReader(body))
+	request.Header.Set(detachedtransport.ControlTokenHeader, "detached-event-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("host prepare status=%d body=%s", response.Code, response.Body.String())
+	}
+	var prepared remoteSubagentPrepareResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &prepared); err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Cwd != worktree || prepared.TimeoutMS != 2*60*60*1000 {
+		t.Fatalf("prepared = %+v", prepared)
+	}
+	digest, err := parseChildCapabilityToken(prepared.Capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.activateRemoteChildCapability(sess.ID, prepared.Capability); err != nil {
+		t.Fatal(err)
+	}
+	app.childCapabilityMu.Lock()
+	record := app.childCapabilities[digest]
+	app.childCapabilityMu.Unlock()
+	if record == nil || !record.remote || !record.active || record.revoked ||
+		record.subagentID != "subagent-host" || record.sessionRef != sess {
+		t.Fatalf("host remote capability record = %+v", record)
+	}
+}
