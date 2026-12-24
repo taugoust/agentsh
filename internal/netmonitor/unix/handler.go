@@ -219,7 +219,12 @@ func ServeNotifyWithExecve(
 	execveHandler *ExecveHandler,
 	fileHandler *FileHandler,
 	blockList *BlockListConfig,
+	opts ...ServeOption,
 ) {
+	var so serveOptions
+	for _, opt := range opts {
+		opt(&so)
+	}
 	if execveHandler != nil {
 		defer execveHandler.CloseComposition()
 	}
@@ -401,6 +406,13 @@ func ServeNotifyWithExecve(
 			} else {
 				handleFileNotification(ctx, scmpFD, req, fileHandler, sessID)
 			}
+			continue
+		}
+
+		// Held inet connect() decisions. A false return leaves the notification
+		// untouched for the unix-socket policy below.
+		if so.connectGate != nil && uint32(syscallNr) == uint32(unix.SYS_CONNECT) &&
+			handleConnectNotification(ctx, scmpFD, req, so.connectGate, pol) {
 			continue
 		}
 

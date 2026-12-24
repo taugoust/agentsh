@@ -1,0 +1,251 @@
+//go:build linux && cgo
+
+package unix
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/agentsh/agentsh/pkg/types"
+	seccomp "github.com/seccomp/libseccomp-golang"
+	"golang.org/x/sys/unix"
+)
+
+// ConnectApprovalRequest describes one held non-loopback TCP connect().
+type ConnectApprovalRequest struct {
+	SessionID string
+	PID       int
+	Target    string
+	Rule      string
+	Message   string
+	Timeout   time.Duration
+	Program   string
+	Argv0     string
+}
+
+// ConnectApprover resolves a held connect() through the approvals manager.
+type ConnectApprover interface {
+	RequestConnectApproval(ctx context.Context, req ConnectApprovalRequest) (bool, error)
+}
+
+// ConnectAllowSink adds one session-scoped exact TCP allow entry to the eBPF
+// connect gate without resetting the session's other policy state.
+type ConnectAllowSink interface {
+	AllowConnect(ctx context.Context, dst netip.AddrPort) error
+}
+
+// ConnectGate decides held inet TCP connect() notifications; no sink means continue.
+type ConnectGate struct {
+	sessionID string
+	approver  ConnectApprover
+	emit      Emitter
+	mu        sync.Mutex
+	sink      ConnectAllowSink
+	allowed   map[netip.AddrPort]struct{}
+}
+
+// NewConnectGate returns a gate for one session.
+func NewConnectGate(sessionID string, approver ConnectApprover, emit Emitter) *ConnectGate {
+	return &ConnectGate{
+		sessionID: sessionID,
+		approver:  approver,
+		emit:      emit,
+		allowed:   make(map[netip.AddrPort]struct{}),
+	}
+}
+
+// SetSink installs the allow-entry sink. Passing nil turns the gate off.
+func (g *ConnectGate) SetSink(s ConnectAllowSink) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sink = s
+}
+
+// parseInetSockaddr returns the AF_INET/AF_INET6 destination, keeping its family.
+func parseInetSockaddr(raw []byte) (netip.AddrPort, bool) {
+	if len(raw) < 4 {
+		return netip.AddrPort{}, false
+	}
+	port := binary.BigEndian.Uint16(raw[2:4])
+	switch binary.NativeEndian.Uint16(raw[:2]) {
+	case unix.AF_INET:
+		if len(raw) >= 8 {
+			return netip.AddrPortFrom(netip.AddrFrom4([4]byte(raw[4:8])), port), true
+		}
+	case unix.AF_INET6:
+		if len(raw) >= 24 {
+			return netip.AddrPortFrom(netip.AddrFrom16([16]byte(raw[8:24])), port), true
+		}
+	}
+	return netip.AddrPort{}, false
+}
+
+// connectSocketIsStream reports SOCK_STREAM; UDP and lookup failures return false.
+func connectSocketIsStream(pid int, fd uint64) bool {
+	pidfd, err := pidfdOpenFn(pid)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(pidfd)
+	target, err := unix.PidfdGetfd(pidfd, int(fd), 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(target)
+	typ, err := unix.GetsockoptInt(target, unix.SOL_SOCKET, unix.SO_TYPE)
+	return err == nil && typ == unix.SOCK_STREAM
+}
+
+// handleConnectNotification decides one held connect(). It returns false,
+// without responding, for notifications that are not inet connects, so the
+// caller falls through to the unix-socket policy. Otherwise it responds once.
+func handleConnectNotification(
+	ctx context.Context,
+	fd seccomp.ScmpFd,
+	req *seccomp.ScmpNotifReq,
+	g *ConnectGate,
+	pol *policy.Engine,
+) bool {
+	raw, err := ReadSockaddr(int(req.Pid), req.Data.Args[1], req.Data.Args[2])
+	if err != nil {
+		return false
+	}
+	dst, ok := parseInetSockaddr(raw)
+	if !ok {
+		return false
+	}
+	g.mu.Lock()
+	sink := g.sink
+	_, known := g.allowed[dst]
+	g.mu.Unlock()
+	// Loopback stays with the eBPF gate, as today. Own-listener ownership is a
+	// separate change.
+	if pol == nil || sink == nil || known || dst.Addr().IsLoopback() ||
+		!connectSocketIsStream(int(req.Pid), req.Data.Args[0]) {
+		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("connect gate: continue response failed", "error", err)
+		}
+		return true
+	}
+
+	dec := pol.CheckNetworkIP("", net.IP(dst.Addr().AsSlice()), int(dst.Port()))
+	allow := false
+	switch dec.EffectiveDecision {
+	case types.DecisionAllow, types.DecisionAudit:
+		allow = true
+	case types.DecisionApprove:
+		actx, stop, stale := fileNotificationApprovalContext(
+			ctx, productionFileNotificationOps, int(fd), req.ID,
+		)
+		allow = g.approve(actx, req.Pid, dst, dec)
+		stop()
+		if stale.Load() {
+			return true
+		}
+	}
+	reason := ""
+	if allow {
+		if err := sink.AllowConnect(ctx, dst); err != nil {
+			slog.Warn("connect gate: allow entry failed; denying",
+				"session_id", g.sessionID, "dst", dst, "error", err)
+			reason = err.Error()
+			allow = false
+		} else {
+			g.mu.Lock()
+			g.allowed[dst] = struct{}{}
+			g.mu.Unlock()
+		}
+	}
+	if allow {
+		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("connect gate: continue response failed", "error", err)
+		}
+	} else if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
+		slog.Debug("connect gate: deny response failed", "error", err)
+	}
+	g.emitDecision(req.Pid, dst, dec, allow, reason)
+	return true
+}
+
+// approve asks the approver about one held connect. Any error denies.
+func (g *ConnectGate) approve(
+	ctx context.Context,
+	pid uint32,
+	dst netip.AddrPort,
+	dec policy.Decision,
+) bool {
+	if g.approver == nil {
+		return false
+	}
+	dir := filepath.Join("/proc", fmt.Sprint(pid))
+	exe, _ := os.Readlink(filepath.Join(dir, "exe"))
+	cmdline, _ := os.ReadFile(filepath.Join(dir, "cmdline"))
+	argv0, _, _ := strings.Cut(string(cmdline), "\x00")
+	res, err := g.approver.RequestConnectApproval(ctx, ConnectApprovalRequest{
+		SessionID: g.sessionID,
+		PID:       int(pid),
+		Target:    dst.String(),
+		Rule:      dec.Rule,
+		Message:   dec.Message,
+		Timeout:   dec.ApprovalTimeout,
+		Program:   exe,
+		Argv0:     argv0,
+	})
+	return err == nil && res
+}
+
+// emitDecision publishes one held decision after the kernel has been answered.
+func (g *ConnectGate) emitDecision(
+	pid uint32,
+	dst netip.AddrPort,
+	dec policy.Decision,
+	allow bool,
+	reason string,
+) {
+	if g.emit == nil {
+		return
+	}
+	effective := types.DecisionDeny
+	if allow {
+		effective = types.DecisionAllow
+	}
+	ev := types.Event{
+		ID:        fmt.Sprintf("evt-%d", time.Now().UnixNano()),
+		Timestamp: time.Now().UTC(),
+		Type:      "net_connect",
+		SessionID: g.sessionID,
+		Remote:    dst.String(),
+		Policy: &types.PolicyInfo{
+			Decision:          dec.PolicyDecision,
+			EffectiveDecision: effective,
+			Rule:              dec.Rule,
+			Message:           dec.Message,
+		},
+		Fields: map[string]any{"pid": pid, "protocol": "tcp", "reason": reason},
+	}
+	_ = g.emit.AppendEvent(context.Background(), ev)
+	g.emit.Publish(ev)
+}
+
+// ServeOption configures optional notify-loop behaviour. Options keep the
+// positional ServeNotifyWithExecve signature unchanged for existing callers.
+type ServeOption func(*serveOptions)
+
+type serveOptions struct {
+	connectGate *ConnectGate
+}
+
+// WithConnectGate routes held inet TCP connect() notifications to g.
+func WithConnectGate(g *ConnectGate) ServeOption {
+	return func(o *serveOptions) { o.connectGate = g }
+}
