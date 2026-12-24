@@ -51,6 +51,7 @@ type ConnectGate struct {
 	emit      Emitter
 	mu        sync.Mutex
 	sink      ConnectAllowSink
+	cgroupDir string
 	allowed   map[netip.AddrPort]struct{}
 }
 
@@ -64,11 +65,15 @@ func NewConnectGate(sessionID string, approver ConnectApprover, emit Emitter) *C
 	}
 }
 
-// SetSink installs the allow-entry sink. Passing nil turns the gate off.
-func (g *ConnectGate) SetSink(s ConnectAllowSink) {
+// Attach sets the sink, the session cgroup dir for loopback ownership, and the
+// preallowed proxy endpoints. A nil sink turns the gate off.
+func (g *ConnectGate) Attach(s ConnectAllowSink, cgroupDir string, proxies []netip.AddrPort) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.sink = s
+	g.sink, g.cgroupDir = s, cgroupDir
+	for _, p := range proxies {
+		g.allowed[p] = struct{}{}
+	}
 }
 
 // parseInetSockaddr returns the AF_INET/AF_INET6 destination, keeping its family.
@@ -125,25 +130,36 @@ func handleConnectNotification(
 		return false
 	}
 	g.mu.Lock()
-	sink := g.sink
+	sink, cgroupDir := g.sink, g.cgroupDir
 	_, known := g.allowed[dst]
 	g.mu.Unlock()
-	// Loopback stays with the eBPF gate, as today. Own-listener ownership is a
-	// separate change.
-	if pol == nil || sink == nil || known || dst.Addr().IsLoopback() ||
-		!connectSocketIsStream(int(req.Pid), req.Data.Args[0]) {
+	cont := func() {
 		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 			slog.Debug("connect gate: continue response failed", "error", err)
 		}
+	}
+	if pol == nil || sink == nil || known ||
+		!connectSocketIsStream(int(req.Pid), req.Data.Args[0]) {
+		cont()
 		return true
 	}
 
+	loopback := dst.Addr().IsLoopback()
 	dec := pol.CheckNetworkIP("", net.IP(dst.Addr().AsSlice()), int(dst.Port()))
 	allow := false
 	switch dec.EffectiveDecision {
 	case types.DecisionAllow, types.DecisionAudit:
+		if loopback {
+			// An explicit loopback rule keeps today's eBPF-only path.
+			cont()
+			return true
+		}
 		allow = true
 	case types.DecisionApprove:
+		if loopback && ownsLoopbackListener(dst, cgroupDir) {
+			allow = true
+			break
+		}
 		actx, stop, stale := fileNotificationApprovalContext(
 			ctx, productionFileNotificationOps, int(fd), req.ID,
 		)
@@ -167,9 +183,7 @@ func handleConnectNotification(
 		}
 	}
 	if allow {
-		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-			slog.Debug("connect gate: continue response failed", "error", err)
-		}
+		cont()
 	} else if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
 		slog.Debug("connect gate: deny response failed", "error", err)
 	}
