@@ -2276,6 +2276,9 @@ type internalExecOptions struct {
 	executionLaneID    string
 	executionLaneLimit int
 	admissionCheck     func() error
+	// direnvLaneID names the child lane whose direnv import the command
+	// receives when the command is not admitted on that lane itself.
+	direnvLaneID string
 
 	// backgroundExecution admits the shared lane against the separate
 	// background cap (executionLaneLimit). ignoreBackground lets an exclusive
@@ -2304,6 +2307,15 @@ func (o internalExecOptions) originLaneID() string {
 		return ""
 	}
 	return o.executionLaneID
+}
+
+// direnvLane is the child lane whose direnv import the command receives.
+// Parent commands, including parent background lanes, use the session import.
+func (o internalExecOptions) direnvLane() string {
+	if o.direnvLaneID != "" {
+		return o.direnvLaneID
+	}
+	return o.originLaneID()
 }
 
 type internalSensitiveExecResult struct {
@@ -2977,6 +2989,12 @@ func (a *App) execInSessionCoreWithOptions(
 				extraCfg.envInject,
 				explicitProxyEnvironment(commandProxy.URL()),
 			)
+		}
+		if lane := opts.direnvLane(); lane != "" {
+			if extraCfg == nil {
+				extraCfg = &extraProcConfig{}
+			}
+			extraCfg.direnvLane = lane
 		}
 		if extraCfg != nil {
 			setExecveProvenance(extraCfg.execveHandler, opts.provenance)
