@@ -61,12 +61,46 @@ func existingJailDirectory(path string) string {
 	return resolved
 }
 
+// commandJailSharesTmp reports whether a strict jail keeps the host /tmp and
+// /var/tmp (sandbox.command_jail.share_tmp) instead of replacing them.
+func commandJailSharesTmp(cfg *config.Config) bool {
+	return commandJailRequired(cfg) && cfg.Sandbox.CommandJail.ShareTmp
+}
+
+// commandJailAgentDirs returns the directories below the shared temporary
+// directories that hold this user's tmux server sockets (tmux-<uid>) and
+// ssh-agent or ssh forwarder sockets (ssh-*). Only directories that exist
+// now are returned. One created after the command starts is not masked, so
+// the unix socket policy and the peer check stay the only guard for it.
+func commandJailAgentDirs() []string {
+	var dirs []string
+	for _, tmp := range commandJailTmpDirs {
+		candidates := []string{filepath.Join(tmp, "tmux-"+strconv.Itoa(os.Getuid()))}
+		if matches, err := filepath.Glob(filepath.Join(tmp, "ssh-*")); err == nil {
+			candidates = append(candidates, matches...)
+		}
+		for _, candidate := range candidates {
+			dir := existingJailDirectory(candidate)
+			if dir == "" {
+				continue
+			}
+			if info, err := os.Lstat(dir); err == nil && helperPathOwnedByCurrentUser(info) {
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+	return cleanUniqueAbsolutePaths(dirs)
+}
+
 // sessionPrivateTmp returns the directory a strict jail binds at /tmp and
 // /var/tmp for this session, and the directories it is bound at. The source
 // is the session's runtime temporary directory, which is also its TMPDIR.
 // It is "" when the session has none, and then each jail gets an empty
-// tmpfs instead.
-func sessionPrivateTmp(s *session.Session) (string, []string) {
+// tmpfs instead. A jail that shares the host temporary directories has none.
+func sessionPrivateTmp(cfg *config.Config, s *session.Session) (string, []string) {
+	if commandJailSharesTmp(cfg) {
+		return "", nil
+	}
 	var targets []string
 	for _, dir := range commandJailTmpDirs {
 		if target := existingJailDirectory(dir); target != "" {
@@ -105,7 +139,11 @@ func (a *App) commandJailPrivateDirectories(
 	if jail == nil {
 		return nil, nil
 	}
-	source, tmpTargets := sessionPrivateTmp(s)
+	var cfg *config.Config
+	if a != nil {
+		cfg = a.cfg
+	}
+	source, tmpTargets := sessionPrivateTmp(cfg, s)
 	var dirs []commandJailPrivateDirectory
 	for _, target := range tmpTargets {
 		dir := commandJailPrivateDirectory{Path: target, Source: source}
@@ -115,6 +153,13 @@ func (a *App) commandJailPrivateDirectories(
 			dir.Writable, dir.Mode, dir.Size = true, "1777", commandJailTmpfsSize
 		}
 		dirs = append(dirs, dir)
+	}
+	if commandJailSharesTmp(cfg) {
+		// Each one is an empty read-only tmpfs. Sockets the policy allows stay
+		// bound back below it.
+		for _, dir := range commandJailAgentDirs() {
+			dirs = append(dirs, commandJailPrivateDirectory{Path: dir})
+		}
 	}
 	if shm := existingJailDirectory(commandJailShmDir); shm != "" {
 		dirs = append(dirs, commandJailPrivateDirectory{
@@ -774,7 +819,7 @@ func privateTmpPath(
 		s.VirtualRoot == "" || s.VirtualRoot == "/workspace" {
 		return resolvedToolPath{}, false
 	}
-	source, targets := sessionPrivateTmp(s)
+	source, targets := sessionPrivateTmp(cfg, s)
 	if source == "" {
 		return resolvedToolPath{}, false
 	}
