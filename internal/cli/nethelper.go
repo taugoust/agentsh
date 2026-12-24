@@ -148,6 +148,7 @@ func newNethelperServeCmd() *cobra.Command {
 	var ephemeralSoftLease time.Duration
 	var nixDaemonPath string
 	var nixDaemonSocketDir string
+	var nixDaemonExtraSandboxPaths []string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Serve an AgentSH privileged network helper socket",
@@ -243,6 +244,14 @@ func newNethelperServeCmd() *cobra.Command {
 				EnforceTargetUID: true,
 			}
 			nixDaemonPath = strings.TrimSpace(nixDaemonPath)
+			if len(nixDaemonExtraSandboxPaths) > 0 && nixDaemonPath == "" {
+				return fmt.Errorf("--nix-daemon-extra-sandbox-path requires --nix-daemon")
+			}
+			if err := nethelper.ValidateNixDaemonExtraSandboxPaths(
+				nixDaemonExtraSandboxPaths,
+			); err != nil {
+				return fmt.Errorf("--nix-daemon-extra-sandbox-path: %w", err)
+			}
 			// A leased helper's daemons are bound to its lease unit. The
 			// persistent helper's daemons are part of its service.
 			helperUnit := nethelper.HelperServiceUnit()
@@ -291,11 +300,12 @@ func newNethelperServeCmd() *cobra.Command {
 					func() (*nethelper.NixDaemonManager, error) {
 						return newNethelperNixDaemonManager(
 							nethelperNixDaemonOptions{
-								Path:         nixDaemonPath,
-								SocketDir:    nixDaemonSocketDir,
-								UID:          uint32(expectedUID),
-								HelperUnit:   helperUnit,
-								BindToHelper: ephemeralLease != "",
+								Path:              nixDaemonPath,
+								SocketDir:         nixDaemonSocketDir,
+								ExtraSandboxPaths: nixDaemonExtraSandboxPaths,
+								UID:               uint32(expectedUID),
+								HelperUnit:        helperUnit,
+								BindToHelper:      ephemeralLease != "",
 							},
 							authorizer,
 							kernelBackend,
@@ -413,6 +423,9 @@ func newNethelperServeCmd() *cobra.Command {
 	cmd.Flags().
 		StringVar(&nixDaemonSocketDir, "nix-daemon-socket-dir", nethelper.DefaultNixDaemonSocketDir,
 			"Root-owned directory for per-session nix daemon sockets")
+	cmd.Flags().
+		StringArrayVar(&nixDaemonExtraSandboxPaths, "nix-daemon-extra-sandbox-path", nil,
+			"Absolute path added to each session nix daemon's extra-sandbox-paths (repeatable)")
 	cmd.Flags().
 		DurationVar(&ephemeralSoftLease, "ephemeral-soft-lease", 0,
 			"Negotiated renewable soft lease (zero means hard-expiry-only compatibility mode)")
