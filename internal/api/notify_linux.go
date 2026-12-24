@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -473,6 +474,16 @@ func startNotifyHandlerForState(
 				"session_id",
 				sessID,
 			)
+			// A strict jail wrapper that closed its control socket before
+			// the prelude exited during setup and never got GO. Report the
+			// clean EOF so the caller can reap it and retry the command once.
+			if ptraceReady != nil && commandJailRequired && errors.Is(err, io.EOF) {
+				select {
+				case ptraceReady <- newCommandJailReadyFailure(0, io.EOF):
+					readySignaled = true
+				default:
+				}
+			}
 			return
 		}
 		if ptraceReady != nil {
@@ -692,7 +703,7 @@ func startNotifyHandlerForState(
 				h.RegisterSession(payloadPID, sessID)
 			}
 
-			// Create stub symlink for execve redirect
+			// Configure the agentsh-stub binary for execve redirect
 			stubPath, err := exec.LookPath("agentsh-stub")
 			if err == nil {
 				// Normalize to absolute path in case LookPath returns relative
@@ -702,19 +713,7 @@ func startNotifyHandlerForState(
 					}
 				}
 				unixmon.SetStubBinaryPath(stubPath)
-				symlinkPath, cleanup, symlinkErr := unixmon.CreateStubSymlink(stubPath)
-				if symlinkErr == nil {
-					h.SetStubSymlinkPath(symlinkPath)
-					defer cleanup()
-				} else {
-					slog.Warn(
-						"exec: failed to create stub symlink",
-						"error",
-						symlinkErr,
-						"session_id",
-						sessID,
-					)
-				}
+				h.SetStubPath(stubPath)
 			} else {
 				slog.Warn(
 					"exec: agentsh-stub not found, redirect will deny",

@@ -143,7 +143,6 @@ func startNotifyHandlerForWrap(
 
 	// Create execve handler if enabled
 	var execveHandler *unixmon.ExecveHandler
-	var cleanupSymlink func()
 	runCleanup := func() {
 		if cleanup == nil {
 			return
@@ -168,7 +167,7 @@ func startNotifyHandlerForWrap(
 					execveHandler.RegisterSession(payloadPID, sessionID)
 				}
 
-				// Create stub symlink for execve redirect
+				// Configure the agentsh-stub binary for execve redirect
 				stubPath, err := exec.LookPath("agentsh-stub")
 				if err != nil {
 					slog.Warn("wrap: agentsh-stub not found, redirect will deny",
@@ -180,16 +179,7 @@ func startNotifyHandlerForWrap(
 							stubPath = abs
 						}
 					}
-					symlinkPath, symlinkCleanup, err := unixmon.CreateStubSymlink(stubPath)
-					if err != nil {
-						slog.Warn("wrap: failed to create stub symlink, redirect will deny",
-							"error", err, "session_id", sessionID)
-					} else {
-						execveHandler.SetStubSymlinkPath(symlinkPath)
-						cleanupSymlink = symlinkCleanup
-						slog.Debug("wrap: created stub symlink",
-							"symlink", symlinkPath, "target", stubPath, "session_id", sessionID)
-					}
+					execveHandler.SetStubPath(stubPath)
 
 					// Set the global stub binary path for reference
 					unixmon.SetStubBinaryPath(stubPath)
@@ -215,9 +205,6 @@ func startNotifyHandlerForWrap(
 			compositionSetup,
 			wrapperPID,
 		); err != nil {
-			if cleanupSymlink != nil {
-				cleanupSymlink()
-			}
 			if compositionSetup != nil {
 				_ = compositionSetup.Close()
 			}
@@ -290,9 +277,6 @@ func startNotifyHandlerForWrap(
 		_ = notifyFD.Close()
 		abortComposition()
 		runCleanup()
-		if cleanupSymlink != nil {
-			cleanupSymlink()
-		}
 		return fmt.Errorf(
 			"E_COMPOSITION_BACKEND_UNAVAILABLE: source-aware file interception handler is " +
 				"unavailable",
@@ -315,9 +299,6 @@ func startNotifyHandlerForWrap(
 				notifyFD.Close()
 				abortComposition()
 				runCleanup()
-				if cleanupSymlink != nil {
-					cleanupSymlink()
-				}
 				return fmt.Errorf(
 					"wrap notify handler startup probe failed for payload pid %d: pvr_error=%v "+
 						"mem_error=%v",
@@ -381,9 +362,6 @@ func startNotifyHandlerForWrap(
 		}
 		if cleanup != nil {
 			defer runCleanup()
-		}
-		if cleanupSymlink != nil {
-			defer cleanupSymlink()
 		}
 		// Build the per-session block-list dispatch config. Empty for
 		// errno/kill (kernel-side) and populated for log/log_and_kill.

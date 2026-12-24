@@ -671,8 +671,8 @@ func handleExecveNotification(
 		return
 
 	case ActionRedirect:
-		if h.stubSymlinkPath == "" {
-			slog.Error("redirect requested but no stub symlink configured, denying",
+		if h.stubPath == "" {
+			slog.Error("redirect requested but no agentsh-stub configured, denying",
 				"pid", pid, "cmd", ectx.Filename)
 			if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EPERM)); err != nil {
 				slog.Error("execve handler: deny response failed", "pid", pid, "error", err)
@@ -684,7 +684,7 @@ func handleExecveNotification(
 			req.ID,
 			ectx,
 			execveArgs.FilenamePtr,
-			h.stubSymlinkPath,
+			h.stubPath,
 			originalFilenameLen,
 			result.Redirect,
 		); err != nil {
@@ -695,7 +695,7 @@ func handleExecveNotification(
 			return
 		}
 		// handleRedirect succeeded — respond with CONTINUE to re-execute
-		// the modified execve (filename now points to agentsh-stub symlink).
+		// the modified execve (filename now names the injected agentsh-stub fd).
 		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 			slog.Debug("execve handler: continue response failed", "pid", pid, "error", err)
 		}
