@@ -630,6 +630,67 @@ func (b *KernelBackend) UpdatePolicyMap(
 	}, nil
 }
 
+// AddPolicyEntry inserts one exact TCP allow entry into a registered session's
+// allowlist. It holds the session operation lock but never publishes a deny-all
+// state, so the session's other entries keep gating traffic meanwhile.
+func (b *KernelBackend) AddPolicyEntry(
+	_ context.Context,
+	_ PeerInfo,
+	req UpdatePolicyMapRequest,
+) (UpdatePolicyMapResponse, error) {
+	out := UpdatePolicyMapResponse{
+		ProtocolVersion: CurrentProtocolVersion,
+		RequestID:       req.RequestID,
+		SessionID:       req.SessionID,
+	}
+	fail := func(err error) (UpdatePolicyMapResponse, error) {
+		out.OK = false
+		out.Error = err.Error()
+		return out, err
+	}
+	if b == nil {
+		return fail(fmt.Errorf("nethelper kernel backend is nil"))
+	}
+	if err := validateAddPolicyEntry(req); err != nil {
+		return fail(err)
+	}
+	sess, err := b.lookupSession(req.SessionID, req.CgroupPath, req.CgroupID)
+	if err != nil {
+		return fail(err)
+	}
+	sess.opMu.Lock()
+	defer sess.opMu.Unlock()
+	b.mu.Lock()
+	active := b.sessions[registrationKey(sess.SessionID, sess.CgroupPath)] == sess &&
+		!sess.CleanupPending
+	b.mu.Unlock()
+	if !active || req.CgroupID != sess.CgroupID ||
+		cleanCgroupPath(req.CgroupPath) != sess.CgroupPath ||
+		req.Mode.Normalized() != sess.Mode {
+		return fail(fmt.Errorf("registered session changed; refusing policy entry"))
+	}
+	if currentID, idErr := ebpftrace.CgroupID(sess.CgroupPath); idErr != nil ||
+		currentID != sess.CgroupID {
+		return fail(fmt.Errorf("registered cgroup identity changed"))
+	}
+	if sess.attachment == nil || sess.attachment.Collection == nil {
+		return fail(fmt.Errorf("registered session has no active eBPF collection"))
+	}
+	exact, _, err := policyEntriesToEBPF(req.Allow)
+	if err != nil || len(exact) != 1 {
+		return fail(fmt.Errorf("add allow entry: %v", err))
+	}
+	key := exact[0]
+	key.CgroupID = sess.CgroupID
+	if err := ebpftrace.AddAllowEntry(sess.attachment.Collection, key); err != nil {
+		return fail(fmt.Errorf("add allow entry: %w", err))
+	}
+	out.OK = true
+	out.DefaultDeny = true
+	out.AllowEntries = 1
+	return out, nil
+}
+
 func (b *KernelBackend) CleanupSession(
 	ctx context.Context,
 	_ PeerInfo,

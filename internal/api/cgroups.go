@@ -1175,7 +1175,11 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 		return failRegisteredSetup(err)
 	}
 	if defaultDeny {
-		connectGateAttachHelper(sessionID, app.approvals, emit)
+		tmpl := nethelper.UpdatePolicyMapRequest{
+			ProtocolVersion: nethelper.CurrentProtocolVersion, SessionID: sessionID,
+			CgroupID: regResp.CgroupID, CgroupPath: cgroupPath, Mode: mode, DefaultDeny: true,
+		}
+		connectGateAttachHelper(sessionID, app.approvals, emit, client, tmpl)
 	}
 
 	helperWarnings := append([]string{}, regResp.Warnings...)

@@ -4,11 +4,11 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"sync"
 
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/nethelper"
 	ebpftrace "github.com/agentsh/agentsh/internal/netmonitor/ebpf"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 	"github.com/cilium/ebpf"
@@ -58,14 +58,15 @@ func connectGateAttachLocal(
 	})
 }
 
-// connectGateAttachHelper installs the nethelper sink. Until the helper accepts
-// incremental entries, an allow fails closed with a visible reason.
+// connectGateAttachHelper installs the nethelper sink for a default-deny session.
 func connectGateAttachHelper(
 	sessionID string,
 	mgr *approvals.Manager,
 	emit storeEmitter,
+	client *nethelper.Client,
+	tmpl nethelper.UpdatePolicyMapRequest,
 ) {
-	connectGateFor(sessionID, mgr, emit).SetSink(unavailableConnectSink{})
+	connectGateFor(sessionID, mgr, emit).SetSink(helperConnectSink{client: client, tmpl: tmpl})
 }
 
 // connectApprover raises a network approval for a held connect() through the
@@ -128,13 +129,20 @@ func connectAllowKey(cgroupID uint64, dst netip.AddrPort) ebpftrace.AllowKey {
 	return key
 }
 
-// errNethelperAddEntry is the visible reason for an allow the nethelper cannot
-// yet apply. The connect is denied with an event, not left to a silent EPERM.
-var errNethelperAddEntry = errors.New("needs nethelper add-entry")
+// helperConnectSink adds one exact entry through the nethelper add-entry request.
+type helperConnectSink struct {
+	client *nethelper.Client
+	tmpl   nethelper.UpdatePolicyMapRequest
+}
 
-// unavailableConnectSink always fails, so nethelper-mode allows are denied.
-type unavailableConnectSink struct{}
-
-func (unavailableConnectSink) AllowConnect(context.Context, netip.AddrPort) error {
-	return errNethelperAddEntry
+func (s helperConnectSink) AllowConnect(ctx context.Context, dst netip.AddrPort) error {
+	req := s.tmpl
+	req.RequestID = uuid.NewString()
+	req.Allow = []nethelper.PolicyMapEntry{{
+		IP:       dst.Addr().String(),
+		Port:     int(dst.Port()),
+		Protocol: nethelper.TransportProtocolTCP,
+	}}
+	_, err := s.client.AddPolicyEntry(ctx, req)
+	return err
 }
