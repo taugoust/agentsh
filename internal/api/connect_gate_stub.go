@@ -4,6 +4,7 @@ package api
 
 import (
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/nethelper"
 	"github.com/cilium/ebpf"
 )
 
@@ -13,4 +14,11 @@ func connectGateDetach(string, *approvals.Manager, storeEmitter) {}
 
 func connectGateAttachLocal(string, *approvals.Manager, storeEmitter, *ebpf.Collection, uint64) {}
 
-func connectGateAttachHelper(string, *approvals.Manager, storeEmitter) {}
+func connectGateAttachHelper(
+	string,
+	*approvals.Manager,
+	storeEmitter,
+	*nethelper.Client,
+	nethelper.UpdatePolicyMapRequest,
+) {
+}
