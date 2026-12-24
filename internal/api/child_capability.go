@@ -336,6 +336,9 @@ func (a *App) revokeChildCapabilitiesForSession(sessionID string, cause error) {
 	if a == nil || sessionID == "" {
 		return
 	}
+	// Goal egress approval delegations are parent-owned child authority too.
+	// They end with the session.
+	a.revokeGoalEgressApprovalsForSession(sessionID)
 	var digests [][32]byte
 	a.childCapabilityMu.Lock()
 	for digest, record := range a.childCapabilities {
