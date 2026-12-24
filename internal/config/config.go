@@ -521,12 +521,21 @@ type SandboxConfig struct {
 	Ptrace      SandboxPtraceConfig      `yaml:"ptrace"`
 	Composition SandboxCompositionConfig `yaml:"composition"`
 	NixDaemon   SandboxNixDaemonConfig   `yaml:"nix_daemon"`
+	CommandJail SandboxCommandJailConfig `yaml:"command_jail"`
 
 	// EnvInject specifies environment variables to inject into every command execution.
 	// These bypass policy filtering as they are operator-configured (trusted).
 	EnvInject map[string]string `yaml:"env_inject"`
 
 	WrapEnvPolicy SandboxWrapEnvPolicyConfig `yaml:"wrap_env_policy"`
+}
+
+// SandboxCommandJailConfig tunes the strict command jail.
+type SandboxCommandJailConfig struct {
+	// ShareTmp leaves the host /tmp and /var/tmp shared with strict commands
+	// instead of giving each session its own. The jail then masks the tmux and
+	// ssh socket directories there that exist when the command starts.
+	ShareTmp bool `yaml:"share_tmp"`
 }
 
 // SandboxWrapEnvPolicyConfig opts into enforcing env_policy (allow/deny) on the

@@ -1241,6 +1241,19 @@ func buildPolicyEnv(
 	s *session.Session,
 	overrides map[string]string,
 ) ([]string, error) {
+	return buildPolicyEnvTmp(pol, hostEnv, s, overrides, true)
+}
+
+// buildPolicyEnvTmp is buildPolicyEnv. It sets TMPDIR, TEMP and TMP to the
+// session temporary directory only when sessionTmp is set. A jail that shares
+// the host /tmp keeps the caller's values instead.
+func buildPolicyEnvTmp(
+	pol policy.ResolvedEnvPolicy,
+	hostEnv []string,
+	s *session.Session,
+	overrides map[string]string,
+	sessionTmp bool,
+) ([]string, error) {
 	minimal := map[string]string{}
 	hostMap := map[string]string{}
 	for _, kv := range hostEnv {
@@ -1284,7 +1297,7 @@ func buildPolicyEnv(
 			}
 		}
 	}
-	if tmp := s.RuntimeTmpPath(); tmp != "" {
+	if tmp := s.RuntimeTmpPath(); tmp != "" && sessionTmp {
 		minimal["TMPDIR"] = tmp
 		minimal["TEMP"] = tmp
 		minimal["TMP"] = tmp
@@ -1373,7 +1386,7 @@ func buildCommandEnvironment(
 	overrides map[string]string,
 	extra *extraProcConfig,
 ) ([]string, error) {
-	env, err := buildPolicyEnv(envPol, hostEnv, s, overrides)
+	env, err := buildPolicyEnvTmp(envPol, hostEnv, s, overrides, !commandJailSharesTmp(cfg))
 	if err != nil {
 		return nil, err
 	}
