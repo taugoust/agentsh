@@ -66,3 +66,23 @@ func TestFileTreeScopedDecisionMatchesSubtreeAndRule(t *testing.T) {
 		t.Fatal("tree approval must not match sibling directories")
 	}
 }
+
+// A tree grant covers every operation of its rule under the tree, but not an
+// exact-approval file.
+func TestFileTreeScopedDecisionCoversEveryOperationOfItsRule(t *testing.T) {
+	m := New("api", 0, nil)
+	tree, _ := NewFileTreeScope("read", "/x", "outside")
+	m.SetScoped(context.Background(), "s1", "", tree, true, "ok", "outside")
+
+	for _, op := range []string{"read", "mkdir", "write", "delete", "rename"} {
+		file, _ := NewFileScopeWithRule(op, "/x/sub/file", "outside")
+		if dec, ok := m.CheckScoped(context.Background(), "s1", "", file); !ok || !dec.Approved {
+			t.Fatalf("tree grant did not cover %s: ok=%v dec=%+v", op, ok, dec)
+		}
+	}
+	exact, _ := NewFileScopeWithRule("rename", "/x/.git/config", "outside")
+	exact.Exact = true
+	if _, ok := m.CheckScoped(context.Background(), "s1", "", exact); ok {
+		t.Fatal("tree grant covered an exact-approval file")
+	}
+}
