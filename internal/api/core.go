@@ -2800,13 +2800,13 @@ func (a *App) execInSessionCoreWithOptions(
 					FailureKind:     types.ExecFailureDenied,
 					Retryable:       false,
 					Code:            code,
-					Message:         "command denied by policy",
+					Message:         policyDeniedMessage(pre),
 					QueueDurationMs: int64(queueDuration / time.Millisecond),
 				},
 
 				Error: &types.ExecError{
 					Code:       code,
-					Message:    "command denied by policy",
+					Message:    policyDeniedMessage(pre),
 					PolicyRule: pre.Rule,
 					Suggestions: func() []types.Suggestion {
 						if g == nil {
