@@ -161,12 +161,29 @@ func probeGoalResourcesWithUnitQuery(
 		}
 		if goalresource.IsAllocatingResourceKind(entry.Kind) {
 			if _, ok := goalresource.CreatorCompletion(record, entry.Kind, entry.Key); !ok {
-				return GoalResourceProbe{}, fmt.Errorf(
-					"Goal resource sequence %d (%s %s) has no completed allocator transaction",
-					entry.Sequence,
-					entry.Kind,
-					entry.Key,
+				detail, evidence, proven := absentWithoutCreatorCompletion(
+					ctx, record, entry, unitQuery,
 				)
+				if !proven {
+					return GoalResourceProbe{}, fmt.Errorf(
+						"Goal resource sequence %d (%s %s) has no completed allocator transaction",
+						entry.Sequence,
+						entry.Kind,
+						entry.Key,
+					)
+				}
+				evidence["proof"] = detail
+				checks = append(
+					checks,
+					GoalResourceCheck{
+						Sequence: entry.Sequence,
+						Kind:     entry.Kind,
+						Key:      entry.Key,
+						Absent:   true,
+						Evidence: evidence,
+					},
+				)
+				continue
 			}
 		}
 		status, detail, evidence := diagnoseGoalResource(
@@ -265,9 +282,15 @@ func reportGoalResourcesWithUnitQuery(
 					entry.Kind,
 					entry.Key,
 				); !ok {
-					status, detail, evidence = "unknown", "allocator reservation has no completed creator transaction", map[string]any{
-						"creator_completion":   "missing",
-						"physical_observation": evidence,
+					if proofDetail, proofEvidence, proven := absentWithoutCreatorCompletion(
+						ctx, record, entry, unitQuery,
+					); proven {
+						status, detail, evidence = "gone", proofDetail, proofEvidence
+					} else {
+						status, detail, evidence = "unknown", "allocator reservation has no completed creator transaction", map[string]any{
+							"creator_completion":   "missing",
+							"physical_observation": evidence,
+						}
 					}
 				} else {
 					var creator struct {
@@ -306,6 +329,96 @@ func reportGoalResourcesWithUnitQuery(
 		CheckedBootID: checkedBoot,
 		Entries:       entries,
 	}
+}
+
+// absentWithoutCreatorCompletion proves that an allocating reservation with no
+// creator completion owns nothing physical. A reservation is written before its
+// creator runs, so a failed start can leave one behind with nothing created. Only
+// session and relay/egress socket kinds are proven, and only when every path they
+// would own is absent, a local user unit is quiescent, and no VM rows name the
+// session. Anything else, including an unreadable row, stays unproven.
+func absentWithoutCreatorCompletion(
+	ctx context.Context,
+	record goalresource.Record,
+	entry goalresource.Entry,
+	unitQuery unitQuery,
+) (string, map[string]any, bool) {
+	var r probeResource
+	if json.Unmarshal(entry.Resource, &r) != nil {
+		return "", nil, false
+	}
+	switch entry.Kind {
+	case "session":
+		return sessionAbsentWithoutCreator(ctx, record, r, unitQuery)
+	case "relay", "egress_socket":
+		absent, err := probeAbsentPath(r.SocketPath)
+		if err != nil || !absent {
+			return "", nil, false
+		}
+		for _, other := range record.Resources {
+			var session probeResource
+			if other.Kind != "session" || json.Unmarshal(other.Resource, &session) != nil ||
+				session.SessionID != r.SessionID {
+				continue
+			}
+			detail, evidence, proven := sessionAbsentWithoutCreator(
+				ctx, record, session, unitQuery,
+			)
+			if !proven {
+				return "", nil, false
+			}
+			evidence["socket_path"] = r.SocketPath
+			return detail, evidence, true
+		}
+	}
+	return "", nil, false
+}
+
+func sessionAbsentWithoutCreator(
+	ctx context.Context,
+	record goalresource.Record,
+	r probeResource,
+	unitQuery unitQuery,
+) (string, map[string]any, bool) {
+	if r.SessionID != record.SessionID || r.StatePath == "" || r.SupervisorSocket == "" ||
+		(r.ProviderKind != "local" && r.ProviderKind != "external") {
+		return "", nil, false
+	}
+	for _, path := range []string{r.SupervisorSocket, r.StatePath} {
+		absent, err := probeAbsentPath(path)
+		if err != nil || !absent {
+			return "", nil, false
+		}
+	}
+	evidence := map[string]any{
+		"creator_completion": "missing",
+		"state_path":         r.StatePath,
+		"supervisor_socket":  r.SupervisorSocket,
+	}
+	if r.ProviderKind == "local" {
+		if r.UnitName == "" || unitQuery == nil {
+			return "", nil, false
+		}
+		state, err := unitQuery(ctx, "session", r.UnitName)
+		if err != nil {
+			return "", nil, false
+		}
+		if gone, _, unknown := unitQuiescence("session", state); !gone || unknown {
+			return "", nil, false
+		}
+		evidence["unit"] = r.UnitName
+		evidence["load_state"] = state.loadState
+	}
+	for _, other := range record.Resources {
+		switch other.Kind {
+		case "vm_identity", "vm_launch", "vm_boot":
+			var row probeResource
+			if json.Unmarshal(other.Resource, &row) != nil || row.SessionID == r.SessionID {
+				return "", nil, false
+			}
+		}
+	}
+	return "no creator completion, and every path and unit the session would own is provably absent", evidence, true
 }
 
 func creatorCompletionEvidence(
