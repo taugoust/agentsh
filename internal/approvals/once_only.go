@@ -19,6 +19,7 @@ const (
 var onceOnlyScopeFields = []string{
 	"scope_kind", "scope_key", "scope_label", "scope_operation",
 	"scope_path", "scope_rule", "scope_prefix", "scope_lifetime", "scope_options",
+	"scope_exact",
 }
 
 // ErrOnceOnlyResolution rejects a scoped resolution of a once-only approval.

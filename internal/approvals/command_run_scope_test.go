@@ -178,3 +178,61 @@ func TestCommandRunScopeCannotBecomeSessionGrant(t *testing.T) {
 		t.Fatal("command-run scope was usable at session lifetime")
 	}
 }
+
+// A request of a rule that asks for exact approval gets its own prompt after
+// a command-wide approval of the same command, pending or later.
+func TestCommandRunScopeDoesNotCoverExactRequests(t *testing.T) {
+	m := New("api", time.Minute, nil)
+	ctx := context.Background()
+	commandID := "command-push"
+	other, _ := NewFileScopeWithRule("mkdir", "/workspace/.git/refs/x", "approve-mkdir")
+	exact, _ := NewFileScopeWithRule("rename", "/workspace/.git/config", "git-config")
+	exact.Exact = true
+
+	results := make(chan Resolution, 2)
+	for _, request := range []Request{
+		commandRunTestRequest("other", commandID, "file", other.Path, other),
+		commandRunTestRequest("exact-pending", commandID, "file", exact.Path, exact),
+	} {
+		go func() {
+			res, _ := m.RequestApproval(ctx, request)
+			results <- res
+		}()
+	}
+	waitForPending(t, m, 2)
+	if !m.ResolveForSessionWithScopeTarget(
+		"session-command-run", "other", true, "approved invocation", ScopeOnce,
+		NewCommandRunScope(),
+	) {
+		t.Fatal("command-run resolution failed")
+	}
+	<-results
+	later := make(chan Resolution, 1)
+	go func() {
+		res, _ := m.RequestApprovalScoped(
+			ctx,
+			commandRunTestRequest("exact-later", commandID, "file", exact.Path, exact),
+			exact,
+		)
+		later <- res
+	}()
+	waitForPending(t, m, 2)
+	for _, request := range m.ListPendingForSession("session-command-run") {
+		if RequestCoveredByScope(request, NewCommandRunScope()) {
+			t.Fatalf("exact request %s advertises a command-wide option", request.ID)
+		}
+		if !m.ResolveForSession("session-command-run", request.ID, false, "cleanup") {
+			t.Fatalf("cleanup of %s failed", request.ID)
+		}
+	}
+	for _, ch := range []chan Resolution{results, later} {
+		select {
+		case res := <-ch:
+			if res.Approved {
+				t.Fatalf("exact request was covered: %+v", res)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for exact request resolution")
+		}
+	}
+}

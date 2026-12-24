@@ -744,6 +744,9 @@ func (n *node) maybeApprove(
 		},
 		Timeout: dec.ApprovalTimeout,
 	}
+	if dec.ExactApproval {
+		req.Fields["scope_exact"] = true
+	}
 	if n.hooks.Session != nil {
 		req.CommandID = n.hooks.Session.CurrentCommandID()
 	}

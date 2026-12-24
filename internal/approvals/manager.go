@@ -778,7 +778,7 @@ func terminalError(ctx context.Context, cause terminalCause) error {
 // registration when the request is bound to a command.
 func (m *Manager) RequestApproval(ctx context.Context, req Request) (Resolution, error) {
 	var cacheScope *Scope
-	if req.SessionID != "" && req.CommandID != "" {
+	if req.SessionID != "" && req.CommandID != "" && !requestExact(req) {
 		commandRun := NewCommandRunScope()
 		cacheScope = &commandRun
 	}
@@ -824,7 +824,7 @@ func (m *Manager) RequestApprovalScoped(
 	// target and approval payload.
 	for _, key := range []string{
 		"scope_kind", "scope_key", "scope_label", "scope_operation",
-		"scope_path", "scope_rule", "scope_prefix", "scope_lifetime",
+		"scope_path", "scope_rule", "scope_prefix", "scope_lifetime", "scope_exact",
 	} {
 		delete(req.Fields, key)
 	}
@@ -860,7 +860,7 @@ func (m *Manager) requestApproval(
 		// advertise a scope that a grant could cover.
 		cacheScope = nil
 		stripOnceOnlyScope(&req)
-	} else if req.SessionID != "" && req.CommandID != "" {
+	} else if req.SessionID != "" && req.CommandID != "" && !requestExact(req) {
 		appendCommandRunScopeOption(&req)
 	}
 	m.prepareOrigin(ctx, &req)
@@ -1086,13 +1086,13 @@ func (m *Manager) checkScopedLocked(
 	}
 	if commandID != "" {
 		if byCommand := m.commandScoped[sessionID][commandID]; byCommand != nil {
-			if dec, ok := byCommand[CommandRunScopeKey]; ok {
+			if dec, ok := byCommand[CommandRunScopeKey]; ok && !scope.Exact {
 				return dec, "approval_command_scope_used", true
 			}
 			if dec, ok := byCommand[scope.Key]; ok {
 				return dec, "approval_command_scope_used", true
 			}
-			if scope.Kind == "file" {
+			if scope.Kind == "file" && !scope.Exact {
 				if dec, ok := findFileDirScopedDecision(byCommand, scope, now); ok {
 					return dec, "approval_command_scope_used", true
 				}
@@ -1111,10 +1111,10 @@ func (m *Manager) checkScopedLocked(
 		delete(bySession, scope.Key)
 		ok = false
 	}
-	if !ok && scope.Kind == "file" {
+	if !ok && scope.Kind == "file" && !scope.Exact {
 		dec, ok = findFileDirScopedDecision(bySession, scope, now)
 	}
-	if !ok && scope.Kind == "file" {
+	if !ok && scope.Kind == "file" && !scope.Exact {
 		dec, ok = findFileTreeScopedDecision(bySession, scope, now)
 	}
 	if !ok {
@@ -1154,8 +1154,8 @@ func findFileScopedDecision(
 			delete(decisions, key)
 			continue
 		}
-		if dec.Operation == "" || requested.Operation == "" ||
-			dec.Operation != requested.Operation {
+		if kind != "file-tree" && (dec.Operation == "" || requested.Operation == "" ||
+			dec.Operation != requested.Operation) {
 			continue
 		}
 		// Directory approvals are deliberately rule-aware: approving a broad
@@ -1367,7 +1367,8 @@ func (m *Manager) resolvePendingCoveredByCommandRun(
 	now := time.Now().UTC()
 	for id, p := range m.pending {
 		if p == nil || id == source.ID || p.req.SessionID != source.SessionID ||
-			p.req.CommandID != source.CommandID || IsOnceOnlyKind(p.req.Kind) {
+			p.req.CommandID != source.CommandID || IsOnceOnlyKind(p.req.Kind) ||
+			requestExact(p.req) {
 			continue
 		}
 		if p.req.ExpiresAt.Before(now) {
@@ -1482,6 +1483,13 @@ func RequestCoveredByScope(req Request, granted Scope) bool {
 	return false
 }
 
+// requestExact reports whether only a decision for the request's exact scope
+// may answer it, as its policy rule asks.
+func requestExact(req Request) bool {
+	exact, _ := req.Fields["scope_exact"].(bool)
+	return exact
+}
+
 // ScopeFromRequest returns the default scope advertised by an approval request.
 func ScopeFromRequest(req Request) (Scope, bool) {
 	return scopeFromFields(req.Fields)
@@ -1522,11 +1530,11 @@ func scopeCovers(granted Scope, requested Scope) bool {
 	if granted.Key == requested.Key {
 		return true
 	}
-	if requested.Kind != "file" {
+	if requested.Kind != "file" || requested.Exact {
 		return false
 	}
-	if granted.Operation == "" || requested.Operation == "" ||
-		granted.Operation != requested.Operation {
+	if granted.Kind != "file-tree" && (granted.Operation == "" || requested.Operation == "" ||
+		granted.Operation != requested.Operation) {
 		return false
 	}
 	if granted.Rule == "" || requested.Rule == "" || granted.Rule != requested.Rule {

@@ -30,6 +30,9 @@ type Scope struct {
 	Path      string
 	Rule      string
 	Prefix    bool
+	// Exact means only a decision for this exact key covers the scope. A
+	// command-wide approval or a directory or tree grant does not.
+	Exact bool
 }
 
 // NormalizeResolutionScope returns the canonical resolution scope. An empty
@@ -210,6 +213,7 @@ func scopeFromFields(fields map[string]any) (Scope, bool) {
 	pathValue, _ := fields["scope_path"].(string)
 	rule, _ := fields["scope_rule"].(string)
 	prefix, _ := fields["scope_prefix"].(bool)
+	exact, _ := fields["scope_exact"].(bool)
 	kind = strings.TrimSpace(kind)
 	key = strings.TrimSpace(key)
 	label = strings.TrimSpace(label)
@@ -230,6 +234,7 @@ func scopeFromFields(fields map[string]any) (Scope, bool) {
 		Path:      pathValue,
 		Rule:      rule,
 		Prefix:    prefix,
+		Exact:     exact,
 	}, true
 }
 
@@ -294,11 +299,13 @@ func NewFileTreeScope(operation, dirPath, rule string) (Scope, bool) {
 		return Scope{}, false
 	}
 	rule = strings.TrimSpace(rule)
-	key := "file-tree:" + operation + ":" + rule + ":" + dirPath
+	// A tree grant covers every operation of its rule under the directory, so
+	// the key leaves the operation out. Operation records the one asked about.
+	key := "file-tree:" + rule + ":" + dirPath
 	return Scope{
 		Kind:      "file-tree",
 		Key:       key,
-		Label:     operation + " directory recursively " + dirPath,
+		Label:     "any operation of this rule recursively under " + dirPath,
 		Operation: operation,
 		Path:      dirPath,
 		Rule:      rule,
@@ -350,6 +357,9 @@ func scopeFields(scope Scope) map[string]any {
 	}
 	if scope.Prefix {
 		fields["scope_prefix"] = true
+	}
+	if scope.Exact {
+		fields["scope_exact"] = true
 	}
 	if IsCommandRunScope(scope) {
 		fields["scope_lifetime"] = "command"

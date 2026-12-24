@@ -15,7 +15,7 @@ func TestFileApprovalScopeOptions_IncludesImmediateParentTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, ok, options := fileApprovalScopeOptions("read", subdir, "outside-read")
+	_, ok, options := fileApprovalScopeOptions("read", subdir, "outside-read", false)
 	if !ok {
 		t.Fatal("fileApprovalScopeOptions returned !ok")
 	}
@@ -37,7 +37,7 @@ func TestFileApprovalScopeOptions_DoesNotIncludeGrandparentTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, ok, options := fileApprovalScopeOptions("read", subdir, "outside-read")
+	_, ok, options := fileApprovalScopeOptions("read", subdir, "outside-read", false)
 	if !ok {
 		t.Fatal("fileApprovalScopeOptions returned !ok")
 	}
@@ -60,7 +60,7 @@ func TestFileApprovalScopeOptions_ParentTreeUsesSameRule(t *testing.T) {
 	root := t.TempDir()
 	filePath := filepath.Join(root, "dir", "subdir", "file.txt")
 
-	_, ok, options := fileApprovalScopeOptions("open", filePath, "approve-sensitive")
+	_, ok, options := fileApprovalScopeOptions("open", filePath, "approve-sensitive", false)
 	if !ok {
 		t.Fatal("fileApprovalScopeOptions returned !ok")
 	}
