@@ -52,6 +52,22 @@ let
     }
   );
 
+  # Checks that nixDaemon.extraSandboxPaths reaches the nethelper ExecStart.
+  nixDaemon = evalModule {
+    nethelper = {
+      enable = true;
+      instances.agent = {
+        user = "agent";
+        uid = 1000;
+        credentialFile = "/etc/agentsh-nethelper-agent";
+      };
+    };
+    sandbox.nixDaemon = {
+      enable = true;
+      extraSandboxPaths = [ "/share/xilinx" ];
+    };
+  };
+
   configFile = config: config.environment.etc."agentsh/config.yml".source;
 in
 # The asserts check option values. The script checks the generated config.yml files.
@@ -60,6 +76,8 @@ assert default.services.agentsh.sessions.subagents.defaultTimeout == "2h";
 assert default.services.agentsh.sessions.subagents.maxExecConcurrency == 1;
 assert custom.services.agentsh.sessions.outputArtifacts.maxBytes == 33554432;
 assert custom.services.agentsh.sessions.subagents.defaultTimeout == "45m";
+assert lib.hasInfix " --nix-daemon-extra-sandbox-path /share/xilinx"
+  nixDaemon.systemd.services."agentsh-nethelper-agent".serviceConfig.ExecStart;
 assert builtins.elem "d /agentsh-composition-scratch 1733 root root -"
   composition.systemd.tmpfiles.rules;
 assert
