@@ -39,34 +39,61 @@ func connectGateFor(
 }
 
 // connectGateDetach clears the sink on eBPF teardown; the gate stays registered.
-func connectGateDetach(sessionID string, mgr *approvals.Manager, emit storeEmitter) {
-	connectGateFor(sessionID, mgr, emit).SetSink(nil)
+func connectGateDetach(app *App, sessionID string, emit storeEmitter) {
+	connectGateFor(sessionID, app.approvals, emit).Attach(nil, "", nil)
 }
 
 // connectGateAttachLocal publishes the direct-root sink after the cgroup's
 // allowlist is populated and default-deny.
 func connectGateAttachLocal(
+	app *App,
 	sessionID string,
-	mgr *approvals.Manager,
 	emit storeEmitter,
 	coll *ebpf.Collection,
 	cgroupID uint64,
+	cgroupDir string,
+	proxies []ebpftrace.AllowKey,
 ) {
-	connectGateFor(sessionID, mgr, emit).SetSink(localConnectSink{
-		coll:     coll,
-		cgroupID: cgroupID,
-	})
+	connectGateFor(sessionID, app.approvals, emit).Attach(
+		localConnectSink{coll: coll, cgroupID: cgroupID}, cgroupDir, allowKeyAddrPorts(proxies))
 }
 
 // connectGateAttachHelper installs the nethelper sink for a default-deny session.
 func connectGateAttachHelper(
+	app *App,
 	sessionID string,
-	mgr *approvals.Manager,
 	emit storeEmitter,
 	client *nethelper.Client,
 	tmpl nethelper.UpdatePolicyMapRequest,
+	proxies []nethelper.PolicyMapEntry,
 ) {
-	connectGateFor(sessionID, mgr, emit).SetSink(helperConnectSink{client: client, tmpl: tmpl})
+	connectGateFor(sessionID, app.approvals, emit).Attach(
+		helperConnectSink{
+			client: client,
+			tmpl:   tmpl,
+		}, tmpl.CgroupPath, policyEntryAddrPorts(proxies))
+}
+
+func allowKeyAddrPorts(keys []ebpftrace.AllowKey) []netip.AddrPort {
+	out := make([]netip.AddrPort, 0, len(keys))
+	for _, k := range keys {
+		if k.Family == 2 {
+			out = append(out, netip.AddrPortFrom(netip.AddrFrom4([4]byte(k.Addr[:4])), k.Dport))
+		} else if k.Family == 10 {
+			out = append(out, netip.AddrPortFrom(netip.AddrFrom16(k.Addr), k.Dport))
+		}
+	}
+	return out
+}
+
+func policyEntryAddrPorts(entries []nethelper.PolicyMapEntry) []netip.AddrPort {
+	out := make([]netip.AddrPort, 0, len(entries))
+	for _, e := range entries {
+		if a, err := netip.ParseAddr(e.IP); err == nil && e.Port > 0 {
+			out = append(out, netip.AddrPortFrom(a, uint16(e.Port)))
+		}
+	}
+	return out
 }
 
 // connectApprover raises a network approval for a held connect() through the
