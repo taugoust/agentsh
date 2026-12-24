@@ -146,6 +146,10 @@ func recvLocalMessageWith(
 	if err != nil {
 		return nil, err
 	}
+	if n == 0 && oobn == 0 {
+		// The peer closed its end before sending a frame.
+		return nil, io.EOF
+	}
 	var received []int
 	closeReceived := func() {
 		for _, receivedFD := range received {

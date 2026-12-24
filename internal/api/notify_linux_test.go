@@ -587,3 +587,63 @@ func TestNotifyHandler_ContextCancelCleansUpFDs(t *testing.T) {
 		t.Fatal("timed out: handler didn't clean up parent socket")
 	}
 }
+
+// A strict jail wrapper that exits before its pre-fork prelude closes the
+// control socket and never receives GO. The handler must report that as a
+// clean READY EOF so the existing one-shot pre-GO retry applies instead of a
+// raw "notify handler exited before pre-fork lineage readiness" failure.
+func TestNotifyHandler_CommandJailWrapperEOFBeforePreludeIsReadyEOF(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	parentSock := os.NewFile(uintptr(fds[0]), "parent")
+	wrapperSock := os.NewFile(uintptr(fds[1]), "wrapper")
+	wrapperSock.Close()
+
+	ready := make(chan error, 1)
+	done := startNotifyHandler(
+		context.Background(),
+		parentSock,
+		"test-jail-ready-eof",
+		nil,
+		&notifyMockEventStore{},
+		&notifyMockEventBroker{},
+		nil,
+		config.SandboxSeccompFileMonitorConfig{},
+		false,
+		nil,
+		ready,
+		true,
+		nil,
+		nil,
+		os.Getpid(),
+		"",
+		nil,
+		nil,
+	)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for handler goroutine to exit")
+	}
+	var readyErr error
+	select {
+	case readyErr = <-ready:
+	default:
+		t.Fatal("handler exited without a READY status")
+	}
+	failure := commandJailFailureFrom(readyErr)
+	if failure == nil || !failure.observedReadyEOF() {
+		t.Fatalf("READY status = %v, want a clean command-jail READY EOF", readyErr)
+	}
+	// Once the wrapper is reaped and cleaned up, the attempt is retryable.
+	exitCode := 1
+	failure.finalize(&exitCode, "", "", true, true, nil)
+	if !shouldRetryCommandJailAttempt(context.Background(), 1, readyErr) {
+		t.Fatal("clean pre-GO READY EOF should be retried once")
+	}
+	if shouldRetryCommandJailAttempt(context.Background(), 2, readyErr) {
+		t.Fatal("a second attempt must not be retried")
+	}
+}
