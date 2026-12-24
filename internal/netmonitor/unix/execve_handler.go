@@ -175,7 +175,7 @@ type ExecveHandler struct {
 	approver               ApprovalRequester
 	redactArgv             bool
 	provenance             string
-	stubSymlinkPath        string // Short symlink path pointing to agentsh-stub
+	stubPath               string // agentsh-stub binary for execve redirect
 	transparentOverrides   *netmonitor.TransparentOverrides
 	compositionMode        string
 	compositionAdapterPath string
@@ -220,9 +220,9 @@ func (h *ExecveHandler) SetProvenance(provenance string) {
 	h.provenance = provenance
 }
 
-// SetStubSymlinkPath sets the path to the short symlink used for execve redirect.
-func (h *ExecveHandler) SetStubSymlinkPath(path string) {
-	h.stubSymlinkPath = path
+// SetStubPath sets the agentsh-stub binary that a redirected execve runs.
+func (h *ExecveHandler) SetStubPath(path string) {
+	h.stubPath = path
 }
 
 // SetTransparentOverrides sets the transparent command overrides for unwrapping.
