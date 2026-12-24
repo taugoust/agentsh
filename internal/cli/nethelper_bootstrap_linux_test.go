@@ -70,6 +70,9 @@ func TestNethelperBootstrapRuntimeDefaultIsBackwardCompatible(t *testing.T) {
 	if soft == nil || soft.DefValue != "0s" {
 		t.Fatalf("soft lease flag=%v", soft)
 	}
+	if cmd.Flags().Lookup("nix-daemon-extra-sandbox-path") == nil {
+		t.Fatal("bootstrap lacks --nix-daemon-extra-sandbox-path")
+	}
 }
 
 func TestEphemeralSystemdRunArgsNegotiatesSoftLease(t *testing.T) {
@@ -85,10 +88,18 @@ func TestEphemeralSystemdRunArgsNegotiatesSoftLease(t *testing.T) {
 		192*time.Hour,
 		49*time.Hour,
 		time.Now().UTC().Truncate(time.Second),
+		[]string{"/share/xilinx", "/opt/tools"},
 	)
 	joined := strings.Join(args, "\n")
 	if !strings.Contains(joined, "--ephemeral-soft-lease\n49h0m0s") {
 		t.Fatalf("soft lease not passed to serve:\n%s", joined)
+	}
+	// The paths are forwarded to the transient serve argv after --nix-daemon.
+	forwarded := "--nix-daemon\nhost\n" +
+		"--nix-daemon-extra-sandbox-path\n/share/xilinx\n" +
+		"--nix-daemon-extra-sandbox-path\n/opt/tools\n"
+	if !strings.Contains(joined, forwarded) {
+		t.Fatalf("extra sandbox paths not forwarded to serve:\n%s", joined)
 	}
 }
 
