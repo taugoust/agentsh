@@ -320,6 +320,35 @@ func runHostMonitor(
 		}
 		return closeErr
 	}
+	// A launch that never reached guest readiness has no Git Draft to finalize.
+	// Once its terminal failed status is durable, remove its exact volume and
+	// session artifacts so Goal cleanup can prove they are gone.
+	removeUnreadyWorkspace := func() error {
+		if !volumeRequired || volume == nil || status.Guest != nil ||
+			status.State != HostMonitorFailed {
+			return nil
+		}
+		volumeRequest := WorkspaceVolumeRequest{
+			StateDir: stateDir, SessionID: request.SessionID,
+			Profile: profile, ProfileFileSHA256: profileFileDigest,
+		}
+		if err := deleteGitDraftVolume(
+			context.Background(),
+			volumeRequest,
+			request.VolumeID,
+		); err != nil {
+			return err
+		}
+		store, err := artifact.NewStore(
+			stateDir,
+			request.SessionID,
+			guestcontrol.MaxArtifactTransferBytes,
+		)
+		if err != nil {
+			return err
+		}
+		return deleteAllGitDraftArtifacts(store, request.SessionID)
+	}
 	if volumeRequired {
 		volumeRequest := WorkspaceVolumeRequest{
 			StateDir: stateDir, SessionID: request.SessionID,
@@ -843,7 +872,7 @@ func runHostMonitor(
 		)
 	}
 	if startupSettled {
-		return err
+		return errors.Join(err, removeUnreadyWorkspace())
 	}
 	if err != nil && runner == nil {
 		// A refused reservation never entered startup. Close only resources this
@@ -853,7 +882,7 @@ func runHostMonitor(
 			cause, manifest.ControlToken, manifest.SupervisorToken,
 			manifest.EgressToken, manifest.LaunchNonce,
 		)
-		return errors.Join(cause, persist(HostMonitorFailed))
+		return errors.Join(cause, persist(HostMonitorFailed), removeUnreadyWorkspace())
 	}
 	if err == nil {
 		// Keep the inherited outer session OFD lock exclusive through parent
@@ -1059,6 +1088,9 @@ func runHostMonitor(
 		manifest.LaunchNonce,
 	)
 	persistRequired(terminalState)
+	if removeErr := removeUnreadyWorkspace(); removeErr != nil {
+		return errors.Join(cause, removeErr)
+	}
 	if terminalState == HostMonitorFailed {
 		return cause
 	}

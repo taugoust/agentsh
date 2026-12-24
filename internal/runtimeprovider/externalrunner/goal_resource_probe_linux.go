@@ -880,6 +880,9 @@ func probeExternalSessionResource(
 		record.SessionID,
 	)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return probeNeverStartedExternalSession(ctx, record, r, boot, refs, evidence)
+		}
 		return "unknown", "retained external ControlPlaneSnapshot metadata is unreadable", map[string]any{
 			"error": err.Error(),
 		}
@@ -938,6 +941,120 @@ func probeExternalSessionResource(
 	evidence["owner_process_stopped"] = true
 	evidence["vm_launches"] = launchEvidence
 	return "gone", "external session hashed relay is absent, exact monitor owner and every launch scope are retired", evidence
+}
+
+// probeNeverStartedExternalSession proves absence for a launch that ended before
+// ControlPlaneSnapshot metadata was written. Every check must pass; any missing
+// or unreadable proof keeps the result unknown.
+func probeNeverStartedExternalSession(
+	ctx context.Context,
+	record goalresource.Record,
+	r probeResource,
+	boot string,
+	refs map[string]goalresource.Reference,
+	evidence map[string]any,
+) (string, string, map[string]any) {
+	relayFinished := false
+	for _, entry := range record.Resources {
+		if entry.Kind != "created" || entry.Key != "relay/"+r.SupervisorSocket {
+			continue
+		}
+		var completion struct {
+			Kind       string `json:"kind"`
+			Key        string `json:"key"`
+			ExitStatus int    `json:"exit_status"`
+		}
+		if json.Unmarshal(entry.Resource, &completion) != nil {
+			return "unknown", "relay finished row is unreadable", evidence
+		}
+		if completion.Kind == "relay" && completion.Key == r.SupervisorSocket &&
+			completion.ExitStatus != 0 {
+			relayFinished = true
+		}
+	}
+	if !relayFinished {
+		return "unknown", "relay has no failed finished row proving it was never published", evidence
+	}
+	status, err := ReadHostMonitorStatus(r.StatePath)
+	if err != nil || status.State != HostMonitorFailed || !hostMonitorStatusTerminal(status) {
+		return "unknown", "host monitor status is unreadable or not terminal", evidence
+	}
+	start, err := strconv.ParseUint(status.Monitor.StartIdentity, 10, 64)
+	if err != nil || start == 0 {
+		return "unknown", "host monitor start identity is invalid", evidence
+	}
+	var owner probeResource
+	ownerCount := 0
+	for _, entry := range record.Resources {
+		if entry.Kind != "vm_identity" {
+			continue
+		}
+		var candidate probeResource
+		if json.Unmarshal(entry.Resource, &candidate) != nil {
+			return "unknown", "external process identity row is unreadable", evidence
+		}
+		if candidate.SessionID == record.SessionID && candidate.ProcessRole == "host-monitor" &&
+			candidate.PID == status.Monitor.PID && candidate.Starttime == start &&
+			candidate.HostBootID == status.Monitor.BootID && candidate.ProcessUID == record.OwnerUID {
+			owner = candidate
+			ownerCount++
+		}
+	}
+	if ownerCount != 1 || status.Monitor.BootID != record.OwnerBootID {
+		return "unknown", "host monitor status does not match one recorded host-monitor identity", evidence
+	}
+	ownerObservation := probeProcess(owner, boot)
+	evidence["owner_process"] = ownerObservation.evidence
+	if ownerObservation.status != "gone" {
+		return ownerObservation.status, "host monitor owner is not stopped: " + ownerObservation.detail, evidence
+	}
+	volumeCount := 0
+	for _, entry := range record.Resources {
+		if entry.Kind != "volume" {
+			continue
+		}
+		var volume probeResource
+		if json.Unmarshal(entry.Resource, &volume) != nil {
+			return "unknown", "volume row is unreadable", evidence
+		}
+		if volume.SessionID != record.SessionID {
+			continue
+		}
+		volumeStatus, volumeDetail, volumeEvidence := probeVolumeResource(
+			ctx,
+			record,
+			volume,
+			boot,
+			refs,
+		)
+		if volumeStatus != "gone" {
+			return volumeStatus, "never-started volume is not removed: " + volumeDetail, volumeEvidence
+		}
+		volumeCount++
+	}
+	if volumeCount != 1 {
+		return "unknown", "never-started session lacks one exact volume reservation", evidence
+	}
+	launches := matchingLaunches(record, record.SessionID, "", 0, 0, "")
+	if len(launches) == 0 {
+		return "unknown", "never-started session has no recorded VM launch scope", evidence
+	}
+	for _, launch := range launches {
+		launchStatus, launchDetail, _ := probeLaunchResource(
+			record,
+			"vm_launch",
+			launch,
+			boot,
+			refs,
+		)
+		if launchStatus != "gone" {
+			return launchStatus, "never-started launch is not retired: " + launchDetail, evidence
+		}
+	}
+	evidence["supervisor_socket_absent"] = true
+	evidence["relay_finished_unpublished"] = true
+	evidence["owner_process_stopped"] = true
+	return "gone", "never-started external session: relay finished unpublished, monitor terminal and stopped, volume and launch retired", evidence
 }
 
 func probeSessionResource(
