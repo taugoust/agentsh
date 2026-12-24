@@ -31,6 +31,7 @@ func newNethelperBootstrapCmd() *cobra.Command {
 	var leaseID string
 	var runtimeLimit time.Duration
 	var softLease time.Duration
+	var extraSandboxPaths []string
 	cmd := &cobra.Command{
 		Use:   "bootstrap",
 		Short: "Start one temporary privileged nethelper lease",
@@ -48,12 +49,16 @@ func newNethelperBootstrapCmd() *cobra.Command {
 			if targetGID < 0 || uint64(targetGID) > uint64(^uint32(0)) {
 				return fmt.Errorf("--gid must be a non-negative 32-bit Unix gid")
 			}
+			if err := nethelper.ValidateNixDaemonExtraSandboxPaths(extraSandboxPaths); err != nil {
+				return fmt.Errorf("--nix-daemon-extra-sandbox-path: %w", err)
+			}
 			result, err := bootstrapEphemeralNethelperWithSoftLease(
 				uint32(targetUID),
 				uint32(targetGID),
 				strings.TrimSpace(leaseID),
 				runtimeLimit,
 				softLease,
+				extraSandboxPaths,
 			)
 			if err != nil {
 				return err
@@ -76,6 +81,8 @@ func newNethelperBootstrapCmd() *cobra.Command {
 	cmd.Flags().
 		DurationVar(&softLease, "soft-lease", 0,
 			"Opt into renewable soft expiry (zero keeps legacy hard-expiry-only behavior)")
+	cmd.Flags().StringArrayVar(&extraSandboxPaths, "nix-daemon-extra-sandbox-path", nil,
+		"Absolute path added to the session nix daemons' extra-sandbox-paths (repeatable)")
 	_ = cmd.MarkFlagRequired("uid")
 	_ = cmd.MarkFlagRequired("gid")
 	_ = cmd.MarkFlagRequired("lease")
@@ -99,6 +106,7 @@ func bootstrapEphemeralNethelperWithSoftLease(
 	uid, gid uint32,
 	leaseID string,
 	runtimeLimit, softLease time.Duration,
+	extraSandboxPaths []string,
 ) (result nethelperBootstrapResult, retErr error) {
 	if err := validateEphemeralNethelperRuntime(runtimeLimit); err != nil {
 		return result, err
@@ -198,6 +206,7 @@ func bootstrapEphemeralNethelperWithSoftLease(
 		runtimeLimit,
 		softLease,
 		startedAt,
+		extraSandboxPaths,
 	)
 	startAttempted = true
 	output, err := exec.Command(systemdRun, args...).CombinedOutput()
@@ -599,6 +608,7 @@ func ephemeralSystemdRunArgs(
 		runtimeLimit,
 		0,
 		startedAt,
+		nil,
 	)
 }
 
@@ -608,6 +618,7 @@ func ephemeralSystemdRunArgsWithSoftLease(
 	uid, gid uint32,
 	runtimeLimit, softLease time.Duration,
 	startedAt time.Time,
+	extraSandboxPaths []string,
 ) []string {
 	runtimeCapabilities := "CAP_BPF CAP_NET_ADMIN CAP_PERFMON"
 	startupCapabilities := runtimeCapabilities + " CAP_CHOWN"
@@ -681,6 +692,9 @@ func ephemeralSystemdRunArgsWithSoftLease(
 		// profiles. Without one it serves without session daemons.
 		"--nix-daemon", nethelper.HostNixDaemon,
 	)
+	for _, path := range extraSandboxPaths {
+		args = append(args, "--nix-daemon-extra-sandbox-path", path)
+	}
 	if softLease > 0 {
 		args = append(args, "--ephemeral-soft-lease", softLease.String())
 	}
