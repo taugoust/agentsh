@@ -96,6 +96,17 @@ func reserveHostMonitorRelayPath(journal *goalresource.Journal, sessionID, path 
 	return journal.Reserve("relay", payload)
 }
 
+// recordRelayNeverPublished reserves the exact relay path and records a failed
+// relay completion. Callers must know that no relay was created at that path.
+func recordRelayNeverPublished(journal *goalresource.Journal, sessionID, path string) error {
+	if err := reserveHostMonitorRelayPath(journal, sessionID, path); err != nil {
+		return err
+	}
+	return journal.RunReserved("relay", path, func() error {
+		return errors.New("host supervisor relay was never published")
+	})
+}
+
 func prepareRelayAfterReservation(path string, reserve func() error) error {
 	if reserve != nil {
 		if err := reserve(); err != nil {
@@ -822,6 +833,14 @@ func runHostMonitor(
 		err = goalJournal.RunReserved("vm_launch", vmLaunchKey, launch)
 	} else {
 		err = launch()
+	}
+	if err != nil && goalJournal != nil && relay == nil &&
+		!goalJournal.HasCompletion("relay", layout.RelayPath) {
+		// The launch ended before any relay was created at this path.
+		err = errors.Join(
+			err,
+			recordRelayNeverPublished(goalJournal, request.SessionID, layout.RelayPath),
+		)
 	}
 	if startupSettled {
 		return err
