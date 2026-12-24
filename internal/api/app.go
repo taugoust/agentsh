@@ -1954,6 +1954,17 @@ func addSoftDeleteHints(
 	return stderrB, stderrTotal, softSuggestions
 }
 
+// policyDeniedMessage returns the matched rule's message for a command that
+// the rule denied or sent to approval. Other decisions, such as an allow rule
+// that matched while a package approval was denied, keep the generic text.
+func policyDeniedMessage(pre policy.Decision) string {
+	if (pre.PolicyDecision == types.DecisionDeny || pre.PolicyDecision == types.DecisionApprove) &&
+		strings.TrimSpace(pre.Message) != "" {
+		return pre.Message
+	}
+	return "command denied by policy"
+}
+
 func guidanceForPolicyDenied(
 	req types.ExecRequest,
 	pre policy.Decision,
@@ -1967,6 +1978,7 @@ func guidanceForPolicyDenied(
 		Blocked:   true,
 		Retryable: approvalRelated,
 		Reason:    "command denied by policy",
+		Message:   policyDeniedMessage(pre),
 		PolicyRule: func() string {
 			if pre.Rule != "" {
 				return pre.Rule

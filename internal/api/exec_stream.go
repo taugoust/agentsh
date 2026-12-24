@@ -195,12 +195,12 @@ func (a *App) execInSessionStream(w http.ResponseWriter, r *http.Request) {
 					DispatchState:  "not_dispatched",
 					FailureKind:    types.ExecFailureDenied,
 					Code:           code,
-					Message:        "command denied by policy",
+					Message:        policyDeniedMessage(pre),
 				},
 
 				Error: &types.ExecError{
 					Code:       code,
-					Message:    "command denied by policy",
+					Message:    policyDeniedMessage(pre),
 					PolicyRule: pre.Rule,
 				},
 			},
