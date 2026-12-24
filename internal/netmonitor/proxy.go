@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -402,11 +403,55 @@ func (p *Proxy) acceptLoop() {
 
 type bufferedReadConn struct {
 	net.Conn
-	reader io.Reader
+	reader *bufio.Reader
 }
 
 func (c *bufferedReadConn) Read(buf []byte) (int, error) {
 	return c.reader.Read(buf)
+}
+
+// watchConnectClientClose reports on the returned channel when the CONNECT
+// client closes its connection. The watch never withdraws an approval: a
+// pending approval outlives its client until it is decided or times out.
+// Bytes the client sends meanwhile stay buffered for the tunnel. stop must be
+// called before anything else reads from client. A nil channel means the client
+// cannot be watched, and it never reports closed.
+func watchConnectClientClose(client net.Conn) (<-chan struct{}, func()) {
+	c, ok := client.(*bufferedReadConn)
+	if !ok || c.Conn.SetReadDeadline(time.Time{}) != nil {
+		return nil, func() {}
+	}
+	closed := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := 1; n <= c.reader.Size(); n = c.reader.Buffered() + 1 {
+			if _, err := c.reader.Peek(n); err != nil {
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					close(closed)
+				}
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	return closed, func() {
+		once.Do(func() {
+			_ = c.Conn.SetReadDeadline(time.Unix(1, 0))
+			<-done
+			_ = c.Conn.SetReadDeadline(time.Time{})
+		})
+	}
+}
+
+// connectClientClosed reports whether a watched CONNECT client has closed.
+func connectClientClosed(closed <-chan struct{}) bool {
+	select {
+	case <-closed:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *Proxy) handleConn(c net.Conn) error {
@@ -902,7 +947,16 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 	}
 
 	ctx := req.Context()
-	dec := p.checkConnectNetwork(ctx, commandID, host, hostPort, port, redirectResult)
+	clientClosed, stopClientWatch := watchConnectClientClose(client)
+	defer stopClientWatch()
+	dec, approved := p.checkConnectNetworkForClient(
+		ctx, commandID, host, hostPort, port, redirectResult, clientClosed,
+	)
+	if approved.clientGone {
+		// The client left while its approval was pending. The allow stands, and
+		// its retry passes. Nothing is dialed for a client that is gone.
+		return nil
+	}
 	eventFields := map[string]any{
 		"method":      "CONNECT",
 		"resolved_ip": "",
@@ -1045,7 +1099,13 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 			eventFields["dial_resolved_ip"] = dialResolvedIP
 		}
 		exactDecision := p.checkNetworkExactIP(host, dialResolvedIP, port)
-		exactDecision = p.maybeApprove(ctx, commandID, exactDecision, "network", hostPort)
+		var exactApproved approvalOutcome
+		exactDecision, exactApproved = p.approve(
+			ctx, commandID, exactDecision, "network", hostPort, clientClosed,
+		)
+		if exactApproved.clientGone {
+			return nil
+		}
 		if exactDecision.EffectiveDecision != types.DecisionAllow {
 			exactDecision.EffectiveDecision = types.DecisionDeny
 			eventFields["policy_ip"] = dialResolvedIP
@@ -1073,6 +1133,7 @@ func (p *Proxy) handleConnect(client net.Conn, req *http.Request) error {
 		}
 		dec = exactDecision
 	}
+	stopClientWatch()
 
 	strictHTTPS := p.strictPublicEgress && port == 443
 	var firstClientHello []byte
@@ -1666,12 +1727,28 @@ func (p *Proxy) checkConnectNetwork(
 	port int,
 	redirect *policy.ConnectRedirectResult,
 ) policy.Decision {
+	dec, _ := p.checkConnectNetworkForClient(
+		ctx, commandID, host, hostPort, port, redirect, nil,
+	)
+	return dec
+}
+
+// checkConnectNetworkForClient is checkConnectNetwork for a CONNECT whose client
+// may close while its approval is pending. clientClosed is closed when it does.
+func (p *Proxy) checkConnectNetworkForClient(
+	ctx context.Context,
+	commandID string,
+	host string,
+	hostPort string,
+	port int,
+	redirect *policy.ConnectRedirectResult,
+	clientClosed <-chan struct{},
+) (policy.Decision, approvalOutcome) {
 	dec := p.checkNetwork(ctx, host, port)
 	if allowUnixRedirectForDBUnavoidability(p.policyEngine(), dec, redirect) {
-		return allowConnectRedirectDecision(redirect)
+		return allowConnectRedirectDecision(redirect), approvalOutcome{}
 	}
-	dec = p.maybeApprove(ctx, commandID, dec, "network", hostPort)
-	return dec
+	return p.approve(ctx, commandID, dec, "network", hostPort, clientClosed)
 }
 
 func (p *Proxy) policyEngine() *policy.Engine {
@@ -1756,6 +1833,15 @@ func allowConnectRedirectDecision(redirect *policy.ConnectRedirectResult) policy
 	}
 }
 
+// approvalOutcome tells a CONNECT what its approval decided about the client
+// that asked for it.
+type approvalOutcome struct {
+	// clientGone is set when the client had closed by the time an allow was
+	// decided. The allow stands: a once allow becomes a route for the retry, and
+	// the CONNECT must not dial for the client that left.
+	clientGone bool
+}
+
 func (p *Proxy) maybeApprove(
 	ctx context.Context,
 	commandID string,
@@ -1763,16 +1849,31 @@ func (p *Proxy) maybeApprove(
 	kind string,
 	target string,
 ) policy.Decision {
+	dec, _ = p.approve(ctx, commandID, dec, kind, target, nil)
+	return dec
+}
+
+// approve resolves an approve-rule decision. clientClosed is the close signal of
+// a CONNECT client, and nil for other callers. A client that closes never
+// withdraws or denies its approval.
+func (p *Proxy) approve(
+	ctx context.Context,
+	commandID string,
+	dec policy.Decision,
+	kind string,
+	target string,
+	clientClosed <-chan struct{},
+) (policy.Decision, approvalOutcome) {
 	if dec.PolicyDecision != types.DecisionApprove ||
 		dec.EffectiveDecision != types.DecisionApprove {
-		return dec
+		return dec, approvalOutcome{}
 	}
 	if p.approvals == nil {
 		// An approval decision is not permission to connect. If no synchronous
 		// resolver is installed, convert it to an effective deny before any DNS or
 		// upstream dial can occur.
 		dec.EffectiveDecision = types.DecisionDeny
-		return dec
+		return dec, approvalOutcome{}
 	}
 	scope, hasScope := approvalScopeFor(kind, target)
 	if hasScope {
@@ -1785,7 +1886,11 @@ func (p *Proxy) maybeApprove(
 			if scoped.Reason != "" {
 				dec.Message = scoped.Reason
 			}
-			return dec
+			return dec, approvalOutcome{}
+		}
+		if kind == "network" && p.approvals.ConsumeOnceRoute(p.sessionID, scope) {
+			dec.EffectiveDecision = types.DecisionAllow
+			return dec, approvalOutcome{}
 		}
 	}
 	fields := map[string]any(nil)
@@ -1803,19 +1908,99 @@ func (p *Proxy) maybeApprove(
 		Fields:    fields,
 		Timeout:   dec.ApprovalTimeout,
 	}
-	res, err := p.approvals.RequestApproval(ctx, req)
-	if dec.Approval != nil {
-		dec.Approval.ID = req.ID
+	var res approvals.Resolution
+	var err error
+	approvalID := req.ID
+	if kind == "network" {
+		// A repeated request for the same target joins the approval already
+		// pending instead of raising another prompt.
+		res, approvalID, err = p.approvals.RequestApprovalJoin(ctx, req)
+	} else {
+		res, err = p.approvals.RequestApproval(ctx, req)
 	}
+	if dec.Approval != nil {
+		dec.Approval.ID = approvalID
+	}
+	outcome := approvalOutcome{}
 	if err != nil || !res.Approved {
 		dec.EffectiveDecision = types.DecisionDeny
 	} else {
 		dec.EffectiveDecision = types.DecisionAllow
+		if hasScope && kind == "network" && connectClientClosed(clientClosed) {
+			outcome.clientGone = true
+			p.routeAllowedAfterClientClose(
+				commandID, target, scope, res.Scope, approvalID, dec.ApprovalTimeout,
+			)
+		}
 	}
 	if res.Reason != "" {
 		dec.Message = res.Reason
 	}
-	return dec
+	return dec, outcome
+}
+
+// routeAllowedAfterClientClose keeps an allow whose client had left. A once
+// allow becomes a route that the next request for the target consumes. A
+// session allow is already routed by the approval manager. Either way an
+// egress_approval_allowed event tells pae to have the worker retry the target.
+func (p *Proxy) routeAllowedAfterClientClose(
+	commandID string,
+	target string,
+	scope approvals.Scope,
+	resolutionScope string,
+	approvalID string,
+	timeout time.Duration,
+) {
+	eventScope := approvals.ScopeOnce
+	if resolutionScope == approvals.ScopeSession {
+		eventScope = approvals.ScopeSession
+	} else {
+		p.approvals.AddOnceRoute(p.sessionID, scope, timeout)
+	}
+	emitEgressApprovalAllowed(
+		p.emit, p.sessionID, commandID, target, approvalID, eventScope,
+	)
+}
+
+// emitEgressApprovalAllowed records an allow that was decided after its client
+// had left. Its fields are enough for pae to write "Allowed <target>; retry it."
+// for the worker.
+func emitEgressApprovalAllowed(
+	emit Emitter,
+	sessionID string,
+	commandID string,
+	target string,
+	approvalID string,
+	scope string,
+) {
+	if emit == nil {
+		return
+	}
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil {
+		host = target
+	}
+	port, _ := strconv.Atoi(portText)
+	ev := types.Event{
+		ID:        uuid.NewString(),
+		Timestamp: time.Now().UTC(),
+		Type:      "egress_approval_allowed",
+		SessionID: sessionID,
+		CommandID: commandID,
+		Domain:    strings.ToLower(host),
+		Remote:    target,
+		Fields: map[string]any{
+			"approval_id": approvalID,
+			"kind":        "network",
+			"target":      target,
+			"host":        host,
+			"port":        port,
+			"scope":       scope,
+			"retry":       true,
+		},
+	}
+	_ = emit.AppendEvent(context.Background(), ev)
+	emit.Publish(ev)
 }
 
 var (
