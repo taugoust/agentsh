@@ -55,6 +55,57 @@ func CheckIgnoredPathCollisions(
 	return errors.New(message)
 }
 
+// CheckArchiveIgnoredCollisions runs CheckIgnoredPathCollisions for one mapped
+// repository of a verified aggregate result. inputArchive and resultArchive are
+// the aggregate Draft archives, not single bundles.
+func CheckArchiveIgnoredCollisions(
+	ctx context.Context,
+	git, name string,
+	inputArchive, resultArchive *os.File,
+	verified RepositoryResult,
+) error {
+	staging, err := os.MkdirTemp("", "agentsh-git-collision-archive-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	envelope, inputFiles, _, err := readInputArchive(inputArchive, staging)
+	if err != nil {
+		return err
+	}
+	source := ""
+	for _, mapping := range envelope.Repositories {
+		if mapping.Name == name {
+			source = mapping.Repository
+		}
+	}
+	inputPath, hasInput := inputFiles[name]
+	if source == "" || !hasInput {
+		return fmt.Errorf("Git Draft result repository is not mapped")
+	}
+	_, resultFiles, _, err := readResultArchive(resultArchive, staging)
+	if err != nil {
+		return err
+	}
+	resultPath, hasResult := resultFiles[name]
+	if !hasResult {
+		return fmt.Errorf("Git Draft result bundle is missing")
+	}
+	inputBundle, err := os.Open(inputPath)
+	if err != nil {
+		return err
+	}
+	defer inputBundle.Close()
+	resultBundle, err := os.Open(resultPath)
+	if err != nil {
+		return err
+	}
+	defer resultBundle.Close()
+	return CheckIgnoredPathCollisions(
+		ctx, git, source, inputBundle, resultBundle, verified.BaselineCommit, verified.ResultCommit,
+	)
+}
+
 // addedResultPaths lists the paths that the result commit adds relative to the
 // baseline, using a scratch repository that holds only the two bundles' commits.
 func addedResultPaths(

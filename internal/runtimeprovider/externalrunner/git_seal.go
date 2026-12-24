@@ -167,23 +167,8 @@ func refuseIgnoredCollisions(
 	verified gitdraft.RepositoryResult,
 	output string,
 ) error {
-	envelope, err := gitdraft.ReadInputEnvelopeFromArchive(inputFile)
-	if err != nil {
-		_ = os.Remove(output)
-		return err
-	}
-	source := ""
-	for _, mapping := range envelope.Repositories {
-		if mapping.Name == name {
-			source = mapping.Repository
-		}
-	}
-	if source == "" {
-		_ = os.Remove(output)
-		return fmt.Errorf("Git Draft result repository is not mapped")
-	}
-	if err := gitdraft.CheckIgnoredPathCollisions(
-		ctx, git, source, inputFile, resultFile, verified.BaselineCommit, verified.ResultCommit,
+	if err := gitdraft.CheckArchiveIgnoredCollisions(
+		ctx, git, name, inputFile, resultFile, verified,
 	); err != nil {
 		_ = os.Remove(output)
 		return err
