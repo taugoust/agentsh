@@ -1000,6 +1000,12 @@ func (e *Engine) checkCommand(
 		if !matched {
 			continue
 		}
+		if execveEnforcementActive && dec.PolicyDecision == types.DecisionApprove {
+			// With runtime execve enforcement the inner executable is gated by
+			// CheckExecve when it runs, so asking here too would prompt twice for
+			// one command. The outer shell keeps its own decision.
+			continue
+		}
 		if s := decisionStrictness(dec.PolicyDecision); s > resultStrictness {
 			// Audit and approve don't rewrite the command — the ORIGINAL
 			// shell invocation is what actually executes (audit just
