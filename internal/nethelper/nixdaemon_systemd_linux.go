@@ -335,6 +335,8 @@ type NixDaemonExecOptions struct {
 	Proxy         string
 	SocketPath    string
 	Timeout       time.Duration
+	// ExtraSandboxPaths are added to the daemon's extra-sandbox-paths.
+	ExtraSandboxPaths []string
 	// PeerUID is the uid the gate accepts. Production uses 0.
 	PeerUID uint32
 	// OwnCgroupID returns the wrapper's cgroup id. Nil reads /proc/self/cgroup.
@@ -443,6 +445,9 @@ func ExecNixDaemon(opts NixDaemonExecOptions) error {
 	if err := ValidateTrustedExecutable(opts.NixDaemonPath); err != nil {
 		return err
 	}
+	if err := ValidateNixDaemonExtraSandboxPaths(opts.ExtraSandboxPaths); err != nil {
+		return err
+	}
 	proxy, err := parseLoopbackProxy(opts.Proxy)
 	if err != nil {
 		return err
@@ -457,7 +462,13 @@ func ExecNixDaemon(opts NixDaemonExecOptions) error {
 		info.Mode().IsRegular() {
 		caBundle = "/etc/ssl/certs/ca-certificates.crt"
 	}
-	env := NixDaemonEnvironment(opts.NixDaemonPath, opts.SocketPath, proxy, caBundle)
+	env := NixDaemonEnvironment(
+		opts.NixDaemonPath,
+		opts.SocketPath,
+		proxy,
+		caBundle,
+		opts.ExtraSandboxPaths,
+	)
 	env = append(env, "LISTEN_FDS=1", "LISTEN_PID="+strconv.Itoa(os.Getpid()))
 	if names := os.Getenv("LISTEN_FDNAMES"); names != "" {
 		env = append(env, "LISTEN_FDNAMES="+names)
