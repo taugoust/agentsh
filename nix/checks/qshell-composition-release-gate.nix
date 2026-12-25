@@ -679,7 +679,6 @@ pkgs.testers.runNixOSTest {
   name = "agentsh-qshell-composition-release-gate";
 
   nodes.machine = {
-    security.unprivilegedUsernsClone = true;
     boot.kernel.sysctl."user.max_user_namespaces" = 1024;
     fileSystems."/sys/fs/bpf" = {
       device = "bpffs";
@@ -791,6 +790,10 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl is-active agentsh-supervisor-release-gate.service || { cat /var/lib/agentsh-release/server.log >&2; exit 1; }")
     machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18080/health", timeout=30)
     machine.succeed("test -x ${agentshPackage}/bin/.agentsh-unixwrap-wrapped")
+
+    with subtest("unprivileged user namespaces remain enabled"):
+        assert machine.succeed("sysctl -n user.max_user_namespaces").strip() == "1024"
+        machine.succeed("runuser -u agentsh-release-user -- unshare --user --map-root-user true")
 
     with subtest("main supervisor uses the privileged lease-scoped composition runtime"):
         machine.succeed(
