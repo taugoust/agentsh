@@ -23,10 +23,20 @@ func TestRuntimeProviderSessionStartCLIOptionalGoalArgument(t *testing.T) {
 		wantPrepared bool
 	}{
 		{name: "ordinary generated identity", wantCalls: 1, wantPrepared: true},
-		{name: "ordinary explicit identity", args: []string{"--session-id", sessionID}, wantID: sessionID, wantCalls: 1, wantPrepared: true},
-		{name: "explicit empty Goal record", args: []string{"--session-id", sessionID, "--goal-resource-record="}},
+		{
+			name: "ordinary explicit identity", args: []string{"--session-id", sessionID},
+			wantID: sessionID, wantCalls: 1, wantPrepared: true,
+		},
+		{
+			name: "explicit empty Goal record",
+			args: []string{"--session-id", sessionID, "--goal-resource-record="},
+		},
 		{name: "empty Goal record without identity", args: []string{"--goal-resource-record="}},
-		{name: "Goal record without identity", args: []string{"--goal-resource-record", "record.json"}, wantRecord: "record.json", wantCalls: 1},
+		{
+			name:       "Goal record without identity",
+			args:       []string{"--goal-resource-record", "record.json"},
+			wantRecord: "record.json", wantCalls: 1,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()

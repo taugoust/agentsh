@@ -103,7 +103,10 @@ func newRuntimeGoalResourceInitCmd() *cobra.Command {
 		StringVar(&launcherPath, "launcher", "", "Exact immutable AgentSH launcher manifest path")
 	cmd.Flags().StringVar(&sessionID, "session-id", "", "Preallocated AgentSH session UUID")
 	cmd.Flags().
-		StringVar(&priorRecordPath, "prior-record", "", "Exact authenticated prior Resume resource record")
+		StringVar(
+			&priorRecordPath, "prior-record", "",
+			"Exact authenticated prior Resume resource record",
+		)
 	return cmd
 }
 
@@ -361,7 +364,10 @@ func newRuntimeGoalResourceProbeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&recordPath, "record", "", "Exact pi-auto Goal resource record path")
 	cmd.Flags().StringVar(&sessionID, "session-id", "", "Preallocated AgentSH session UUID")
 	cmd.Flags().
-		BoolVar(&jsonOutput, "json", false, "Emit a complete absence certificate only when every exact check is gone")
+		BoolVar(
+			&jsonOutput, "json", false,
+			"Emit a complete absence certificate only when every exact check is gone",
+		)
 	return cmd
 }
 
@@ -430,7 +436,8 @@ func goalRecordReadError(err error) error {
 		kind = "corrupt"
 	}
 	return fmt.Errorf(
-		"Goal resource journal is %s; this is a launch-journal failure (bug), not an empty record: %w",
+		"Goal resource journal is %s; this is a launch-journal failure (bug), "+
+			"not an empty record: %w",
 		kind,
 		err,
 	)

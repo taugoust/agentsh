@@ -162,7 +162,8 @@ func authenticatePriorRecord(record Record, priorPath string, priorDigest string
 	if pointer.Path != priorPath || pointer.SHA256 != priorDigest || pointer.HeaderDigest == "" ||
 		!filepath.IsAbs(
 			pointer.Path,
-		) || filepath.Clean(pointer.Path) != pointer.Path || filepath.Base(pointer.Path) != RecordName {
+		) || filepath.Clean(pointer.Path) != pointer.Path ||
+		filepath.Base(pointer.Path) != RecordName {
 		return nil, fmt.Errorf("Goal Resume prior-record pointer is invalid")
 	}
 	prior, rawDigest, err := readRecordSnapshot(pointer.Path)

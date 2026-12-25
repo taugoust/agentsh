@@ -444,9 +444,14 @@ func (f *hostSubagentFixture) close(t *testing.T) {
 	})
 }
 
+type hostFixtureResponse struct {
+	StatusCode int
+	Header     http.Header
+}
+
 func (f *hostSubagentFixture) request(
 	t *testing.T, path, body, control, child string,
-) (*http.Response, []byte) {
+) (hostFixtureResponse, []byte) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, "http://relay"+path, strings.NewReader(body))
 	if err != nil {
@@ -467,7 +472,7 @@ func (f *hostSubagentFixture) request(
 	if err != nil {
 		t.Fatal(err)
 	}
-	return response, data
+	return hostFixtureResponse{StatusCode: response.StatusCode, Header: response.Header}, data
 }
 
 const hostFixtureSpawn = "/api/v1/sessions/fixture-session/tools/spawn_subagent"

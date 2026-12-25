@@ -29,12 +29,16 @@ func TestGitGenerationConsumedMonitorHelper(t *testing.T) {
 		return
 	}
 	err := runHostMonitor(context.Background(), stateDir, hostMonitorDeps{
-		createVolume: func(context.Context, WorkspaceVolumeRequest, string) (*WorkspaceVolume, error) {
+		createVolume: func(
+			context.Context, WorkspaceVolumeRequest, string,
+		) (*WorkspaceVolume, error) {
 			return nil, errors.New("injected consumed startup failure")
 		},
 		validateRunner: func(Profile) error { return nil },
-		lock:           func(ctx context.Context, path string) (io.Closer, error) { return acquireHostMonitorLock(ctx, path) },
-		now:            func() time.Time { return time.Now().UTC() },
+		lock: func(ctx context.Context, path string) (io.Closer, error) {
+			return acquireHostMonitorLock(ctx, path)
+		},
+		now: func() time.Time { return time.Now().UTC() },
 	})
 	if err == nil {
 		t.Fatal("monitor did not fail after consuming request")
@@ -164,7 +168,9 @@ func TestGitGenerationFailedConsumedCandidateRollsForwardDurably(t *testing.T) {
 }
 
 func TestGitGenerationFailedCandidateCanDiscardWithoutRelaunch(t *testing.T) {
-	for _, stage := range []string{"", "before-discard-complete", "discard-complete", "discard-remove-intent"} {
+	for _, stage := range []string{
+		"", "before-discard-complete", "discard-complete", "discard-remove-intent",
+	} {
 		t.Run(stage, func(t *testing.T) {
 			stateDir, candidate, provider, _ := failedCandidateFixture(t)
 			layout := HostMonitorLayoutMust(stateDir)
@@ -175,10 +181,15 @@ func TestGitGenerationFailedCandidateCanDiscardWithoutRelaunch(t *testing.T) {
 			previousDelete := deleteGitDraftVolume
 			previousCheckpoint := generationRecoveryCheckpoint
 			t.Cleanup(
-				func() { deleteGitDraftVolume = previousDelete; generationRecoveryCheckpoint = previousCheckpoint },
+				func() {
+					deleteGitDraftVolume = previousDelete
+					generationRecoveryCheckpoint = previousCheckpoint
+				},
 			)
 			deletes := 0
-			deleteGitDraftVolume = func(_ context.Context, request WorkspaceVolumeRequest, volumeID string) error {
+			deleteGitDraftVolume = func(
+				_ context.Context, request WorkspaceVolumeRequest, volumeID string,
+			) error {
 				if request.SessionID != candidate.SessionID || volumeID != candidate.VolumeID {
 					t.Fatal("discard escaped exact volume")
 				}
@@ -330,7 +341,9 @@ func TestGitGenerationLegacyUnboundFirstSealAfterResumeCanDiscard(t *testing.T) 
 	previousDelete := deleteGitDraftVolume
 	t.Cleanup(func() { deleteGitDraftVolume = previousDelete })
 	deletes := 0
-	deleteGitDraftVolume = func(_ context.Context, volume WorkspaceVolumeRequest, volumeID string) error {
+	deleteGitDraftVolume = func(
+		_ context.Context, volume WorkspaceVolumeRequest, volumeID string,
+	) error {
 		if volume.SessionID != request.SessionID || volumeID != request.VolumeID {
 			t.Fatal("legacy discard escaped exact volume")
 		}
@@ -358,7 +371,10 @@ func TestGitGenerationLegacyUnboundFirstSealAfterResumeCanDiscard(t *testing.T) 
 }
 
 func TestGitGenerationPendingDiscardRejectsAmbiguousProof(t *testing.T) {
-	for _, failure := range []string{"archived-status", "current-status", "archived-request", "request", "live-owner", "nonterminal", "cleanup-debt", "applied-terminal"} {
+	for _, failure := range []string{
+		"archived-status", "current-status", "archived-request", "request",
+		"live-owner", "nonterminal", "cleanup-debt", "applied-terminal",
+	} {
 		t.Run(failure, func(t *testing.T) {
 			stateDir, candidate, _, _ := failedCandidateFixture(t)
 			layout := HostMonitorLayoutMust(stateDir)

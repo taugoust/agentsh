@@ -120,7 +120,7 @@ func TestCheckNetworkCtx_TorOnionDeny(t *testing.T) {
 			},
 		},
 	)
-	dec := e.CheckNetworkCtx(nil, "x.onion", 53)
+	dec := e.CheckNetworkCtx(context.Background(), "x.onion", 53)
 	if dec.EffectiveDecision != types.DecisionDeny || dec.Tor == nil {
 		t.Fatalf("want onion deny, got dec=%+v tor=%+v", dec.EffectiveDecision, dec.Tor)
 	}
@@ -243,7 +243,9 @@ func TestTorExecveAcrossRuntimeEntryPoints(t *testing.T) {
 		}},
 	}
 	for _, mode := range []string{"deny", "audit"} {
-		for _, ruleDecision := range []types.Decision{types.DecisionAllow, types.DecisionDeny, types.DecisionApprove} {
+		for _, ruleDecision := range []types.Decision{
+			types.DecisionAllow, types.DecisionDeny, types.DecisionApprove,
+		} {
 			for _, entry := range entryPoints {
 				t.Run(mode+"/"+string(ruleDecision)+"/"+entry.name, func(t *testing.T) {
 					e, err := NewEngine(&Policy{CommandRules: []CommandRule{

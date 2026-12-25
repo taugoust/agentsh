@@ -234,9 +234,12 @@ func bindReadyOwnerManifest(t *testing.T, stateDir string) runtimeprovider.Manif
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest.State, manifest.CleanupComplete, manifest.CleanupPending = runtimeprovider.StateReady, false, false
-	manifest.Identity.Generation, manifest.Identity.IncarnationID = status.Guest.Generation, status.Guest.IncarnationID
-	manifest.Identity.OwnerPID, manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID = status.Monitor.PID, status.Monitor.StartIdentity, status.Monitor.BootID
+	manifest.State, manifest.CleanupComplete, manifest.CleanupPending =
+		runtimeprovider.StateReady, false, false
+	manifest.Identity.Generation, manifest.Identity.IncarnationID =
+		status.Guest.Generation, status.Guest.IncarnationID
+	manifest.Identity.OwnerPID, manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID =
+		status.Monitor.PID, status.Monitor.StartIdentity, status.Monitor.BootID
 	manifest.Endpoint = *status.Endpoint
 	if err := runtimeprovider.WriteManifest(stateDir, manifest); err != nil {
 		t.Fatal(err)
@@ -328,7 +331,11 @@ func assertRetainedOwnerStopped(
 }
 
 func TestGitGenerationRefusalKeepsLiveTerminalOwnerStoppable(t *testing.T) {
-	for _, terminal := range []string{"invalid", `{"repositories":[{"name":"api","intent":"applied"}],"complete":false}`, `{"repositories":[{"name":"api","intent":"discarded"}],"complete":false}`, `{"complete":true}`} {
+	for _, terminal := range []string{
+		"invalid", `{"repositories":[{"name":"api","intent":"applied"}],"complete":false}`,
+		`{"repositories":[{"name":"api","intent":"discarded"}],"complete":false}`,
+		`{"complete":true}`,
+	} {
 		t.Run(terminal, func(t *testing.T) {
 			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 			provider, _ := generationTestProvider(t, request)
@@ -507,7 +514,9 @@ func TestGitGenerationActuallyReadyPendingRecoveryThroughBothEntries(t *testing.
 }
 
 func TestGitGenerationDirectRefusalRejectsWrongOwnership(t *testing.T) {
-	for _, failure := range []string{"session", "provider", "profile", "endpoint", "regression", "incarnation"} {
+	for _, failure := range []string{
+		"session", "provider", "profile", "endpoint", "regression", "incarnation",
+	} {
 		t.Run(failure, func(t *testing.T) {
 			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 			provider, profile := generationTestProvider(t, request)
@@ -552,7 +561,10 @@ func TestGitGenerationDirectRefusalRejectsWrongOwnership(t *testing.T) {
 }
 
 func TestGitGenerationRefusalWithUnknownBindingsNeverClaimsCleanup(t *testing.T) {
-	for _, failure := range []string{"missing-status", "malformed-status", "stale-status", "missing-request", "malformed-request", "stale-request", "missing-secret", "malformed-secret", "stale-secret"} {
+	for _, failure := range []string{
+		"missing-status", "malformed-status", "stale-status", "missing-request",
+		"malformed-request", "stale-request", "missing-secret", "malformed-secret", "stale-secret",
+	} {
 		t.Run(failure, func(t *testing.T) {
 			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 			provider, _ := generationTestProvider(t, request)

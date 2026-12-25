@@ -701,7 +701,9 @@ func runHostMonitor(
 			if err == nil &&
 				(request.SchemaVersion == HostMonitorSchemaVersionV2 ||
 					request.SchemaVersion == HostMonitorSchemaVersionV3) {
-				importInput := func() error { return importHostMonitorGitInput(readinessCtx, stateDir, request, control) }
+				importInput := func() error {
+					return importHostMonitorGitInput(readinessCtx, stateDir, request, control)
+				}
 				if goalJournal != nil && len(worktreeKeys) > 0 {
 					err = goalJournal.RunReservedBatch(worktreeKeys, importInput)
 				} else {
@@ -757,7 +759,11 @@ func runHostMonitor(
 						)
 					}
 					createRelay := func() error {
-						reserve := func() error { return reserveHostMonitorRelayPath(goalJournal, request.SessionID, layout.RelayPath) }
+						reserve := func() error {
+							return reserveHostMonitorRelayPath(
+								goalJournal, request.SessionID, layout.RelayPath,
+							)
+						}
 						if goalJournal == nil {
 							reserve = nil
 						}
@@ -788,7 +794,8 @@ func runHostMonitor(
 					if err == nil {
 						if configurable, ok := relay.(interface {
 							ConfigureSubagents(
-								string, string, string, *guestcontrol.HostSubagentRuntime, ...string,
+								string, string, string,
+								*guestcontrol.HostSubagentRuntime, ...string,
 							) error
 						}); ok {
 							err = configurable.ConfigureSubagents(

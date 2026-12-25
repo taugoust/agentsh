@@ -72,7 +72,8 @@ func TestInitAndResumeCopyExactAuthenticatedPriorResources(t *testing.T) {
 	}
 	if resumed.PriorRecord == nil || resumed.PriorRecord.Path != priorRef.RecordPath ||
 		resumed.PriorRecord.SHA256 != digest(mustReadFile(t, priorRef.RecordPath)) ||
-		resumed.PriorRecord.HeaderDigest != priorRecord.HeaderDigest || len(resumed.Resources) != 1 || resumed.Sequence != 1 {
+		resumed.PriorRecord.HeaderDigest != priorRecord.HeaderDigest ||
+		len(resumed.Resources) != 1 || resumed.Sequence != 1 {
 		t.Fatalf("resumed record did not preserve the exact prior header/resources: %+v", resumed)
 	}
 	if string(resumed.Resources[0].Resource) != string(priorRecord.Resources[0].Resource) ||

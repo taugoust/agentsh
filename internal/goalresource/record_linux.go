@@ -1041,7 +1041,9 @@ func (l *Journal) appendJournalEntry(entry Entry) error {
 	return nil
 }
 
-func (r Record) RecordPath() string { return filepath.Join(filepath.Dir(r.Manifest.Path), RecordName) }
+func (r Record) RecordPath() string {
+	return filepath.Join(filepath.Dir(r.Manifest.Path), RecordName)
+}
 
 func Inspect(ref Reference, sessionID string) (Record, error) {
 	locked, err := OpenReadOnly(ref, sessionID)
@@ -1804,7 +1806,8 @@ func validateResourceLinks(entries []Entry, ownerUID uint32) error {
 			}
 		case "created":
 			if !isAllocatingResourceKind(resource.ResourceKind) || resource.ResourceKey == "" ||
-				entry.Key != resource.ResourceKind+"/"+resource.ResourceKey || resource.ExitStatus > 255 {
+				entry.Key != resource.ResourceKind+"/"+resource.ResourceKey ||
+				resource.ExitStatus > 255 {
 				return fmt.Errorf("creator completion entry is invalid")
 			}
 			reservationCount := 0
@@ -2080,7 +2083,11 @@ func readRecordSnapshot(path string) (Record, string, error) {
 	if json.Unmarshal(data, &keys) != nil {
 		return Record{}, "", fmt.Errorf("decode complete Goal resource journal: invalid JSON")
 	}
-	for _, key := range []string{"schema_version", "kind", "owner_uid", "owner_boot_id", "entry_id", "identity", "manifest", "launcher", "session_id", "repos", "origin_bindings", "repository_bindings", "roots", "header_digest", "prior_record", "sequence", "resources"} {
+	for _, key := range []string{
+		"schema_version", "kind", "owner_uid", "owner_boot_id", "entry_id", "identity",
+		"manifest", "launcher", "session_id", "repos", "origin_bindings", "repository_bindings",
+		"roots", "header_digest", "prior_record", "sequence", "resources",
+	} {
 		if _, ok := keys[key]; !ok {
 			return Record{}, "", fmt.Errorf(
 				"decode complete Goal resource journal: missing %s",
@@ -2367,7 +2374,9 @@ func validateIdentity(raw json.RawMessage, sid string) error {
 	if err := d.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return fmt.Errorf("Goal identity has trailing JSON")
 	}
-	for _, value := range []string{id.SessionID, id.RuntimeID, id.TaskID, id.ChildID, id.JobID, id.WorkerEpoch} {
+	for _, value := range []string{
+		id.SessionID, id.RuntimeID, id.TaskID, id.ChildID, id.JobID, id.WorkerEpoch,
+	} {
 		if value == "" || strings.ContainsAny(value, "\x00\r\n") {
 			return fmt.Errorf("Goal identity is incomplete")
 		}

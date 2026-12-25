@@ -31,7 +31,10 @@ func TestSystemdJobPropertyDistinguishesEmptyFromMissing(t *testing.T) {
 		{"missing", map[string]string{}, "", false},
 		{"zero", map[string]string{"Job": "0"}, "0", true},
 		{"root", map[string]string{"Job": "/"}, "/", true},
-		{"pending", map[string]string{"Job": "/org/freedesktop/systemd1/job/73"}, "/org/freedesktop/systemd1/job/73", true},
+		{
+			"pending", map[string]string{"Job": "/org/freedesktop/systemd1/job/73"},
+			"/org/freedesktop/systemd1/job/73", true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job, present := systemdJobProperty(tc.props)
@@ -67,7 +70,11 @@ func TestHelperProbePresentEmptyJobRetainsQuiescenceFences(t *testing.T) {
 	}{
 		{"removed", func(*unitObservation) {}, "gone"},
 		{"unobserved-job", func(s *unitObservation) { s.job = "" }, "unknown"},
-		{"pending-job", func(s *unitObservation) { s.job = "/org/freedesktop/systemd1/job/73" }, "unknown"},
+		{
+			"pending-job",
+			func(s *unitObservation) { s.job = "/org/freedesktop/systemd1/job/73" },
+			"unknown",
+		},
 		{"wrong-manager", func(s *unitObservation) { s.manager = "user" }, "unknown"},
 		{"control-process", func(s *unitObservation) { s.controlPID = 123 }, "unknown"},
 		{"main-process", func(s *unitObservation) { s.mainPID = 123 }, "present"},
@@ -81,7 +88,9 @@ func TestHelperProbePresentEmptyJobRetainsQuiescenceFences(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			state := base
 			tc.change(&state)
-			query := func(context.Context, string, string) (unitObservation, error) { return state, nil }
+			query := func(context.Context, string, string) (unitObservation, error) {
+				return state, nil
+			}
 			status, detail, _ := probeUnitResourceWithQuery(
 				context.Background(),
 				"helper",
@@ -231,7 +240,11 @@ func TestHelperProbeWithRealPendingCreatorAndInactiveUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(
-		func() { _ = os.WriteFile(release, []byte("release"), 0o600); _ = cmd.Process.Kill(); _ = cmd.Wait() },
+		func() {
+			_ = os.WriteFile(release, []byte("release"), 0o600)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		},
 	)
 	waitProbeCreatorFile(t, ready)
 	resource := probeResource{
@@ -453,7 +466,8 @@ func TestGoalResourceProbeRefusesCrossBootAndReportStaysUnknown(t *testing.T) {
 				Kind:     "relay",
 				Key:      "/run/relay.sock",
 				Resource: []byte(
-					`{"session_id":"session-11111111-1111-4111-8111-111111111111","socket_path":"/run/relay.sock"}`,
+					`{"session_id":"session-11111111-1111-4111-8111-111111111111",` +
+						`"socket_path":"/run/relay.sock"}`,
 				),
 			},
 		},
@@ -490,7 +504,8 @@ func TestGoalResourceReportShowsLeftoverRelaySocketAsPresent(t *testing.T) {
 		Kind:     "relay",
 		Key:      path,
 		Resource: []byte(
-			`{"session_id":"session-11111111-1111-4111-8111-111111111111","socket_path":"` + path + `"}`,
+			`{"session_id":"session-11111111-1111-4111-8111-111111111111",` +
+				`"socket_path":"` + path + `"}`,
 		),
 	}
 	status, _, evidence := diagnoseGoalResource(

@@ -216,7 +216,8 @@ func TestSyncer_RestartPartialFailureRetainsCachedRelays(t *testing.T) {
 	s.sync(t.Context()) // first post-restart sync: A ok, B fails
 	if _, ok := pol.EvalConnect(net.ParseIP("203.0.113.1"), 443); !ok {
 		t.Fatal(
-			"cached relay IP of the failed source must remain enforced after restart+partial failure",
+			"cached relay IP of the failed source must remain enforced " +
+				"after restart+partial failure",
 		)
 	}
 	if _, ok := pol.EvalConnect(net.ParseIP("198.51.100.1"), 9001); !ok {

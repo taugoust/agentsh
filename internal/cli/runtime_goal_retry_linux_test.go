@@ -27,7 +27,10 @@ func TestRuntimeGoalResourceRecoverCLIOptionalArgument(t *testing.T) {
 	}{
 		{wantCalls: 1},
 		{args: []string{"--goal-resource-record="}},
-		{args: []string{"--goal-resource-record", "record.json"}, wantRecord: "record.json", wantCalls: 1},
+		{
+			args:       []string{"--goal-resource-record", "record.json"},
+			wantRecord: "record.json", wantCalls: 1,
+		},
 	} {
 		calls := 0
 		cmd := newSessionRecoverCmdWithRecovery(
@@ -81,7 +84,9 @@ func TestRuntimeGoalResourceRecoverCLIRetriesExactPersistedRecordAfterFailure(t 
 		AgentSessions:   detachedSessionsRoot(),
 		AgentWorkspaces: workspaces,
 	}
-	newAttempt := func(name string, attempt int, prior *goalresource.Reference) goalresource.Reference {
+	newAttempt := func(
+		name string, attempt int, prior *goalresource.Reference,
+	) goalresource.Reference {
 		t.Helper()
 		worker := filepath.Join(root, name)
 		if err := os.Mkdir(worker, 0o700); err != nil {
@@ -112,7 +117,9 @@ func TestRuntimeGoalResourceRecoverCLIRetriesExactPersistedRecordAfterFailure(t 
 			marker["priorManifestPath"] = prior.ManifestPath
 			options.PriorRecordPath = prior.RecordPath
 		}
-		for path, value := range map[string]any{manifestPath: manifest, launcherPath: map[string]any{"piAutoGoal": marker}} {
+		for path, value := range map[string]any{
+			manifestPath: manifest, launcherPath: map[string]any{"piAutoGoal": marker},
+		} {
 			data, err := json.Marshal(value)
 			if err != nil {
 				t.Fatal(err)

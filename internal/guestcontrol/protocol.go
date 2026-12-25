@@ -282,13 +282,15 @@ func (h Handshake) Validate(manifest Manifest) error {
 }
 
 type Request struct {
-	ProtocolVersion          int                           `json:"protocol_version"`
-	Type                     string                        `json:"type"`
-	LaunchNonce              string                        `json:"launch_nonce"`
-	ControlToken             string                        `json:"control_token"`
-	RequestID                string                        `json:"request_id,omitempty"`
-	Artifact                 *ArtifactTransfer             `json:"artifact,omitempty"`
-	RemoteSubagentPrepare    *RemoteSubagentPrepareRequest `json:"remote_subagent_prepare,omitempty"`
+	ProtocolVersion int               `json:"protocol_version"`
+	Type            string            `json:"type"`
+	LaunchNonce     string            `json:"launch_nonce"`
+	ControlToken    string            `json:"control_token"`
+	RequestID       string            `json:"request_id,omitempty"`
+	Artifact        *ArtifactTransfer `json:"artifact,omitempty"`
+
+	RemoteSubagentPrepare *RemoteSubagentPrepareRequest `json:"remote_subagent_prepare,omitempty"`
+
 	RemoteSubagentCapability string                        `json:"capability,omitempty"`
 	RemoteSubagentResult     *RemoteSubagentResultTransfer `json:"remote_subagent_result,omitempty"`
 }
@@ -300,15 +302,17 @@ type ExecProbeResult struct {
 }
 
 type Response struct {
-	ProtocolVersion            int                         `json:"protocol_version"`
-	Type                       string                      `json:"type"`
-	RequestID                  string                      `json:"request_id,omitempty"`
-	OK                         bool                        `json:"ok"`
-	Error                      string                      `json:"error,omitempty"`
-	Handshake                  *Handshake                  `json:"handshake,omitempty"`
-	ExecProbe                  *ExecProbeResult            `json:"exec_probe,omitempty"`
-	Artifact                   *ArtifactTransfer           `json:"artifact,omitempty"`
-	RemoteSubagentPrepared     *RemoteSubagentPrepared     `json:"remote_subagent_prepared,omitempty"`
+	ProtocolVersion int               `json:"protocol_version"`
+	Type            string            `json:"type"`
+	RequestID       string            `json:"request_id,omitempty"`
+	OK              bool              `json:"ok"`
+	Error           string            `json:"error,omitempty"`
+	Handshake       *Handshake        `json:"handshake,omitempty"`
+	ExecProbe       *ExecProbeResult  `json:"exec_probe,omitempty"`
+	Artifact        *ArtifactTransfer `json:"artifact,omitempty"`
+
+	RemoteSubagentPrepared *RemoteSubagentPrepared `json:"remote_subagent_prepared,omitempty"`
+
 	RemoteSubagentStoredResult *RemoteSubagentStoredResult `json:"stored_result,omitempty"`
 }
 

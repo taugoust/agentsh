@@ -18,8 +18,14 @@ func TestResourceValidationRequiresExactFieldsAndDerivedKey(t *testing.T) {
 		{
 			"CID",
 			"cid",
-			`{"session_id":"session-11111111-1111-4111-8111-111111111111","cid":41000,"lease_path":"/state/cid.json","lease_root":"/state/cids","holder_nonce":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","launch_nonce":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`,
-			"session-11111111-1111-4111-8111-111111111111/41000/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			`{"session_id":"session-11111111-1111-4111-8111-111111111111","cid":41000,` +
+				`"lease_path":"/state/cid.json","lease_root":"/state/cids",` +
+				`"holder_nonce":"` +
+				`0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",` +
+				`"launch_nonce":"` +
+				`0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`,
+			"session-11111111-1111-4111-8111-111111111111/41000/" +
+				"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			false,
 		},
 		{
@@ -33,7 +39,10 @@ func TestResourceValidationRequiresExactFieldsAndDerivedKey(t *testing.T) {
 		{
 			"session mismatch",
 			"session",
-			`{"session_id":"session-22222222-2222-4222-8222-222222222222","state_path":"/state/session","provider_kind":"local","unit_name":"agentsh-session.service","supervisor_socket":"/state/session/supervisor.sock"}`,
+			`{"session_id":"session-22222222-2222-4222-8222-222222222222",` +
+				`"state_path":"/state/session","provider_kind":"local",` +
+				`"unit_name":"agentsh-session.service",` +
+				`"supervisor_socket":"/state/session/supervisor.sock"}`,
 			"",
 			true,
 		},
@@ -87,12 +96,32 @@ func TestSessionProviderKindBindsUnitAndSocketSemantics(t *testing.T) {
 		name, providerKind, unitName, socket, expectedSocket string
 		wantErr                                              bool
 	}{
-		{name: "external hashed relay with no unit", providerKind: "external", unitName: "", socket: externalSocket, expectedSocket: externalSocket},
-		{name: "local user unit and local socket", providerKind: "local", unitName: "agentsh-supervisor-session-11111111.service", socket: localSocket, expectedSocket: localSocket},
-		{name: "wrong provider kind", providerKind: "local", unitName: "", socket: externalSocket, expectedSocket: externalSocket, wantErr: true},
-		{name: "external unit alias", providerKind: "external", unitName: "agentsh-supervisor-session-11111111.service", socket: externalSocket, expectedSocket: externalSocket, wantErr: true},
-		{name: "wrong external socket", providerKind: "external", unitName: "", socket: localSocket, expectedSocket: externalSocket, wantErr: true},
-		{name: "local empty unit", providerKind: "local", unitName: "", socket: localSocket, expectedSocket: localSocket, wantErr: true},
+		{
+			name: "external hashed relay with no unit", providerKind: "external", unitName: "",
+			socket: externalSocket, expectedSocket: externalSocket,
+		},
+		{
+			name: "local user unit and local socket", providerKind: "local",
+			unitName: "agentsh-supervisor-session-11111111.service",
+			socket:   localSocket, expectedSocket: localSocket,
+		},
+		{
+			name: "wrong provider kind", providerKind: "local", unitName: "",
+			socket: externalSocket, expectedSocket: externalSocket, wantErr: true,
+		},
+		{
+			name: "external unit alias", providerKind: "external",
+			unitName: "agentsh-supervisor-session-11111111.service",
+			socket:   externalSocket, expectedSocket: externalSocket, wantErr: true,
+		},
+		{
+			name: "wrong external socket", providerKind: "external", unitName: "",
+			socket: localSocket, expectedSocket: externalSocket, wantErr: true,
+		},
+		{
+			name: "local empty unit", providerKind: "local", unitName: "",
+			socket: localSocket, expectedSocket: localSocket, wantErr: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := RequireSessionReservation(
@@ -113,7 +142,9 @@ func TestSessionProviderKindBindsUnitAndSocketSemantics(t *testing.T) {
 	if _, _, err := validateResource(
 		"session",
 		json.RawMessage(
-			`{"session_id":"`+sessionID+`","state_path":"`+statePath+`","provider_kind":"external","unit_name":"agentsh.service","supervisor_socket":"`+externalSocket+`"}`,
+			`{"session_id":"`+sessionID+`","state_path":"`+statePath+`",`+
+				`"provider_kind":"external","unit_name":"agentsh.service",`+
+				`"supervisor_socket":"`+externalSocket+`"}`,
 		),
 		sessionID,
 	); err == nil {
@@ -122,7 +153,9 @@ func TestSessionProviderKindBindsUnitAndSocketSemantics(t *testing.T) {
 	if _, _, err := validateResource(
 		"session",
 		json.RawMessage(
-			`{"session_id":"`+sessionID+`","state_path":"`+statePath+`","provider_kind":"local","unit_name":"","supervisor_socket":"`+localSocket+`"}`,
+			`{"session_id":"`+sessionID+`","state_path":"`+statePath+`",`+
+				`"provider_kind":"local","unit_name":"",`+
+				`"supervisor_socket":"`+localSocket+`"}`,
 		),
 		sessionID,
 	); err == nil {

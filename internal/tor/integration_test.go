@@ -55,7 +55,7 @@ func TestE2E_TorBlocksAllVectors(t *testing.T) {
 		t.Fatalf("relay_ip vector: %+v", d)
 	}
 	if d := e.CheckNetworkCtx(
-		nil,
+		context.Background(),
 		"abc.onion",
 		53,
 	); d.EffectiveDecision != types.DecisionDeny ||

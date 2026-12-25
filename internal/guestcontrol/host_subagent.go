@@ -177,14 +177,15 @@ type hostSubagentItem struct {
 
 type hostSubagentRequest struct {
 	hostSubagentItem
-	RequestID                    string             `json:"request_id,omitempty"`
-	Mode                         string             `json:"mode,omitempty"`
-	Tasks                        []hostSubagentItem `json:"tasks,omitempty"`
-	Chain                        []hostSubagentItem `json:"chain,omitempty"`
-	TimeoutMS                    int64              `json:"timeout_ms,omitempty"`
-	Stream                       bool               `json:"stream,omitempty"`
-	Actor                        map[string]any     `json:"actor,omitempty"`
-	ResultArtifactThresholdBytes int64              `json:"result_artifact_threshold_bytes,omitempty"`
+	RequestID string             `json:"request_id,omitempty"`
+	Mode      string             `json:"mode,omitempty"`
+	Tasks     []hostSubagentItem `json:"tasks,omitempty"`
+	Chain     []hostSubagentItem `json:"chain,omitempty"`
+	TimeoutMS int64              `json:"timeout_ms,omitempty"`
+	Stream    bool               `json:"stream,omitempty"`
+	Actor     map[string]any     `json:"actor,omitempty"`
+
+	ResultArtifactThresholdBytes int64 `json:"result_artifact_threshold_bytes,omitempty"`
 }
 
 type hostSubagentTerminal struct {

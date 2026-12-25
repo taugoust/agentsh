@@ -71,7 +71,8 @@ func (r GitResultRecord) Validate(request HostMonitorRequest) error {
 	if (r.GuestGeneration == 0 && request.ExpectedGuestGeneration != 1) ||
 		(r.GuestGeneration != 0 && r.GuestGeneration != request.ExpectedGuestGeneration) {
 		return fmt.Errorf(
-			"Git Draft result generation is stale or unbound; recover the pending Resume before sealing",
+			"Git Draft result generation is stale or unbound; " +
+				"recover the pending Resume before sealing",
 		)
 	}
 	if r.SchemaVersion != GitResultSchemaVersion ||

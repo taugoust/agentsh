@@ -13,7 +13,10 @@ func (p *unknownRefusalProvider) Recover(context.Context, Manifest) (Instance, e
 }
 
 func TestControllerRecoveryRefusalRetainsValidatedOwnershipWithoutCleanup(t *testing.T) {
-	for _, failure := range []string{"known", "unknown", "session", "provider", "profile", "endpoint", "regression", "incarnation"} {
+	for _, failure := range []string{
+		"known", "unknown", "session", "provider", "profile", "endpoint",
+		"regression", "incarnation",
+	} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			request, provider, instance := readyFixture(t)

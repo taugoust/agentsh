@@ -21,7 +21,9 @@ func failedGenerationDiscardProof(
 	manifest runtimeprovider.Manifest,
 	request HostMonitorRequest,
 ) (*v2RecoveryRecord, error) {
-	if (manifest.State != runtimeprovider.StateFailed && manifest.State != runtimeprovider.StateRecovering && manifest.State != runtimeprovider.StateStopped) ||
+	if (manifest.State != runtimeprovider.StateFailed &&
+		manifest.State != runtimeprovider.StateRecovering &&
+		manifest.State != runtimeprovider.StateStopped) ||
 		manifest.CleanupPending ||
 		!manifest.CleanupIntentKnown ||
 		manifest.Identity.Generation == 0 ||
@@ -159,7 +161,8 @@ func failedGenerationDiscardProof(
 		BootID:        manifest.Identity.BootID,
 	}
 	if !exactHostMonitorStatusTerminal(outerStatus, identity) ||
-		(outerStatus.Guest != nil && outerStatus.Guest.IncarnationID != manifest.Identity.IncarnationID) {
+		(outerStatus.Guest != nil &&
+			outerStatus.Guest.IncarnationID != manifest.Identity.IncarnationID) {
 		return nil, fmt.Errorf("discard lineage is not bound to the exact outer runtime")
 	}
 	if pending {

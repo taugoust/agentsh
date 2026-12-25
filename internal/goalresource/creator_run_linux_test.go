@@ -325,7 +325,9 @@ func TestTryOpenReadOnlyRefusesMutation(t *testing.T) {
 		},
 		{
 			"run existing reservation batch",
-			func() error { return reader.RunReservedBatch([]ResourceKey{{Kind: "helper", Key: key}}, effect) },
+			func() error {
+				return reader.RunReservedBatch([]ResourceKey{{Kind: "helper", Key: key}}, effect)
+			},
 		},
 	}
 	for _, attempt := range attempts {
@@ -409,7 +411,10 @@ func TestCreatorCrashAndReplayLeaveReservationUncompleted(t *testing.T) {
 	_, err = journal.ReserveAndRun(
 		"helper",
 		payload,
-		func() CreatorRunResult { called = true; return CreatorRunResult{ExitStatus: 0, Completed: true} },
+		func() CreatorRunResult {
+			called = true
+			return CreatorRunResult{ExitStatus: 0, Completed: true}
+		},
 	)
 	if !errors.Is(err, ErrReservationReplay) || called {
 		t.Fatalf("replay error=%v creator_called=%t", err, called)

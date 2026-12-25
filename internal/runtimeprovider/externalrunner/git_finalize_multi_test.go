@@ -81,7 +81,9 @@ func TestFinalizeGitDraftNoSelectorAppliesOnlyRemainingRepositories(t *testing.T
 		t.Fatal(err)
 	}
 	previousDelete := deleteGitDraftVolume
-	deleteGitDraftVolume = func(context.Context, WorkspaceVolumeRequest, string) error { return nil }
+	deleteGitDraftVolume = func(context.Context, WorkspaceVolumeRequest, string) error {
+		return nil
+	}
 	defer func() { deleteGitDraftVolume = previousDelete }()
 	if _, err := FinalizeGitDraftRepositoryStorage(
 		context.Background(), request.SessionID, stateDir, "api", "discarded",

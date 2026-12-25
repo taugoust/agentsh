@@ -507,7 +507,11 @@ func prepareDetachedRuntimeRequest(
 		runErr := goalJournal.RunAllocationEffect(
 			"session",
 			sessionID,
-			func() error { var err error; stateDir, err = reserveDetachedSessionState(sessionID); return err },
+			func() error {
+				var err error
+				stateDir, err = reserveDetachedSessionState(sessionID)
+				return err
+			},
 		)
 		if runErr != nil {
 			goalJournal.Close()
@@ -858,7 +862,8 @@ func recoverDetachedSession(
 	if errors.Is(err, errLegacyRuntimeProviderIdentity) {
 		if goalResourceRecord != "" {
 			return detached.RuntimeStatus{}, fmt.Errorf(
-				"legacy runtime session has no authenticated prior Goal resource context; automatic Resume backfill is refused",
+				"legacy runtime session has no authenticated prior Goal resource context; " +
+					"automatic Resume backfill is refused",
 			)
 		}
 		return recoverNativeDetachedSession(ctx, sessionID)
@@ -997,7 +1002,8 @@ func validateGoalRecoveryReference(
 		}
 	}
 	return fmt.Errorf(
-		"Goal Resume resource record is neither the exact current record nor its authenticated successor",
+		"Goal Resume resource record is neither the exact current record " +
+			"nor its authenticated successor",
 	)
 }
 

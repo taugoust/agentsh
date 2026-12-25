@@ -302,7 +302,8 @@ func (c Controller) Recover(
 						status.State == StateFinalizing {
 						return existing, nil
 					}
-				} else if manifest.State != StateRecovering && validateReadyStatus(status, manifest.Identity, manifest.Endpoint) == nil {
+				} else if manifest.State != StateRecovering &&
+					validateReadyStatus(status, manifest.Identity, manifest.Endpoint) == nil {
 					if err := WithLifecycleLock(stateDir, func() error {
 						latest, readErr := ReadManifest(stateDir)
 						if readErr != nil {

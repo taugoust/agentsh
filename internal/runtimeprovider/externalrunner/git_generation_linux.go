@@ -28,7 +28,8 @@ func requireSettledGitGeneration(stateDir string) error {
 			return err
 		}
 		return fmt.Errorf(
-			"Git Draft Resume transaction is pending; retry Resume before sealing, exporting or finalizing",
+			"Git Draft Resume transaction is pending; " +
+				"retry Resume before sealing, exporting or finalizing",
 		)
 	}
 	return nil
@@ -37,7 +38,9 @@ func requireSettledGitGeneration(stateDir string) error {
 func finishGenerationRecovery(layout HostMonitorLayout) error {
 	// Persist all new-generation metadata before retiring the intent. If a
 	// crash resurrects the marker, retry validates and adopts the same guest.
-	for _, dir := range []string{layout.HostDir, layout.ControlDir, layout.LogsDir, layout.RuntimeDir} {
+	for _, dir := range []string{
+		layout.HostDir, layout.ControlDir, layout.LogsDir, layout.RuntimeDir,
+	} {
 		if err := syncDirectory(dir); err != nil {
 			return err
 		}
@@ -60,7 +63,8 @@ func requireGitManifestGeneration(
 ) error {
 	if manifest.Identity.Generation != request.ExpectedGuestGeneration {
 		return fmt.Errorf(
-			"Git Draft runtime manifest has not committed the current guest generation; retry Resume",
+			"Git Draft runtime manifest has not committed the current guest generation; " +
+				"retry Resume",
 		)
 	}
 	return nil

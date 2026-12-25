@@ -65,7 +65,8 @@ func compensateAbortedBootstrap(
 			created,
 			[]error{
 				fmt.Errorf(
-					"helper service start result is uncertain; artifacts retained without stopping an unproven unit",
+					"helper service start result is uncertain; " +
+						"artifacts retained without stopping an unproven unit",
 				),
 			},
 		)
