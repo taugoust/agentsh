@@ -14,7 +14,7 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   agentsh = self.packages.${system}.default;
   bb = pkgs.busybox;
-  curl = pkgs.curl;
+  inherit (pkgs) curl;
   yaml = pkgs.formats.yaml { };
   secret = "TOP-SECRET-agentsh6-lease";
   localSecret = "LOCAL-SECRET-agentsh6-lease";
@@ -203,52 +203,49 @@ in
 pkgs.testers.runNixOSTest {
   name = "agentsh-nix-daemon-leased-vm";
 
-  nodes.denied =
-    { ... }:
-    {
-      system.stateVersion = "25.11";
-      networking.firewall.allowedTCPPorts = [
-        80
-        8080
-      ];
-      systemd.services.allowed-http = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv2
-          printf '%s\n' 'ALLOWED-CONTENT' > /srv2/allowed.txt
-          cd /srv2
-          exec ${pkgs.python3}/bin/python3 -u -m http.server 8080
-        '';
-      };
-      systemd.services.secret-http = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv
-          printf '%s\n' '${secret}' > /srv/secret.txt
-          cd /srv
-          exec ${pkgs.python3}/bin/python3 -u -m http.server 80
-        '';
-      };
+  nodes.denied = _: {
+    system.stateVersion = "25.11";
+    networking.firewall.allowedTCPPorts = [
+      80
+      8080
+    ];
+    systemd.services.allowed-http = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      script = ''
+        mkdir -p /srv2
+        printf '%s\n' 'ALLOWED-CONTENT' > /srv2/allowed.txt
+        cd /srv2
+        exec ${pkgs.python3}/bin/python3 -u -m http.server 8080
+      '';
     };
+    systemd.services.secret-http = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      script = ''
+        mkdir -p /srv
+        printf '%s\n' '${secret}' > /srv/secret.txt
+        cd /srv
+        exec ${pkgs.python3}/bin/python3 -u -m http.server 80
+      '';
+    };
+  };
 
-  nodes.agent =
-    { ... }:
-    {
-      system.stateVersion = "25.11";
-      virtualisation = {
-        memorySize = 4096;
-        cores = 4;
-        writableStore = true;
-        additionalPaths = [
-          bb
-          curl
-          curl.bin
-        ];
-      };
-      nix.package = nix;
-      nix.settings = {
+  nodes.agent = _: {
+    system.stateVersion = "25.11";
+    virtualisation = {
+      memorySize = 4096;
+      cores = 4;
+      writableStore = true;
+      additionalPaths = [
+        bb
+        curl
+        curl.bin
+      ];
+    };
+    nix = {
+      package = nix;
+      settings = {
         substituters = pkgs.lib.mkForce [ ];
         sandbox = true;
         experimental-features = [ "nix-command" ];
@@ -260,39 +257,40 @@ pkgs.testers.runNixOSTest {
           "@wheel"
         ];
       };
-      nix.extraOptions = ''
+      extraOptions = ''
         extra-trusted-users = alice
       '';
-      # A host sshd alice can log in to, so ssh:// and ssh-ng:// stores are a
-      # real way to reach the host daemon unless network policy stops them.
-      services.openssh.enable = true;
-      # The user starts the lease through sudo, as pi-supervised does.
-      security.sudo.wheelNeedsPassword = false;
-      users.users.alice = {
-        isNormalUser = true;
-        uid = 1000;
-        extraGroups = [ "wheel" ];
-      };
-      environment.systemPackages = [
-        agentsh
-        pkgs.jq
-        pkgs.bpftools
-        pkgs.python3
-        curl
-        bb
-      ];
-      environment.etc = nixExprs;
-      systemd.services.local-secret-http = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv-local
-          printf '%s\n' '${localSecret}' > /srv-local/local.txt
-          cd /srv-local
-          exec ${pkgs.python3}/bin/python3 -u -m http.server --bind 127.0.0.1 8099
-        '';
-      };
     };
+    # A host sshd alice can log in to, so ssh:// and ssh-ng:// stores are a
+    # real way to reach the host daemon unless network policy stops them.
+    services.openssh.enable = true;
+    # The user starts the lease through sudo, as pi-supervised does.
+    security.sudo.wheelNeedsPassword = false;
+    users.users.alice = {
+      isNormalUser = true;
+      uid = 1000;
+      extraGroups = [ "wheel" ];
+    };
+    environment.systemPackages = [
+      agentsh
+      pkgs.jq
+      pkgs.bpftools
+      pkgs.python3
+      curl
+      bb
+    ];
+    environment.etc = nixExprs;
+    systemd.services.local-secret-http = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      script = ''
+        mkdir -p /srv-local
+        printf '%s\n' '${localSecret}' > /srv-local/local.txt
+        cd /srv-local
+        exec ${pkgs.python3}/bin/python3 -u -m http.server --bind 127.0.0.1 8099
+      '';
+    };
+  };
 
   testScript = ''
     import base64, hashlib, json, re, shlex

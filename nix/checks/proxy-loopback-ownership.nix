@@ -253,35 +253,39 @@ pkgs.testers.runNixOSTest {
         };
       };
     };
-    systemd.services.agentsh.path = [
-      pkgs.bash
-      pkgs.coreutils
-    ];
+    systemd = {
+      services = {
+        agentsh.path = [
+          pkgs.bash
+          pkgs.coreutils
+        ];
 
-    # Services on the host that no session owns.
-    systemd.services.host-service-opted-in = hostService 19090;
-    systemd.services.host-service-private = hostService 19091;
+        # Services on the host that no session owns.
+        host-service-opted-in = hostService 19090;
+        host-service-private = hostService 19091;
 
-    systemd.tmpfiles.rules = [
-      "d ${transparentState} 0700 root root -"
-      "d ${transparentState}/work 0755 root root -"
-    ];
-    systemd.services.loopback-transparent = {
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
-      # exec_bash looks up bash on the supervisor's PATH, and the session
-      # namespace is set up with ip and iptables.
-      path = [
-        pkgs.bash
-        pkgs.coreutils
-        pkgs.iproute2
-        pkgs.iptables
-      ];
-      serviceConfig = {
-        ExecStart = "${agentsh}/bin/agentsh server --config ${transparentConfig}";
-        StandardOutput = "append:${transparentState}/server.log";
-        StandardError = "append:${transparentState}/server.log";
+        loopback-transparent = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" ];
+          # exec_bash looks up bash on the supervisor's PATH, and the session
+          # namespace is set up with ip and iptables.
+          path = [
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.iproute2
+            pkgs.iptables
+          ];
+          serviceConfig = {
+            ExecStart = "${agentsh}/bin/agentsh server --config ${transparentConfig}";
+            StandardOutput = "append:${transparentState}/server.log";
+            StandardError = "append:${transparentState}/server.log";
+          };
+        };
       };
+      tmpfiles.rules = [
+        "d ${transparentState} 0700 root root -"
+        "d ${transparentState}/work 0755 root root -"
+      ];
     };
   };
 
