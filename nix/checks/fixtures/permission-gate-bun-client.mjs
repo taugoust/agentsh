@@ -88,7 +88,10 @@ connection.on("data", (chunk) => {
       }
       stage = 2;
       clearTimeout(timeout);
-      connection.end();
+      // The broker fails closed if a live child drops its authority socket.
+      // Finish on the observed allow and let process exit close the socket.
+      console.log("permission-gate-bun-live-ok");
+      process.exit(0);
       continue;
     }
     fail(`unexpected extra response: ${frame}`);
@@ -96,9 +99,4 @@ connection.on("data", (chunk) => {
 });
 
 connection.on("error", (error) => fail(`socket error: ${error}`));
-connection.on("close", () => {
-  if (stage !== 2) {
-    fail("socket closed before authorization completed");
-  }
-  console.log("permission-gate-bun-live-ok");
-});
+connection.on("close", () => fail("socket closed before client exit"));
