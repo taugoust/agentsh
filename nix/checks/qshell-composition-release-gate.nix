@@ -15,6 +15,21 @@ let
   releaseRuntimeRoot = "/run/agentsh/nethelper/${releaseUID}/${releaseLease}";
   scratchRoot = "${releaseRuntimeRoot}/composition";
   qshellArgvFixture = "${agentshSource}/internal/composition/testdata/qshell-bwrap-0.11.2-argv.json";
+  # The adapter admits only this reviewed immutable executable identity. Using
+  # the consumer's newer Bubblewrap would run it without composition inside
+  # the strict jail, where its real uid_map writes are correctly denied.
+  bubblewrap = pkgs.bubblewrap.overrideAttrs (old: rec {
+    version = "0.11.2";
+    src = pkgs.fetchFromGitHub {
+      owner = "containers";
+      repo = "bubblewrap";
+      tag = "v${version}";
+      hash = "sha256-MUjJMhJ8Q9sYQyGqA7zfMutYjMSZNmEHXs2H3WN4mbE=";
+    };
+    meta = old.meta // {
+      changelog = "https://github.com/containers/bubblewrap/releases/tag/v${version}";
+    };
+  });
 
   sourceFixture = pkgs.runCommand "agentsh-release-gate-read-only-source" { } ''
     mkdir -p "$out/descendant"
@@ -198,7 +213,7 @@ let
       source_directory = "${sourceFixture}"
       source_file = "${sourceFixture}/marker"
 
-      argv[0] = "${pkgs.bubblewrap}/bin/bwrap"
+      argv[0] = "${bubblewrap}/bin/bwrap"
       index = 1
       while index < len(argv):
           option = argv[index]
@@ -246,7 +261,7 @@ let
 
   recursiveDriver = pkgs.writeShellApplication {
     name = "agentsh-release-gate-recursive-driver";
-    runtimeInputs = [ pkgs.bubblewrap ];
+    runtimeInputs = [ bubblewrap ];
     text = ''
       set -euo pipefail
       exec bwrap \
@@ -337,7 +352,7 @@ let
           "${payloadHelper}/bin/agentsh-release-gate-payload"
           "${recursiveDriver}/bin/agentsh-release-gate-recursive-driver"
           "${recursivePayload}/bin/agentsh-release-gate-recursive-payload"
-          "${pkgs.bubblewrap}/bin/bwrap"
+          "${bubblewrap}/bin/bwrap"
           "${agentshPackage}/bin/agentsh-bwrap-adapter"
           "${agentshPackage}/bin/agentsh-composition-mount-helper"
           "${agentshPackage}/bin/agentsh-composition-ns-launcher"
@@ -674,12 +689,11 @@ let
       --runtime 192h --soft-lease 49h
   '';
 in
-assert lib.versionAtLeast pkgs.bubblewrap.version "0.11.2";
+assert bubblewrap.version == "0.11.2";
 pkgs.testers.runNixOSTest {
   name = "agentsh-qshell-composition-release-gate";
 
   nodes.machine = {
-    security.unprivilegedUsernsClone = true;
     boot.kernel.sysctl."user.max_user_namespaces" = 1024;
     fileSystems."/sys/fs/bpf" = {
       device = "bpffs";
@@ -791,6 +805,13 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl is-active agentsh-supervisor-release-gate.service || { cat /var/lib/agentsh-release/server.log >&2; exit 1; }")
     machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18080/health", timeout=30)
     machine.succeed("test -x ${agentshPackage}/bin/.agentsh-unixwrap-wrapped")
+
+    with subtest("QShell uses the reviewed Bubblewrap dialect even with newer consumer Nixpkgs"):
+        assert machine.succeed("${bubblewrap}/bin/bwrap --version").strip() == "bubblewrap 0.11.2"
+
+    with subtest("unprivileged user namespaces remain enabled"):
+        assert machine.succeed("sysctl -n user.max_user_namespaces").strip() == "1024"
+        machine.succeed("runuser -u agentsh-release-user -- unshare --user --map-root-user true")
 
     with subtest("main supervisor uses the privileged lease-scoped composition runtime"):
         machine.succeed(
@@ -1023,7 +1044,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(
             "jq -s -e '"
             "[.[] | select(.type == \"composition_plan\")] as $plans | "
-            "[.[] | select(.type == \"execve\" and .filename == \"${pkgs.bubblewrap}/bin/bwrap\")] as $bwrap | "
+            "[.[] | select(.type == \"execve\" and .filename == \"${bubblewrap}/bin/bwrap\")] as $bwrap | "
             "[$plans[] | select((.fields.normalized_plan.operation_count == 58 or .fields.normalized_plan.operation_count == 59) and "
             ".fields.normalized_plan.cwd == \"${qshellRoot}\" and "
             "([.fields.normalized_plan.operations[] | select(.type == \"bind\" and .source == \"/scratch\" and .target == \"/scratch\" and .recursive == true)] | length) == 1 and "
