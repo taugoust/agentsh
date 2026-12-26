@@ -257,7 +257,9 @@ func TestOperationDeadlinesIncludeDialAndReleaseSupervisorStream(t *testing.T) {
 		},
 	}
 	for _, operation := range operations {
-		for _, mode := range []string{"budget", "earlier-deadline", "cancel-during-dial", "connection-and-error"} {
+		for _, mode := range []string{
+			"budget", "earlier-deadline", "cancel-during-dial", "connection-and-error",
+		} {
 			t.Run(operation.name+"/"+mode, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
@@ -288,7 +290,8 @@ func TestOperationDeadlinesIncludeDialAndReleaseSupervisorStream(t *testing.T) {
 								parentDeadline,
 							)
 						}
-					} else if deadline.Before(start.Add(operation.budget)) || deadline.After(time.Now().Add(operation.budget)) {
+					} else if deadline.Before(start.Add(operation.budget)) ||
+						deadline.After(time.Now().Add(operation.budget)) {
 						t.Errorf(
 							"dial deadline does not preserve %v budget: %v",
 							operation.budget,

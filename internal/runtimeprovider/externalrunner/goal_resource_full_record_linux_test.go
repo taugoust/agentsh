@@ -168,7 +168,9 @@ func TestGoalResourceActualControlPlaneSnapshotMetadataCompatibility(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, meta := range map[string]detached.Metadata{"snapshot": snapshot.Metadata, "retained": retained} {
+	for name, meta := range map[string]detached.Metadata{
+		"snapshot": snapshot.Metadata, "retained": retained,
+	} {
 		if actualState != stateDir || meta.SessionID != request.SessionID ||
 			meta.SystemdUnit != "" ||
 			meta.SupervisorSock != layout.RelayPath ||
@@ -274,7 +276,8 @@ func TestFullAuthenticatedRetiredGoalRecordWithRetainedMetadata(t *testing.T) {
 			)
 			if validationErr != nil || validatedKey != entry.Key {
 				t.Fatalf(
-					"invalid prior entry before %s completion: seq=%d kind=%s key=%q validated=%q err=%v",
+					"invalid prior entry before %s completion: "+
+						"seq=%d kind=%s key=%q validated=%q err=%v",
 					kind,
 					entry.Sequence,
 					entry.Kind,
@@ -644,7 +647,8 @@ func TestFullAuthenticatedRetiredGoalRecordWithRetainedMetadata(t *testing.T) {
 			if probeMustFail {
 				if probeErr == nil || probe.Kind != "" || len(probe.Checks) != 0 {
 					t.Fatalf(
-						"%s emitted an absence certificate for present/unknown resources: probe=%+v err=%v",
+						"%s emitted an absence certificate for present/unknown resources: "+
+							"probe=%+v err=%v",
 						phase,
 						probe,
 						probeErr,

@@ -59,8 +59,9 @@ func TestGitDraftInputReportUsesExactVersionTwoFields(t *testing.T) {
 				Repository:     "/workspace/api",
 				Branch:         "develop",
 				BaselineCommit: "1111111111111111111111111111111111111111",
-				BundleSHA256:   "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-				BundleSize:     10,
+				BundleSHA256: "sha256:" +
+					"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				BundleSize: 10,
 			},
 		},
 	}

@@ -31,7 +31,9 @@ func bootstrapOwnershipPaths(t *testing.T) nethelper.EphemeralLeasePaths {
 
 func TestAbortedBootstrapExistingLeaseRefusalHasNoEffect(t *testing.T) {
 	paths := bootstrapOwnershipPaths(t)
-	for _, path := range []string{paths.RuntimeDir, paths.CompositionScratchRoot, paths.PinLeaseDir, paths.PinRoot} {
+	for _, path := range []string{
+		paths.RuntimeDir, paths.CompositionScratchRoot, paths.PinLeaseDir, paths.PinRoot,
+	} {
 		if err := os.Mkdir(path, 0o700); err != nil {
 			t.Fatal(err)
 		}

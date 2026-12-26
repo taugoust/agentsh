@@ -12,7 +12,7 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   agentsh = self.packages.${system}.default;
   bb = pkgs.busybox;
-  curl = pkgs.curl;
+  inherit (pkgs) curl;
   secret = "TOP-SECRET-agentsh6";
   localSecret = "LOCAL-SECRET-agentsh6";
 
@@ -153,35 +153,33 @@ in
 pkgs.testers.runNixOSTest {
   name = "agentsh-nix-daemon-vm";
 
-  nodes.denied =
-    { ... }:
-    {
-      system.stateVersion = "25.11";
-      networking.firewall.allowedTCPPorts = [
-        80
-        8080
-      ];
-      systemd.services.allowed-http = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv2
-          printf '%s\n' 'ALLOWED-CONTENT' > /srv2/allowed.txt
-          cd /srv2
-          exec ${pkgs.python3}/bin/python3 -u -m http.server 8080
-        '';
-      };
-      systemd.services.secret-http = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv
-          printf '%s\n' '${secret}' > /srv/secret.txt
-          cd /srv
-          exec ${pkgs.python3}/bin/python3 -u -m http.server 80
-        '';
-      };
+  nodes.denied = _: {
+    system.stateVersion = "25.11";
+    networking.firewall.allowedTCPPorts = [
+      80
+      8080
+    ];
+    systemd.services.allowed-http = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      script = ''
+        mkdir -p /srv2
+        printf '%s\n' 'ALLOWED-CONTENT' > /srv2/allowed.txt
+        cd /srv2
+        exec ${pkgs.python3}/bin/python3 -u -m http.server 8080
+      '';
     };
+    systemd.services.secret-http = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      script = ''
+        mkdir -p /srv
+        printf '%s\n' '${secret}' > /srv/secret.txt
+        cd /srv
+        exec ${pkgs.python3}/bin/python3 -u -m http.server 80
+      '';
+    };
+  };
 
   nodes.agent =
     { ... }:
@@ -198,23 +196,25 @@ pkgs.testers.runNixOSTest {
           curl.bin
         ];
       };
-      nix.package = nix;
-      nix.settings = {
-        substituters = pkgs.lib.mkForce [ ];
-        sandbox = true;
-        experimental-features = [ "nix-command" ];
-        # alice is trusted by the host daemon in every way the deployed hosts
-        # use: by name, through @wheel, and through extra-trusted-users. The
-        # session daemon must still treat her as untrusted.
-        trusted-users = pkgs.lib.mkForce [
-          "root"
-          "alice"
-          "@wheel"
-        ];
+      nix = {
+        package = nix;
+        settings = {
+          substituters = pkgs.lib.mkForce [ ];
+          sandbox = true;
+          experimental-features = [ "nix-command" ];
+          # alice is trusted by the host daemon in every way the deployed hosts
+          # use: by name, through @wheel, and through extra-trusted-users. The
+          # session daemon must still treat her as untrusted.
+          trusted-users = pkgs.lib.mkForce [
+            "root"
+            "alice"
+            "@wheel"
+          ];
+        };
+        extraOptions = ''
+          extra-trusted-users = alice
+        '';
       };
-      nix.extraOptions = ''
-        extra-trusted-users = alice
-      '';
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
@@ -247,41 +247,49 @@ pkgs.testers.runNixOSTest {
 
       # A loopback-only service. The daemon unit's own IP firewall allows
       # loopback, so only the AgentSH proxy-only gate blocks it.
-      systemd.services.local-secret-http6 = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv-local6
-          printf '%s\n' '${localSecret}' > /srv-local6/local.txt
-          cd /srv-local6
-          exec ${pkgs.python3}/bin/python3 -u -m http.server --bind ::1 8098
-        '';
-      };
-      # Logs every UDP datagram sent to the loopback DNS port.
-      systemd.services.udp-sink = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          exec ${pkgs.python3}/bin/python3 -u -c '
-          import socket
-          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          s.bind(("127.0.0.1", 53))
-          while True:
-              data, _ = s.recvfrom(4096)
-              with open("/var/lib/udp-sink.log", "a") as f:
-                  f.write(repr(data) + "\n")
-          '
-        '';
-      };
-      systemd.services.local-secret-http = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network.target" ];
-        script = ''
-          mkdir -p /srv-local
-          printf '%s\n' '${localSecret}' > /srv-local/local.txt
-          cd /srv-local
-          exec ${pkgs.python3}/bin/python3 -u -m http.server --bind 127.0.0.1 8099
-        '';
+      systemd.services = {
+        local-secret-http6 = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" ];
+          script = ''
+            mkdir -p /srv-local6
+            printf '%s\n' '${localSecret}' > /srv-local6/local.txt
+            cd /srv-local6
+            exec ${pkgs.python3}/bin/python3 -u -m http.server --bind ::1 8098
+          '';
+        };
+        # Logs every UDP datagram sent to the loopback DNS port.
+        udp-sink = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" ];
+          script = ''
+            exec ${pkgs.python3}/bin/python3 -u -c '
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("127.0.0.1", 53))
+            while True:
+                data, _ = s.recvfrom(4096)
+                with open("/var/lib/udp-sink.log", "a") as f:
+                    f.write(repr(data) + "\n")
+            '
+          '';
+        };
+        local-secret-http = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" ];
+          script = ''
+            mkdir -p /srv-local
+            printf '%s\n' '${localSecret}' > /srv-local/local.txt
+            cd /srv-local
+            exec ${pkgs.python3}/bin/python3 -u -m http.server --bind 127.0.0.1 8099
+          '';
+        };
+        agentsh.path = [
+          nix
+          pkgs.bash
+          pkgs.coreutils
+          curl
+        ];
       };
 
       services.agentsh = {
@@ -319,12 +327,6 @@ pkgs.testers.runNixOSTest {
           nixDaemon.enable = true;
         };
       };
-      systemd.services.agentsh.path = [
-        nix
-        pkgs.bash
-        pkgs.coreutils
-        curl
-      ];
     };
 
   testScript = ''

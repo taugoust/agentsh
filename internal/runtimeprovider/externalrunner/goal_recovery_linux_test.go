@@ -297,7 +297,9 @@ func TestGoalRecoveryControllerProviderMonitorResumesPendingLaunchRelay(t *testi
 			return err
 		}
 		deps := hostMonitorDeps{
-			newControl: func(guestcontrol.Manifest) (hostMonitorControl, error) { return control, nil },
+			newControl: func(guestcontrol.Manifest) (hostMonitorControl, error) {
+				return control, nil
+			},
 			newRelay: func(path string, _ hostMonitorControl) (hostMonitorRelay, error) {
 				if inherited.HasCompletion("vm_launch", next.SessionID+"/"+next.LaunchNonce) {
 					return nil, errors.New("relay creation escaped pending launch transaction")
@@ -348,15 +350,21 @@ func TestGoalRecoveryControllerProviderMonitorResumesPendingLaunchRelay(t *testi
 				}
 				return relay, nil
 			},
-			createVolume: func(_ context.Context, got WorkspaceVolumeRequest, id string) (*WorkspaceVolume, error) {
+			createVolume: func(
+				_ context.Context, got WorkspaceVolumeRequest, id string,
+			) (*WorkspaceVolume, error) {
 				return testOpenedHostMonitorVolume(t, got, id, nil), nil
 			},
-			startRunner: func(Profile, HostMonitorLayout, uint32, *WorkspaceVolume, io.Writer) (hostRunner, error) {
+			startRunner: func(
+				Profile, HostMonitorLayout, uint32, *WorkspaceVolume, io.Writer,
+			) (hostRunner, error) {
 				return runner, nil
 			},
 			validateRunner: func(Profile) error { return nil },
-			lock:           func(ctx context.Context, path string) (io.Closer, error) { return acquireHostMonitorLock(ctx, path) },
-			now:            func() time.Time { return time.Now().UTC() },
+			lock: func(ctx context.Context, path string) (io.Closer, error) {
+				return acquireHostMonitorLock(ctx, path)
+			},
+			now: func() time.Time { return time.Now().UTC() },
 		}
 		started = true
 		go func() {
@@ -479,7 +487,8 @@ func TestGoalRecoveryReplacementCIDWALInitialAndRollForward(t *testing.T) {
 		_, retryErr := recoverGoalFixture(t, stateDir, provider, journal)
 		if retryErr == nil || !strings.Contains(retryErr.Error(), "missing-monitor") {
 			t.Fatalf(
-				"same-record retry after provider failure did not preserve the pending generation: %v",
+				"same-record retry after provider failure did not preserve "+
+					"the pending generation: %v",
 				retryErr,
 			)
 		}
@@ -556,9 +565,12 @@ func assertRecoveryCIDWAL(t *testing.T, journal *goalresource.Journal, request H
 				t.Fatal(err)
 			}
 			launchFound = entry.Sequence > cidSequence && cidSequence != 0 &&
-				launch.CID == request.CIDLease.CID && launch.HolderNonce == request.CIDLease.LeaseID &&
-				launch.LaunchNonce == request.LaunchNonce && launch.Generation == request.ExpectedGuestGeneration &&
-				launch.RecordHeaderDigest == journal.Reference().HeaderDigest && !journal.HasCompletion("vm_launch", entry.Key)
+				launch.CID == request.CIDLease.CID &&
+				launch.HolderNonce == request.CIDLease.LeaseID &&
+				launch.LaunchNonce == request.LaunchNonce &&
+				launch.Generation == request.ExpectedGuestGeneration &&
+				launch.RecordHeaderDigest == journal.Reference().HeaderDigest &&
+				!journal.HasCompletion("vm_launch", entry.Key)
 		}
 	}
 	if !found || !launchFound {

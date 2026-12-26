@@ -68,7 +68,9 @@ func TestRemoteChildGuestBrokerRequiresLivePeerPin(t *testing.T) {
 	}{
 		{"missing", unixHTTPPeer{PID: os.Getpid(), Supported: true}, http.StatusForbidden},
 		{"dead", unixHTTPPeer{PID: os.Getpid(), Supported: true,
-			pin: remoteCapabilityTestPin{err: errors.New("guest proxy exited")}}, http.StatusForbidden},
+			pin: remoteCapabilityTestPin{err: errors.New("guest proxy exited")}},
+			http.StatusForbidden,
+		},
 		{"alive", unixHTTPPeer{PID: os.Getpid(), Supported: true,
 			pin: remoteCapabilityTestPin{}}, http.StatusOK},
 	} {

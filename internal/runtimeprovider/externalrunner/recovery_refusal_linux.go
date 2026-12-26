@@ -18,7 +18,8 @@ func (p *Provider) retainedRecoveryOwner(
 	owner, err := p.readRetainedRecoveryOwner(manifest, profile, digest)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"current recovery ownership cannot be authenticated; preserve runtime evidence and retry recovery or exact Stop after repairing authoritative bindings: %w",
+			"current recovery ownership cannot be authenticated; preserve runtime evidence "+
+				"and retry recovery or exact Stop after repairing authoritative bindings: %w",
 			err,
 		)
 	}

@@ -1334,7 +1334,8 @@ func validateGoalSessionLaunchIdentity(
 	if providerKind == "local" &&
 		(reservedUnit == "" || systemdUnit == "" || reservedUnit != systemdUnit) {
 		return fmt.Errorf(
-			"local Goal session reservation differs from the exact selected user-systemd launch unit",
+			"local Goal session reservation differs from " +
+				"the exact selected user-systemd launch unit",
 		)
 	}
 	if providerKind == "external" && reservedUnit != "" {
@@ -1555,7 +1556,10 @@ func newSessionRecoverCmdWithRecovery(
 	}
 	cmd.Flags().BoolVar(&outputJSON, "json", false, "Output lifecycle status as JSON")
 	cmd.Flags().
-		StringVar(&goalResourceRecord, "goal-resource-record", "", "Authenticated pi-auto Goal Resume resource record")
+		StringVar(
+			&goalResourceRecord, "goal-resource-record", "",
+			"Authenticated pi-auto Goal Resume resource record",
+		)
 	return cmd
 }
 

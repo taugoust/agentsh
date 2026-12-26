@@ -950,9 +950,9 @@ func TestHandleHTTPDNSPolicyDenialIsCanonicalPolicyOutcome(t *testing.T) {
 		dials++
 		return nil, errors.New("DNS policy-denied dial must not run")
 	}
-	response, body := runPlainHTTPProxyRequest(t, proxy, "dns-policy.example:80")
-	if response.StatusCode != http.StatusForbidden || !strings.Contains(body, reason) {
-		t.Fatalf("DNS policy response status=%d body=%q", response.StatusCode, body)
+	status, body := runPlainHTTPProxyRequest(t, proxy, "dns-policy.example:80")
+	if status != http.StatusForbidden || !strings.Contains(body, reason) {
+		t.Fatalf("DNS policy response status=%d body=%q", status, body)
 	}
 	if lookups != 0 || dials != 0 {
 		t.Fatalf("DNS policy denial performed lookups=%d dials=%d", lookups, dials)
@@ -986,9 +986,9 @@ func TestHandleHTTPOperationalResolverAndDialFailuresAreFailures(t *testing.T) {
 				dials++
 				return nil, errors.New("temporary dial failure")
 			}
-			response, _ := runPlainHTTPProxyRequest(t, proxy, tc.host)
-			if response.StatusCode != http.StatusBadGateway {
-				t.Fatalf("failure response status = %d, want 502", response.StatusCode)
+			status, _ := runPlainHTTPProxyRequest(t, proxy, tc.host)
+			if status != http.StatusBadGateway {
+				t.Fatalf("failure response status = %d, want 502", status)
 			}
 			if tc.lookup && (lookups != 1 || dials != 0) {
 				t.Fatalf("resolver path lookups=%d dials=%d", lookups, dials)
@@ -1009,7 +1009,7 @@ func runPlainHTTPProxyRequest(
 	t *testing.T,
 	proxy *Proxy,
 	authority string,
-) (*http.Response, string) {
+) (int, string) {
 	t.Helper()
 	client, server := net.Pipe()
 	done := make(chan struct{})
@@ -1025,6 +1025,7 @@ func runPlainHTTPProxyRequest(
 		_ = client.Close()
 		t.Fatal(err)
 	}
+	defer response.Body.Close()
 	var body string
 	if response.StatusCode == http.StatusForbidden {
 		data, readErr := io.ReadAll(response.Body)
@@ -1032,11 +1033,10 @@ func runPlainHTTPProxyRequest(
 			t.Fatal(readErr)
 		}
 		body = string(data)
-		_ = response.Body.Close()
 	}
 	_ = client.Close()
 	<-done
-	return response, body
+	return response.StatusCode, body
 }
 
 func uniqueEgressOutcomeEvents(events []types.Event) []types.Event {
@@ -1605,7 +1605,9 @@ func TestProxyTorDenyPrecedesApprovalDNSAndDial(t *testing.T) {
 			_ = client.SetDeadline(time.Now().Add(2 * time.Second))
 			done := make(chan error, 1)
 			go func() {
-				done <- p.handleHTTP(server, httptest.NewRequest("GET", "http://blocked.onion/", nil))
+				done <- p.handleHTTP(
+					server, httptest.NewRequest("GET", "http://blocked.onion/", nil),
+				)
 			}()
 			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 			if err != nil {

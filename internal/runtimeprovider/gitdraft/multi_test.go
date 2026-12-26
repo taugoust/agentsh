@@ -9,7 +9,8 @@ func TestDecodeInputEnvelopeRejectsDuplicateKeysAndInvalidMapping(t *testing.T) 
 	valid := `{"schema_version":2,"repositories":[{"name":"api",` +
 		`"repository":"/repos/api","branch":"develop",` +
 		`"baseline_commit":"1111111111111111111111111111111111111111",` +
-		`"bundle_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+		`"bundle_sha256":"sha256:` +
+		`aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
 		`"bundle_size":12}]}`
 	tests := []struct {
 		name string

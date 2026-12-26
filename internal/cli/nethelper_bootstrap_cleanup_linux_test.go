@@ -27,7 +27,10 @@ func bootstrapCleanupFixture(
 	if err := created.created(paths.RuntimeDir); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{filepath.Join(paths.RuntimeDir, "ordinary"), paths.RootCredential, paths.CredentialFile, paths.SocketPath, paths.ResultFile} {
+	for _, path := range []string{
+		filepath.Join(paths.RuntimeDir, "ordinary"),
+		paths.RootCredential, paths.CredentialFile, paths.SocketPath, paths.ResultFile,
+	} {
 		if err := os.WriteFile(path, []byte("non-secret test artifact"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -39,7 +42,9 @@ func bootstrapCleanupFixture(
 }
 
 func TestAbortedBootstrapStopFailurePreservesArtifacts(t *testing.T) {
-	for _, mode := range []string{"resolve", "stop", "active", "wrong-unit", "query", "uncertain-start"} {
+	for _, mode := range []string{
+		"resolve", "stop", "active", "wrong-unit", "query", "uncertain-start",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			paths, created := bootstrapCleanupFixture(t)
 			before := make(map[string]os.FileInfo)
@@ -92,7 +97,11 @@ func TestAbortedBootstrapStopFailurePreservesArtifacts(t *testing.T) {
 				true,
 				created,
 				stop,
-				func(p nethelper.EphemeralLeasePaths, uid uint32, ownership *bootstrapLeaseOwnership) error {
+				func(
+					p nethelper.EphemeralLeasePaths,
+					uid uint32,
+					ownership *bootstrapLeaseOwnership,
+				) error {
 					cleanupCalls++
 					return cleanupAbortedEphemeralLease(p, uid, ownership)
 				},

@@ -35,7 +35,10 @@ func newRuntimeMonitorCmd() *cobra.Command {
 	cmd.Flags().
 		IntVar(&startupGateFD, "startup-gate-fd", -1, "Internal host-process reservation barrier")
 	cmd.Flags().
-		IntVar(&goalResourceLockFD, "goal-resource-lock-fd", -1, "Internal inherited Goal resource owner lock")
+		IntVar(
+			&goalResourceLockFD, "goal-resource-lock-fd", -1,
+			"Internal inherited Goal resource owner lock",
+		)
 	_ = cmd.MarkFlagRequired("state-dir")
 	return cmd
 }

@@ -62,7 +62,11 @@ func TestResolveRemoteSubagentCwdRequiresCanonicalGuestDirectory(t *testing.T) {
 		{name: "outside path", cwd: "/etc", fail: true},
 		{name: "symlink escape", cwd: "/workspace/repo/.worktrees/feature/pkg/escape", fail: true},
 		{name: "missing", cwd: "/workspace/missing", fail: true},
-		{name: "not directory", cwd: "/workspace/repo/.worktrees/feature/pkg/not-directory", fail: true},
+		{
+			name: "not directory",
+			cwd:  "/workspace/repo/.worktrees/feature/pkg/not-directory",
+			fail: true,
+		},
 		{
 			name: "unclean directory",
 			cwd:  "/workspace/repo/.worktrees/feature/pkg/actual/../pkg",

@@ -128,7 +128,8 @@ func probeGoalResourcesWithUnitQuery(
 ) (GoalResourceProbe, error) {
 	if record.OwnerBootID != checkedBoot {
 		return GoalResourceProbe{}, fmt.Errorf(
-			"Goal resource record belongs to host boot %s, current host boot is %s; automatic proof is unavailable on another boot/host",
+			"Goal resource record belongs to host boot %s, current host boot is %s; "+
+				"automatic proof is unavailable on another boot/host",
 			record.OwnerBootID,
 			checkedBoot,
 		)
@@ -235,20 +236,24 @@ func reportGoalResourcesWithUnitQuery(
 	refs, refsErr := goalresource.AuthorizedReferences(record)
 	entries := make([]GoalResourceReportEntry, 0, len(record.Resources))
 	for _, entry := range record.Resources {
-		status, detail, evidence := "unknown", "original host boot identity is unavailable", map[string]any{
-			"checked_boot_id": checkedBoot,
-			"owner_boot_id":   record.OwnerBootID,
-		}
+		status, detail, evidence := "unknown", "original host boot identity is unavailable",
+			map[string]any{
+				"checked_boot_id": checkedBoot,
+				"owner_boot_id":   record.OwnerBootID,
+			}
 		if entry.Kind == "created" {
 			if linkEvidence, err := creatorCompletionEvidence(record, entry); err == nil {
-				status, detail, evidence = "recorded", "authenticated creator completion metadata; not a physical absence claim", linkEvidence
+				status, detail, evidence = "recorded",
+					"authenticated creator completion metadata; not a physical absence claim",
+					linkEvidence
 			}
 		}
 		if entry.Kind != "created" && checkedBoot == record.OwnerBootID {
 			if refsErr != nil {
-				status, detail, evidence = "unknown", "authenticated prior record lineage is unreadable", map[string]any{
-					"error": refsErr.Error(),
-				}
+				status, detail, evidence = "unknown",
+					"authenticated prior record lineage is unreadable", map[string]any{
+						"error": refsErr.Error(),
+					}
 			} else {
 				status, detail, evidence = diagnoseGoalResource(
 					ctx,
@@ -265,10 +270,12 @@ func reportGoalResourcesWithUnitQuery(
 					entry.Kind,
 					entry.Key,
 				); !ok {
-					status, detail, evidence = "unknown", "allocator reservation has no completed creator transaction", map[string]any{
-						"creator_completion":   "missing",
-						"physical_observation": evidence,
-					}
+					status, detail, evidence = "unknown",
+						"allocator reservation has no completed creator transaction",
+						map[string]any{
+							"creator_completion":   "missing",
+							"physical_observation": evidence,
+						}
 				} else {
 					var creator struct {
 						ExitStatus int `json:"exit_status"`
@@ -350,12 +357,13 @@ func diagnoseGoalResource(
 	switch entry.Kind {
 	case "helper":
 		if resource.TargetUID != record.OwnerUID || resource.TargetGID != uint32(os.Getgid()) {
-			return "unknown", "helper target UID/GID no longer matches authenticated current owner", map[string]any{
-				"target_uid":  resource.TargetUID,
-				"target_gid":  resource.TargetGID,
-				"owner_uid":   record.OwnerUID,
-				"current_gid": os.Getgid(),
-			}
+			return "unknown", "helper target UID/GID no longer matches authenticated current owner",
+				map[string]any{
+					"target_uid":  resource.TargetUID,
+					"target_gid":  resource.TargetGID,
+					"owner_uid":   record.OwnerUID,
+					"current_gid": os.Getgid(),
+				}
 		}
 		return probeUnitResourceWithQuery(ctx, entry.Kind, resource, unitQuery)
 	case "session":
@@ -426,7 +434,7 @@ func probeUnitResourceWithQuery(
 	}
 	load, active, pid := state.loadState, state.activeState, state.mainPID
 	unitGone, quiescenceDetail, quiescenceUnknown := unitQuiescence(kind, state)
-	paths := []string{}
+	var paths []string
 	if kind == "helper" {
 		paths = []string{r.LeaseDir, r.SocketPath, r.CredentialPath}
 	} else {
@@ -466,7 +474,8 @@ func probeUnitResourceWithQuery(
 		}
 	}
 	observed["owned_paths_absent"] = paths
-	return "gone", "exact unit has no pending job/control process/cgroup descendant and its recorded paths are absent", observed
+	return "gone", "exact unit has no pending job/control process/cgroup descendant " +
+		"and its recorded paths are absent", observed
 }
 
 func unitQuiescence(kind string, state unitObservation) (bool, string, bool) {
@@ -490,7 +499,8 @@ func unitQuiescence(kind string, state unitObservation) (bool, string, bool) {
 		return false, "exact systemd unit has a live control process", true
 	}
 	if state.loadState == "not-found" && state.mainPID == 0 {
-		return true, "exact systemd unit is not loaded, has no job/control process, and MainPID is zero", false
+		return true, "exact systemd unit is not loaded, has no job/control process, " +
+			"and MainPID is zero", false
 	}
 	if state.loadState == "loaded" && state.activeState == "inactive" && state.mainPID == 0 {
 		if state.controlGroup == "" || !state.cgroupChecked {
@@ -499,7 +509,8 @@ func unitQuiescence(kind string, state unitObservation) (bool, string, bool) {
 		if !state.cgroupEmpty {
 			return false, "exact systemd unit cgroup still has processes", true
 		}
-		return true, "exact systemd unit is inactive with no job/control process and an empty cgroup", false
+		return true, "exact systemd unit is inactive with no job/control process " +
+			"and an empty cgroup", false
 	}
 	return false, "exact systemd unit remains loaded or active", false
 }
@@ -757,16 +768,18 @@ func probeOwnedSocketResourceWithQuery(
 			refs,
 		)
 		if launchStatus != "gone" {
-			return launchStatus, "egress socket owner process is not stopped: " + launchDetail, evidence
+			return launchStatus,
+				"egress socket owner process is not stopped: " + launchDetail, evidence
 		}
 		launchEvidence = append(launchEvidence, evidence)
 	}
-	return "gone", "exact socket path is absent, session unit is inactive, and corresponding launch processes are stopped", map[string]any{
-		"path":         r.SocketPath,
-		"path_absent":  true,
-		"session_unit": unitEvidence,
-		"vm_launches":  launchEvidence,
-	}
+	return "gone", "exact socket path is absent, session unit is inactive, " +
+			"and corresponding launch processes are stopped", map[string]any{
+			"path":         r.SocketPath,
+			"path_absent":  true,
+			"session_unit": unitEvidence,
+			"vm_launches":  launchEvidence,
+		}
 }
 
 func matchingLaunchByNonce(
@@ -829,11 +842,13 @@ func probeExternalSessionResource(
 	}
 	expectedStateDir := filepath.Join(record.Roots.AgentSessions, record.SessionID)
 	if r.SessionID != record.SessionID || r.StatePath != expectedStateDir || r.UnitName != "" {
-		return "unknown", "external session reservation differs from authenticated state/provider scope", evidence
+		return "unknown",
+			"external session reservation differs from authenticated state/provider scope", evidence
 	}
 	layout, err := HostMonitorPaths(r.StatePath)
 	if err != nil || layout.RelayPath != r.SupervisorSocket {
-		return "unknown", "external session socket is not the exact hashed host relay path", evidence
+		return "unknown",
+			"external session socket is not the exact hashed host relay path", evidence
 	}
 	absent, err := probeAbsentPath(r.SupervisorSocket)
 	if err != nil {
@@ -880,9 +895,10 @@ func probeExternalSessionResource(
 		record.SessionID,
 	)
 	if err != nil {
-		return "unknown", "retained external ControlPlaneSnapshot metadata is unreadable", map[string]any{
-			"error": err.Error(),
-		}
+		return "unknown", "retained external ControlPlaneSnapshot metadata is unreadable",
+			map[string]any{
+				"error": err.Error(),
+			}
 	}
 	if actualState != r.StatePath || meta.SessionID != record.SessionID ||
 		meta.SupervisorSock != r.SupervisorSocket ||
@@ -890,7 +906,8 @@ func probeExternalSessionResource(
 		meta.OwnerPID <= 0 ||
 		meta.OwnerStartIdentity == "" ||
 		meta.BootID != record.OwnerBootID {
-		return "unknown", "external ControlPlaneSnapshot metadata does not bind the exact relay and monitor owner", evidence
+		return "unknown", "external ControlPlaneSnapshot metadata does not bind " +
+			"the exact relay and monitor owner", evidence
 	}
 	start, err := strconv.ParseUint(meta.OwnerStartIdentity, 10, 64)
 	if err != nil || start == 0 {
@@ -907,19 +924,22 @@ func probeExternalSessionResource(
 			return "unknown", "external process identity row is unreadable", evidence
 		}
 		if candidate.SessionID == record.SessionID && candidate.ProcessRole == "host-monitor" &&
-			candidate.PID == meta.OwnerPID && candidate.Starttime == start && candidate.HostBootID == meta.BootID &&
+			candidate.PID == meta.OwnerPID && candidate.Starttime == start &&
+			candidate.HostBootID == meta.BootID &&
 			candidate.ProcessUID == record.OwnerUID {
 			owner = candidate
 			ownerCount++
 		}
 	}
 	if ownerCount != 1 {
-		return "unknown", "external metadata owner does not match one recorded host-monitor identity", evidence
+		return "unknown",
+			"external metadata owner does not match one recorded host-monitor identity", evidence
 	}
 	ownerObservation := probeProcess(owner, boot)
 	evidence["owner_process"] = ownerObservation.evidence
 	if ownerObservation.status != "gone" {
-		return ownerObservation.status, "external metadata monitor owner is not stopped: " + ownerObservation.detail, evidence
+		return ownerObservation.status,
+			"external metadata monitor owner is not stopped: " + ownerObservation.detail, evidence
 	}
 	launches := matchingLaunches(record, record.SessionID, "", 0, 0, "")
 	if len(launches) == 0 {
@@ -937,7 +957,8 @@ func probeExternalSessionResource(
 	evidence["retained_metadata_state"] = meta.State
 	evidence["owner_process_stopped"] = true
 	evidence["vm_launches"] = launchEvidence
-	return "gone", "external session hashed relay is absent, exact monitor owner and every launch scope are retired", evidence
+	return "gone", "external session hashed relay is absent, " +
+		"exact monitor owner and every launch scope are retired", evidence
 }
 
 func probeSessionResource(
@@ -1005,7 +1026,8 @@ func probeSessionResourceWithQuery(
 	}
 	stateInfo, stateErr := os.Lstat(r.StatePath)
 	if errors.Is(stateErr, os.ErrNotExist) {
-		return "unknown", "session state metadata is absent, so exact supervisor identity cannot be checked", evidence
+		return "unknown", "session state metadata is absent, " +
+			"so exact supervisor identity cannot be checked", evidence
 	}
 	if stateErr != nil {
 		return "unknown", "cannot inspect retained session metadata directory", map[string]any{
@@ -1035,10 +1057,12 @@ func probeSessionResourceWithQuery(
 		meta.OwnerPID <= 0 ||
 		meta.OwnerStartIdentity == "" ||
 		meta.BootID != record.OwnerBootID {
-		return "unknown", "retained metadata does not bind the exact preallocated supervisor identity", map[string]any{
-			"state":     meta.State,
-			"owner_pid": meta.OwnerPID,
-		}
+		return "unknown", "retained metadata does not bind " +
+				"the exact preallocated supervisor identity",
+			map[string]any{
+				"state":     meta.State,
+				"owner_pid": meta.OwnerPID,
+			}
 	}
 	start, parseErr := strconv.ParseUint(meta.OwnerStartIdentity, 10, 64)
 	if parseErr != nil {
@@ -1055,17 +1079,21 @@ func probeSessionResourceWithQuery(
 	process := probeProcess(owner, record.OwnerBootID)
 	evidence["owner_process"] = process.evidence
 	if process.status != "gone" {
-		return process.status, "retained supervisor process is not proven stopped: " + process.detail, evidence
+		return process.status,
+			"retained supervisor process is not proven stopped: " + process.detail, evidence
 	}
 	evidence["supervisor_socket_absent"] = true
 	evidence["retained_metadata_state"] = meta.State
 	evidence["owner_process_stopped"] = true
-	return "gone", "exact user unit is inactive with PID 0, supervisor socket is absent, and retained owner identity is stopped", evidence
+	return "gone", "exact user unit is inactive with PID 0, supervisor socket is absent, " +
+		"and retained owner identity is stopped", evidence
 }
 
 func fixedSystemctl() (string, error) {
 
-	for _, path := range []string{"/run/current-system/sw/bin/systemctl", "/usr/bin/systemctl", "/bin/systemctl"} {
+	for _, path := range []string{
+		"/run/current-system/sw/bin/systemctl", "/usr/bin/systemctl", "/bin/systemctl",
+	} {
 		st, err := os.Stat(path)
 		if err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
 			return path, nil
@@ -1265,23 +1293,26 @@ func probeLaunchResource(
 		}
 	}
 	if monitor == nil {
-		return "unknown", "launch has no exact pre-reserved host-monitor process identity", map[string]any{
-			"launch_nonce": launchNonce,
-		}
+		return "unknown", "launch has no exact pre-reserved host-monitor process identity",
+			map[string]any{
+				"launch_nonce": launchNonce,
+			}
 	}
 	for _, identity := range identities {
 		obs := probeProcess(identity, boot)
 		if obs.status != "gone" {
-			return obs.status, "a process in the exact launch scope is not proven stopped", obs.evidence
+			return obs.status,
+				"a process in the exact launch scope is not proven stopped", obs.evidence
 		}
 	}
 	stateDir := filepath.Dir(launch.RuntimeDir)
 	layout, err := HostMonitorPaths(stateDir)
 	if err != nil || layout.RuntimeDir != launch.RuntimeDir ||
 		layout.StatusPath != launch.MonitorStatusPath {
-		return "unknown", "launch status path is not the exact canonical host-monitor path", map[string]any{
-			"status_path": launch.MonitorStatusPath,
-		}
+		return "unknown", "launch status path is not the exact canonical host-monitor path",
+			map[string]any{
+				"status_path": launch.MonitorStatusPath,
+			}
 	}
 	expectedArchiveHost := filepath.Join(
 		launch.RuntimeDir,
@@ -1290,15 +1321,17 @@ func probeLaunchResource(
 		"host",
 	)
 	if launch.GenerationArchiveHostPath != expectedArchiveHost {
-		return "unknown", "launch generation archive scope differs from its preallocated path", map[string]any{
-			"archive_host_path": launch.GenerationArchiveHostPath,
-		}
+		return "unknown", "launch generation archive scope differs from its preallocated path",
+			map[string]any{
+				"archive_host_path": launch.GenerationArchiveHostPath,
+			}
 	}
 	expectedRef, authorized := refs[launch.RecordHeaderDigest]
 	if !authorized {
-		return "unknown", "launch record header is not in the authenticated lineage", map[string]any{
-			"record_header_digest": launch.RecordHeaderDigest,
-		}
+		return "unknown", "launch record header is not in the authenticated lineage",
+			map[string]any{
+				"record_header_digest": launch.RecordHeaderDigest,
+			}
 	}
 	request, status, err := readExactLaunchSnapshot(
 		stateDir,
@@ -1308,25 +1341,31 @@ func probeLaunchResource(
 		expectedRef,
 	)
 	if err != nil {
-		return "unknown", "exact host-monitor request/status snapshot is unavailable", map[string]any{
-			"error": err.Error(),
-		}
+		return "unknown", "exact host-monitor request/status snapshot is unavailable",
+			map[string]any{
+				"error": err.Error(),
+			}
 	}
 	if status.MonitorID != request.MonitorID || status.SessionID != request.SessionID ||
 		status.VolumeID != request.VolumeID ||
 		status.Monitor.PID != monitor.PID ||
 		status.Monitor.StartIdentity != strconv.FormatUint(monitor.Starttime, 10) ||
 		status.Monitor.BootID != monitor.HostBootID {
-		return "unknown", "host-monitor status owner identity differs from journal request", map[string]any{
-			"state": status.State,
-		}
+		return "unknown", "host-monitor status owner identity differs from journal request",
+			map[string]any{
+				"state": status.State,
+			}
 	}
 	if kind == "vm_boot" &&
-		(status.Guest == nil || status.Guest.GuestBootID != r.GuestBootID || status.Guest.SessionID != sessionID || status.Guest.VSockCID != r.CID || status.Guest.VolumeID != r.VolumeID) {
-		return "unknown", "terminal host status does not bind the exact recorded guest boot identity", map[string]any{
-			"state":                  status.State,
-			"guest_identity_present": status.Guest != nil,
-		}
+		(status.Guest == nil || status.Guest.GuestBootID != r.GuestBootID ||
+			status.Guest.SessionID != sessionID || status.Guest.VSockCID != r.CID ||
+			status.Guest.VolumeID != r.VolumeID) {
+		return "unknown", "terminal host status does not bind " +
+				"the exact recorded guest boot identity",
+			map[string]any{
+				"state":                  status.State,
+				"guest_identity_present": status.Guest != nil,
+			}
 	}
 	if status.Runner != nil {
 		if runner == nil || status.Runner.PID != runner.PID ||
@@ -1352,7 +1391,8 @@ func probeLaunchResource(
 		"relay_closed":         status.RelayClosed,
 		"volume_closed":        status.VolumeClosed,
 	}
-	return "gone", "all exact launch processes are stopped and host-monitor status records terminal reaping", evidence
+	return "gone", "all exact launch processes are stopped " +
+		"and host-monitor status records terminal reaping", evidence
 }
 
 func readExactLaunchSnapshot(
@@ -1474,12 +1514,13 @@ func probeVolumeResource(
 			"entries":       artifacts,
 		}
 	}
-	return "gone", "volume path and per-session artifact payloads are absent after exact VM stop", map[string]any{
-		"volume_path_absent":       true,
-		"artifact_path":            r.ArtifactPath,
-		"artifact_payloads_absent": true,
-		"volume_generation":        r.Generation,
-	}
+	return "gone", "volume path and per-session artifact payloads are absent after exact VM stop",
+		map[string]any{
+			"volume_path_absent":       true,
+			"artifact_path":            r.ArtifactPath,
+			"artifact_payloads_absent": true,
+			"volume_generation":        r.Generation,
+		}
 }
 
 func matchingLaunches(
@@ -1538,11 +1579,12 @@ func probeCIDResource(
 	}
 	_, lease, err := readCIDLease(r.LeaseRoot, r.CID, r.CID, r.CID)
 	if errors.Is(err, os.ErrNotExist) {
-		return "gone", "exact holder-nonce CID lease is absent under allocator lock", map[string]any{
-			"lease_path":          path,
-			"allocator_lock_held": true,
-			"vm_launches_stopped": len(launches),
-		}
+		return "gone", "exact holder-nonce CID lease is absent under allocator lock",
+			map[string]any{
+				"lease_path":          path,
+				"allocator_lock_held": true,
+				"vm_launches_stopped": len(launches),
+			}
 	}
 	if err != nil {
 		return "unknown", "cannot authenticate current CID lease owner", map[string]any{
@@ -1556,13 +1598,14 @@ func probeCIDResource(
 			"holder_matches": true,
 		}
 	}
-	return "gone", "exact holder-nonce lease is absent; current lease belongs to a different authenticated holder", map[string]any{
-		"cid":                      r.CID,
-		"lease_path":               path,
-		"allocator_lock_held":      true,
-		"exact_holder_present":     false,
-		"different_holder_present": true,
-	}
+	return "gone", "exact holder-nonce lease is absent; " +
+			"current lease belongs to a different authenticated holder", map[string]any{
+			"cid":                      r.CID,
+			"lease_path":               path,
+			"allocator_lock_held":      true,
+			"exact_holder_present":     false,
+			"different_holder_present": true,
+		}
 }
 
 func readArtifactRoot(path string) ([]string, error) {
@@ -1633,16 +1676,18 @@ func probeWorktreeResource(
 		for _, volume := range volumes {
 			status, detail, evidence := probeVolumeResource(ctx, record, volume, boot, refs)
 			if status != "gone" {
-				return "unknown", "guest worktree cannot be declared absent while its exact volume is not deleted: " + detail, evidence
+				return "unknown", "guest worktree cannot be declared absent " +
+					"while its exact volume is not deleted: " + detail, evidence
 			}
 		}
-		return "gone", "guest worktree namespace is retired with its owned deleted volume and all VM processes stopped", map[string]any{
-			"guest_path":                  r.Path,
-			"namespace":                   "guest-volume",
-			"volume_id":                   r.VolumeID,
-			"matching_volume_generations": len(volumes),
-			"host_path_stat_performed":    false,
-		}
+		return "gone", "guest worktree namespace is retired with its owned deleted volume " +
+				"and all VM processes stopped", map[string]any{
+				"guest_path":                  r.Path,
+				"namespace":                   "guest-volume",
+				"volume_id":                   r.VolumeID,
+				"matching_volume_generations": len(volumes),
+				"host_path_stat_performed":    false,
+			}
 	}
 	if r.Namespace != "host" {
 		return "unknown", "worktree namespace is not recognized", map[string]any{
@@ -1669,7 +1714,9 @@ func probeWorktreeResource(
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, git, "-C", r.Repository, "worktree", "list", "--porcelain").
+	out, err := exec.CommandContext(
+		ctx, git, "-C", r.Repository, "worktree", "list", "--porcelain",
+	).
 		Output()
 	if err != nil {
 		return "unknown", "normal git worktree registration lookup failed", map[string]any{
@@ -1687,12 +1734,13 @@ func probeWorktreeResource(
 			}
 		}
 	}
-	return "gone", "exact worktree path is absent and normal repository registration does not list it", map[string]any{
-		"path":        r.Path,
-		"repository":  r.Repository,
-		"path_absent": true,
-		"registered":  false,
-	}
+	return "gone", "exact worktree path is absent " +
+			"and normal repository registration does not list it", map[string]any{
+			"path":        r.Path,
+			"repository":  r.Repository,
+			"path_absent": true,
+			"registered":  false,
+		}
 }
 
 func matchingSessionProcessCount(record goalresource.Record, session string) int {

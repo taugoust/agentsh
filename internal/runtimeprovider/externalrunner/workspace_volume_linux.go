@@ -875,8 +875,9 @@ func ensureWorkspaceVolumeCreateTransaction(
 		if !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.ENOTEMPTY) {
 			if unsupportedWorkspaceVolumeNoReplaceRename(err) {
 				return "", workspaceVolumeCreateIntent{}, fmt.Errorf(
-					"publish workspace volume create intent in state directory %q: backing filesystem "+
-						"must support atomic RENAME_NOREPLACE; use a supported local filesystem: %w",
+					"publish workspace volume create intent in state directory %q: "+
+						"backing filesystem must support atomic RENAME_NOREPLACE; "+
+						"use a supported local filesystem: %w",
 					layout.stateDir,
 					err,
 				)

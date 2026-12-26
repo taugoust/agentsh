@@ -69,9 +69,11 @@ func stopGenerationFixture(t *testing.T, stateDir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest.State, manifest.CleanupComplete, manifest.CleanupPending = runtimeprovider.StateStopped, true, false
+	manifest.State, manifest.CleanupComplete, manifest.CleanupPending =
+		runtimeprovider.StateStopped, true, false
 	manifest.Identity.OwnerPID = status.Monitor.PID
-	manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID = status.Monitor.StartIdentity, status.Monitor.BootID
+	manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID =
+		status.Monitor.StartIdentity, status.Monitor.BootID
 	if err := runtimeprovider.WriteManifest(stateDir, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -105,10 +107,13 @@ func readyGenerationFixture(
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest.State, manifest.CleanupComplete, manifest.CleanupPending = runtimeprovider.StateReady, false, false
-	manifest.Identity.Generation, manifest.Identity.IncarnationID = status.Guest.Generation, status.Guest.IncarnationID
+	manifest.State, manifest.CleanupComplete, manifest.CleanupPending =
+		runtimeprovider.StateReady, false, false
+	manifest.Identity.Generation, manifest.Identity.IncarnationID =
+		status.Guest.Generation, status.Guest.IncarnationID
 	manifest.Identity.OwnerPID = status.Monitor.PID
-	manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID = status.Monitor.StartIdentity, status.Monitor.BootID
+	manifest.Identity.OwnerStartIdentity, manifest.Identity.BootID =
+		status.Monitor.StartIdentity, status.Monitor.BootID
 	manifest.Endpoint = *status.Endpoint
 	if err := runtimeprovider.WriteManifest(stateDir, manifest); err != nil {
 		t.Fatal(err)
@@ -175,7 +180,11 @@ func assertPendingGitOperations(t *testing.T, stateDir, sessionID string) {
 }
 
 func TestGitGenerationRecoveryCrashBoundaries(t *testing.T) {
-	for _, stage := range []string{"intent", "rename-host", "archive-host", "rename-control", "archive-control", "rename-logs", "archive-logs", "directories", "manifest-guest-manifest.json", "manifest-request.json", "request", "before-commit", "remove-intent"} {
+	for _, stage := range []string{
+		"intent", "rename-host", "archive-host", "rename-control", "archive-control",
+		"rename-logs", "archive-logs", "directories", "manifest-guest-manifest.json",
+		"manifest-request.json", "request", "before-commit", "remove-intent",
+	} {
 		t.Run(stage, func(t *testing.T) {
 			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 			stopGenerationFixture(t, stateDir)
@@ -290,7 +299,10 @@ func TestGitGenerationRecoveryCrashBoundaries(t *testing.T) {
 }
 
 func TestGitGenerationRecoveryProtectsAnyTerminalEvidence(t *testing.T) {
-	for _, terminal := range []string{`{"schema_version":2,"repositories":[{"name":"api","intent":"applied"}],"complete":false}`, `{"complete":true}`, `{"intent":"discarded"}`, `invalid`} {
+	for _, terminal := range []string{
+		`{"schema_version":2,"repositories":[{"name":"api","intent":"applied"}],"complete":false}`,
+		`{"complete":true}`, `{"intent":"discarded"}`, `invalid`,
+	} {
 		t.Run(terminal, func(t *testing.T) {
 			stateDir, request := prepareMultiGitFinalizeFixture(t, true)
 			stopGenerationFixture(t, stateDir)
@@ -336,7 +348,8 @@ func TestGitGenerationPublicRecoveryRejectsReadyGuestWithTerminalEvidence(t *tes
 	for _, terminal := range []string{
 		`invalid`,
 		`{"schema_version":2,"repositories":[{"name":"api","intent":"applied"}],"complete":false}`,
-		`{"schema_version":2,"repositories":[{"name":"api","intent":"discarded"}],"complete":false}`,
+		`{"schema_version":2,"repositories":[{"name":"api","intent":"discarded"}],` +
+			`"complete":false}`,
 		`{"complete":true}`,
 	} {
 		t.Run(terminal, func(t *testing.T) {
@@ -618,7 +631,9 @@ func TestGitGenerationResumeResealsVerifiedResultAndFinalizesAllArtifacts(t *tes
 	importInput()
 	previousControl := newGitSealControl
 	t.Cleanup(func() { newGitSealControl = previousControl })
-	newGitSealControl = func(guestcontrol.Manifest) (gitSealControl, error) { return workspaceGitSealControl{guest}, nil }
+	newGitSealControl = func(guestcontrol.Manifest) (gitSealControl, error) {
+		return workspaceGitSealControl{guest}, nil
+	}
 	var first GitResultRecord
 	for generation := uint64(1); generation <= 3; generation++ {
 		if err := os.WriteFile(
@@ -637,7 +652,8 @@ func TestGitGenerationResumeResealsVerifiedResultAndFinalizesAllArtifacts(t *tes
 		}
 		if generation == 1 {
 			first = result
-		} else if result.ResultArtifact == first.ResultArtifact || result.Repositories[0].ResultCommit == first.Repositories[0].ResultCommit {
+		} else if result.ResultArtifact == first.ResultArtifact ||
+			result.Repositories[0].ResultCommit == first.Repositories[0].ResultCommit {
 			t.Fatal("Resume reused old result")
 		}
 		if result.Repositories[0].BaselineCommit != first.Repositories[0].BaselineCommit {
@@ -724,7 +740,9 @@ func TestGitGenerationResumeResealsVerifiedResultAndFinalizesAllArtifacts(t *tes
 	}
 	previousDelete := deleteGitDraftVolume
 	t.Cleanup(func() { deleteGitDraftVolume = previousDelete })
-	deleteGitDraftVolume = func(context.Context, WorkspaceVolumeRequest, string) error { return nil }
+	deleteGitDraftVolume = func(context.Context, WorkspaceVolumeRequest, string) error {
+		return nil
+	}
 	terminal, err := FinalizeGitDraftRepositoryStorage(
 		ctx,
 		request.SessionID,
