@@ -4,6 +4,8 @@ set -euo pipefail
 
 bun=$1
 
+"$bun" test nix/checks/fixtures/permission-gate-bun-client.test.mjs
+
 go test -count=1 ./internal/permissiongate
 go test -count=1 ./internal/cli -run '^TestPermissionGate'
 go build -o "$TMPDIR/agentsh" ./cmd/agentsh
