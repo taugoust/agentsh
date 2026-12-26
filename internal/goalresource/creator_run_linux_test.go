@@ -621,6 +621,33 @@ func TestReserveAndRunKilledSupervisorLeavesRealDescendantPending(t *testing.T) 
 	waitCreatorFixtureFile(t, finished)
 }
 
+func TestCreatorDescendantReadinessPublishesPID(t *testing.T) {
+	root := t.TempDir()
+	ready := filepath.Join(root, "ready")
+	release := filepath.Join(root, "release")
+	pidPath := filepath.Join(root, "pid")
+	cmd := creatorFixtureCommand("descendant", ready, release, "", pidPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
+			t.Error(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	waitCreatorFixtureFile(t, ready)
+	pidData, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("ready descendant has not published its PID: %v", err)
+	}
+	if got, want := string(pidData), strconv.Itoa(cmd.Process.Pid); got != want {
+		t.Fatalf("ready descendant PID = %q, want %q", got, want)
+	}
+}
+
 func TestGoalResourceCreatorProcessFixture(t *testing.T) {
 	mode := os.Getenv("AGENTSH_TEST_GOALRESOURCE_CREATOR_MODE")
 	if mode == "" {
@@ -659,7 +686,16 @@ func TestGoalResourceCreatorProcessFixture(t *testing.T) {
 		}
 		waitCreatorFixtureRelease(release)
 		_ = journal.Close()
-	case "block", "descendant":
+	case "descendant":
+		// Readiness must include PID publication, even if this process runs
+		// before its parent's cmd.Start returns.
+		if pidPath != "" {
+			if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fallthrough
+	case "block":
 		if ready != "" {
 			_ = os.WriteFile(ready, []byte("ready"), 0o600)
 		}
@@ -668,22 +704,16 @@ func TestGoalResourceCreatorProcessFixture(t *testing.T) {
 			_ = os.WriteFile(finished, []byte("finished"), 0o600)
 		}
 	case "spawn":
-		cmd := creatorFixtureCommand("descendant", ready, release, finished, "")
+		cmd := creatorFixtureCommand("descendant", ready, release, finished, pidPath)
 		if err := cmd.Start(); err != nil {
 			os.Exit(24)
-		}
-		if pidPath != "" {
-			_ = os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 		}
 		waitCreatorFixtureFileRaw(ready)
 		os.Exit(23)
 	case "spawn-wait":
-		cmd := creatorFixtureCommand("descendant", ready, release, finished, "")
+		cmd := creatorFixtureCommand("descendant", ready, release, finished, pidPath)
 		if err := cmd.Start(); err != nil {
 			os.Exit(24)
-		}
-		if pidPath != "" {
-			_ = os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 		}
 		waitCreatorFixtureFileRaw(ready)
 		waitCreatorFixtureRelease(release)
