@@ -207,6 +207,7 @@ func TestHandleConnectApprovalAllowAfterClientCloseRoutesRetry(t *testing.T) {
 			mgr := approvals.New("remote", time.Minute, rec)
 			var dials atomic.Int32
 			p := newConnectApprovalProxy(t, mgr, rec, sessionID, &dials)
+			p.fixedCommandID = "command-original"
 
 			first, done := startConnect(t, p, connectApprovalTarget)
 			req := awaitPending(t, mgr, sessionID)
@@ -220,6 +221,23 @@ func TestHandleConnectApprovalAllowAfterClientCloseRoutesRetry(t *testing.T) {
 			awaitHandler(t, done)
 			if n := dials.Load(); n != 0 {
 				t.Fatalf("dials = %d for a client that left, want 0", n)
+			}
+
+			if scope == approvals.ScopeOnce {
+				routeScope, _ := approvalScopeFor("network", connectApprovalTarget)
+				for _, other := range []approvals.Request{
+					{CommandID: "command-other"},
+					{}, // Missing command attribution must not be a wildcard.
+					{CommandID: p.fixedCommandID, Origin: &approvals.Origin{PID: 123}},
+					{CommandID: p.fixedCommandID, Origin: &approvals.Origin{
+						Actor: map[string]any{"tool_call_id": "other-call"},
+					}},
+				} {
+					other.SessionID = sessionID
+					if mgr.ConsumeOnceRoute(context.Background(), other, routeScope) {
+						t.Fatalf("once route passed different attribution: %+v", other)
+					}
+				}
 			}
 
 			retry, retryDone := startConnect(t, p, connectApprovalTarget)
@@ -246,6 +264,11 @@ func TestHandleConnectApprovalDuplicateJoinsPending(t *testing.T) {
 	mgr := approvals.New("remote", time.Minute, rec)
 	var dials atomic.Int32
 	p := newConnectApprovalProxy(t, mgr, rec, sessionID, &dials)
+	p.fixedCommandID = "command-original"
+	mgr.SetOriginResolver(func(_ context.Context, req *approvals.Request) {
+		req.Origin.PID = 123
+		req.Origin.Actor = map[string]any{"tool_call_id": "original-call"}
+	})
 
 	first, firstDone := startConnect(t, p, connectApprovalTarget)
 	req := awaitPending(t, mgr, sessionID)

@@ -3,12 +3,15 @@ package approvals
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"time"
 )
 
 // RequestApprovalJoin is RequestApproval for a request that may repeat an
 // approval already pending. If an undecided approval exists for the same
-// session, kind and target, the call waits on it and raises no second prompt.
+// session, command attribution, kind and target, the call waits on it and raises
+// no second prompt.
 // The returned string is the ID of the approval the call was answered by.
 //
 // Cancelling ctx ends only this call. The approval it joined, or the one it
@@ -28,14 +31,15 @@ func (m *Manager) RequestApprovalJoin(
 }
 
 // pendingForTargetLocked returns the undecided approval that req repeats: same
-// session, kind and target. The caller holds m.mu.
+// session, command attribution, kind and target. The caller holds m.mu.
 func (m *Manager) pendingForTargetLocked(req Request) *pending {
 	if req.SessionID == "" || req.Target == "" {
 		return nil
 	}
 	for _, p := range m.pending {
 		if p != nil && p.terminal == nil && p.req.SessionID == req.SessionID &&
-			p.req.Kind == req.Kind && p.req.Target == req.Target {
+			p.req.Kind == req.Kind && p.req.Target == req.Target &&
+			sameCommandAttribution(p.req, req) {
 			return p
 		}
 	}
@@ -68,44 +72,72 @@ func (m *Manager) awaitJoinedApproval(ctx context.Context, p *pending) (Resoluti
 	return terminal.resolution, err
 }
 
-// AddOnceRoute lets the next request for scope in sessionID pass without a
-// prompt, once, until window has elapsed. A non-positive window uses the
-// manager's approval timeout. It records an allow whose client had left, so
-// that the client's retry can pass without a new prompt.
-func (m *Manager) AddOnceRoute(sessionID string, scope Scope, window time.Duration) {
-	if m == nil || sessionID == "" || !validScope(scope) {
+// sameCommandAttribution compares prepared requests, including any actor and
+// process identity carried by their origins. Missing identity is not a wildcard.
+func sameCommandAttribution(a, b Request) bool {
+	return a.CommandID == b.CommandID && reflect.DeepEqual(a.Origin, b.Origin)
+}
+
+type onceRoute struct {
+	req      Request
+	scopeKey string
+	until    time.Time
+}
+
+// AddOnceRoute lets the next request for scope with req's session and command
+// attribution pass without a prompt, once, until window has elapsed. A
+// non-positive window uses the manager's approval timeout. It records an allow
+// whose client had left, so that the client's retry can pass without a new prompt.
+func (m *Manager) AddOnceRoute(
+	ctx context.Context,
+	req Request,
+	scope Scope,
+	window time.Duration,
+) {
+	if m == nil || req.SessionID == "" || !validScope(scope) {
 		return
 	}
+	m.prepareOrigin(ctx, &req)
 	if window <= 0 {
 		window = m.timeout
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.onceRoutes == nil {
-		m.onceRoutes = make(map[string]map[string]time.Time)
+		m.onceRoutes = make(map[string][]onceRoute)
 	}
-	if m.onceRoutes[sessionID] == nil {
-		m.onceRoutes[sessionID] = make(map[string]time.Time)
+	route := onceRoute{req: req, scopeKey: scope.Key, until: time.Now().Add(window)}
+	for i, existing := range m.onceRoutes[req.SessionID] {
+		if existing.scopeKey == scope.Key && sameCommandAttribution(existing.req, req) {
+			m.onceRoutes[req.SessionID][i] = route
+			return
+		}
 	}
-	m.onceRoutes[sessionID][scope.Key] = time.Now().Add(window)
+	m.onceRoutes[req.SessionID] = append(m.onceRoutes[req.SessionID], route)
 }
 
-// ConsumeOnceRoute reports whether an unexpired once route covers scope in
-// sessionID, and spends it. A route passes exactly one request.
-func (m *Manager) ConsumeOnceRoute(sessionID string, scope Scope) bool {
-	if m == nil || sessionID == "" || !validScope(scope) {
+// ConsumeOnceRoute reports whether an unexpired once route covers scope and
+// req's session and command attribution, and spends it. A route passes exactly
+// one request.
+func (m *Manager) ConsumeOnceRoute(ctx context.Context, req Request, scope Scope) bool {
+	if m == nil || req.SessionID == "" || !validScope(scope) {
 		return false
 	}
+	m.prepareOrigin(ctx, &req)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	routes := m.onceRoutes[sessionID]
-	until, ok := routes[scope.Key]
-	if !ok {
-		return false
+	routes := m.onceRoutes[req.SessionID]
+	for i, route := range routes {
+		if route.scopeKey != scope.Key || !sameCommandAttribution(route.req, req) {
+			continue
+		}
+		routes = slices.Delete(routes, i, i+1)
+		if len(routes) == 0 {
+			delete(m.onceRoutes, req.SessionID)
+		} else {
+			m.onceRoutes[req.SessionID] = routes
+		}
+		return !time.Now().After(route.until)
 	}
-	delete(routes, scope.Key)
-	if len(routes) == 0 {
-		delete(m.onceRoutes, sessionID)
-	}
-	return !time.Now().After(until)
+	return false
 }

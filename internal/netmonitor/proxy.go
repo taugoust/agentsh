@@ -1876,23 +1876,6 @@ func (p *Proxy) approve(
 		return dec, approvalOutcome{}
 	}
 	scope, hasScope := approvalScopeFor(kind, target)
-	if hasScope {
-		if scoped, ok := p.approvals.CheckScoped(ctx, p.sessionID, commandID, scope); ok {
-			if scoped.Approved {
-				dec.EffectiveDecision = types.DecisionAllow
-			} else {
-				dec.EffectiveDecision = types.DecisionDeny
-			}
-			if scoped.Reason != "" {
-				dec.Message = scoped.Reason
-			}
-			return dec, approvalOutcome{}
-		}
-		if kind == "network" && p.approvals.ConsumeOnceRoute(p.sessionID, scope) {
-			dec.EffectiveDecision = types.DecisionAllow
-			return dec, approvalOutcome{}
-		}
-	}
 	fields := map[string]any(nil)
 	if hasScope {
 		fields = requestFieldsForScope(scope)
@@ -1908,12 +1891,29 @@ func (p *Proxy) approve(
 		Fields:    fields,
 		Timeout:   dec.ApprovalTimeout,
 	}
+	if hasScope {
+		if scoped, ok := p.approvals.CheckScoped(ctx, p.sessionID, commandID, scope); ok {
+			if scoped.Approved {
+				dec.EffectiveDecision = types.DecisionAllow
+			} else {
+				dec.EffectiveDecision = types.DecisionDeny
+			}
+			if scoped.Reason != "" {
+				dec.Message = scoped.Reason
+			}
+			return dec, approvalOutcome{}
+		}
+		if kind == "network" && p.approvals.ConsumeOnceRoute(ctx, req, scope) {
+			dec.EffectiveDecision = types.DecisionAllow
+			return dec, approvalOutcome{}
+		}
+	}
 	var res approvals.Resolution
 	var err error
 	approvalID := req.ID
 	if kind == "network" {
-		// A repeated request for the same target joins the approval already
-		// pending instead of raising another prompt.
+		// A repeated request for the same target and command attribution joins
+		// the approval already pending instead of raising another prompt.
 		res, approvalID, err = p.approvals.RequestApprovalJoin(ctx, req)
 	} else {
 		res, err = p.approvals.RequestApproval(ctx, req)
@@ -1929,7 +1929,7 @@ func (p *Proxy) approve(
 		if hasScope && kind == "network" && connectClientClosed(clientClosed) {
 			outcome.clientGone = true
 			p.routeAllowedAfterClientClose(
-				commandID, target, scope, res.Scope, approvalID, dec.ApprovalTimeout,
+				ctx, req, scope, res.Scope, approvalID, dec.ApprovalTimeout,
 			)
 		}
 	}
@@ -1940,12 +1940,12 @@ func (p *Proxy) approve(
 }
 
 // routeAllowedAfterClientClose keeps an allow whose client had left. A once
-// allow becomes a route that the next request for the target consumes. A
+// allow becomes a route that the same command's next request consumes. A
 // session allow is already routed by the approval manager. Either way an
 // egress_approval_allowed event tells pae to have the worker retry the target.
 func (p *Proxy) routeAllowedAfterClientClose(
-	commandID string,
-	target string,
+	ctx context.Context,
+	req approvals.Request,
 	scope approvals.Scope,
 	resolutionScope string,
 	approvalID string,
@@ -1955,10 +1955,10 @@ func (p *Proxy) routeAllowedAfterClientClose(
 	if resolutionScope == approvals.ScopeSession {
 		eventScope = approvals.ScopeSession
 	} else {
-		p.approvals.AddOnceRoute(p.sessionID, scope, timeout)
+		p.approvals.AddOnceRoute(ctx, req, scope, timeout)
 	}
 	emitEgressApprovalAllowed(
-		p.emit, p.sessionID, commandID, target, approvalID, eventScope,
+		p.emit, p.sessionID, req.CommandID, req.Target, approvalID, eventScope,
 	)
 }
 

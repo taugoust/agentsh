@@ -123,10 +123,10 @@ type Manager struct {
 	onceOnlyCooldown time.Duration
 	onceOnlyDenied   map[onceOnlyKey]time.Time
 
-	// onceRoutes lets the next request for a scope pass once, for allows whose
-	// client had left before the decision: sessionID -> scope key -> expiry.
-	// Guarded by mu.
-	onceRoutes map[string]map[string]time.Time
+	// onceRoutes lets the next request for a scope with the same command
+	// attribution pass once, for allows whose client had left before the
+	// decision: sessionID -> routes. Guarded by mu.
+	onceRoutes map[string][]onceRoute
 }
 
 type terminalCause uint8
