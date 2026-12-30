@@ -425,7 +425,8 @@ func sessionAbsentWithoutCreator(
 			}
 		}
 	}
-	return "no creator completion, and every path and unit the session would own is provably absent", evidence, true
+	return "no creator completion, and every path and unit the session would own is provably absent",
+		evidence, true
 }
 
 func creatorCompletionEvidence(

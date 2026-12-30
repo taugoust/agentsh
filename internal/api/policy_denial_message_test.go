@@ -93,7 +93,8 @@ func TestBackgroundExec_PolicyDenialReturnsRuleMessage(t *testing.T) {
 	f := newBackgroundExecFixture(t)
 	loaded, err := policy.LoadFromBytes([]byte(
 		"version: 1\nname: denial-message\ncommand_rules:\n  - name: sudo-deny\n" +
-			"    commands: [\"bash\"]\n    decision: deny\n    message: \"" + ruleDenialMessage + "\"\n" +
+			"    commands: [\"bash\"]\n    decision: deny\n" +
+			"    message: \"" + ruleDenialMessage + "\"\n" +
 			"  - name: rest\n    commands: [\"*\"]\n    decision: allow\n",
 	))
 	if err != nil {
