@@ -189,7 +189,9 @@ func TestHostMonitorPreReadinessChild(t *testing.T) {
 	if err := os.WriteFile(workspaceVolumePaths(stateDir).lockPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	deleteGitDraftVolume = func(_ context.Context, got WorkspaceVolumeRequest, volumeID string) error {
+	deleteGitDraftVolume = func(
+		_ context.Context, got WorkspaceVolumeRequest, volumeID string,
+	) error {
 		if volumeID != request.VolumeID || got.SessionID != request.SessionID {
 			return errors.New("unexpected volume delete request")
 		}

@@ -994,7 +994,8 @@ func probeNeverStartedExternalSession(
 		}
 	}
 	if !relayFinished {
-		return "unknown", "relay has no failed finished row proving it was never published", evidence
+		return "unknown", "relay has no failed finished row proving it was never published",
+			evidence
 	}
 	status, err := ReadHostMonitorStatus(r.StatePath)
 	if err != nil || status.State != HostMonitorFailed || !hostMonitorStatusTerminal(status) {
@@ -1016,18 +1017,21 @@ func probeNeverStartedExternalSession(
 		}
 		if candidate.SessionID == record.SessionID && candidate.ProcessRole == "host-monitor" &&
 			candidate.PID == status.Monitor.PID && candidate.Starttime == start &&
-			candidate.HostBootID == status.Monitor.BootID && candidate.ProcessUID == record.OwnerUID {
+			candidate.HostBootID == status.Monitor.BootID &&
+			candidate.ProcessUID == record.OwnerUID {
 			owner = candidate
 			ownerCount++
 		}
 	}
 	if ownerCount != 1 || status.Monitor.BootID != record.OwnerBootID {
-		return "unknown", "host monitor status does not match one recorded host-monitor identity", evidence
+		return "unknown", "host monitor status does not match one recorded host-monitor identity",
+			evidence
 	}
 	ownerObservation := probeProcess(owner, boot)
 	evidence["owner_process"] = ownerObservation.evidence
 	if ownerObservation.status != "gone" {
-		return ownerObservation.status, "host monitor owner is not stopped: " + ownerObservation.detail, evidence
+		return ownerObservation.status,
+			"host monitor owner is not stopped: " + ownerObservation.detail, evidence
 	}
 	volumeCount := 0
 	for _, entry := range record.Resources {
@@ -1049,7 +1053,8 @@ func probeNeverStartedExternalSession(
 			refs,
 		)
 		if volumeStatus != "gone" {
-			return volumeStatus, "never-started volume is not removed: " + volumeDetail, volumeEvidence
+			return volumeStatus, "never-started volume is not removed: " + volumeDetail,
+				volumeEvidence
 		}
 		volumeCount++
 	}
@@ -1075,7 +1080,8 @@ func probeNeverStartedExternalSession(
 	evidence["supervisor_socket_absent"] = true
 	evidence["relay_finished_unpublished"] = true
 	evidence["owner_process_stopped"] = true
-	return "gone", "never-started external session: relay finished unpublished, monitor terminal and stopped, volume and launch retired", evidence
+	return "gone", "never-started external session: relay finished unpublished, " +
+		"monitor terminal and stopped, volume and launch retired", evidence
 }
 
 func probeSessionResource(
