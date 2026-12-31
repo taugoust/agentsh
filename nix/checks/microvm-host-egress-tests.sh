@@ -24,7 +24,7 @@ go test -count=1 ./internal/guestcontrol -run "$guestcontrol_tests"
 go test -count=1 ./internal/cli \
   -run '^TestGuestControlV4'
 go test -count=1 ./internal/api \
-  -run '^TestBuildCommandEnvironment_TrustedGuestEgressProxyFinalOverride$'
+  -run '^Test(BuildCommandEnvironment_TrustedGuestEgressProxyFinalOverride|GoalEgressApproval.*)$'
 runner_tests='^Test(ProfileV[23].*(Host|Strict)|ProfileSchemaRequiresBoundGuestProtocol'
 runner_tests+='|ProfileV1StillRejectsWorkspaceVolume|Provider(V3|DormantV2)|CompileHostEgress'
 runner_tests+='|HostEgress(Approve|Broker)|HostNetworkAudit|HostEgressApprovalControl'

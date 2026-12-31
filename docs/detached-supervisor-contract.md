@@ -451,6 +451,14 @@ These kinds are once-only:
 
 Every exchange message fits in 1 MiB, the most either end reads. A journal record is at most 128 KiB as encoded JSON: an approval whose record would be larger is denied at once with a reason naming the limit, and resolution reasons are cut to 4096 bytes. A response carries a pending snapshot of at most 448 KiB (oldest approvals first; others appear once earlier ones end) and fills the rest of an 896 KiB budget with journal records, always at least one, so its cursor always advances. A parent sends at most 768 KiB of resolution records per request. Approval actors larger than 2 KiB, from any tool, are reduced to their short scalar entries with `"truncated": true`.
 
+### Goal egress approval routing
+
+A Draft started by `spawn_subagent` asks its host egress approvals through its parent session. A Pi Auto VM Goal is launched by the parent Pi, so the parent creates the same delegation for it:
+
+- `POST /api/v1/sessions/{id}/tools/goal_egress_approval` with `{"goal_id": "...", "actor": {...}}` (`actor` optional) answers HTTP 201 `{"goal_id": "...", "env": {"AGENTSH_HOST_EGRESS_APPROVAL_TOKEN": "...", "AGENTSH_HOST_EGRESS_APPROVAL_SESSION_ID": "session-...", "AGENTSH_HOST_EGRESS_APPROVAL_SUPERVISOR": "unix://..."}}`. Hand `env` to the Goal's pi-auto exactly as `spawn_subagent` hands it to a Draft. A second create for the same Goal is HTTP 409.
+- `DELETE /api/v1/sessions/{id}/tools/goal_egress_approval/{goal_id}` revokes it (HTTP 204, or 404 when unknown) and cancels its pending approvals. Call it when the Goal is reaped or discarded. The delegation also ends with the session and with the supervisor.
+- Both require the detached control token of the session's own top-level frontend, like a Draft `spawn_subagent`. Child capabilities, known child peers and `PI_AUTO` workers are refused with HTTP 403.
+
 ### `read_file`
 
 Request:
