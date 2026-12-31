@@ -31,6 +31,8 @@ type ConnectApprovalRequest struct {
 	Timeout   time.Duration
 	Program   string
 	Argv0     string
+	// OnceRefused asks the approver not to resolve the connect as once.
+	OnceRefused bool
 }
 
 // ConnectApprover resolves a held connect() through the approvals manager. Once
@@ -47,6 +49,12 @@ type ConnectApprover interface {
 // the first connect it matches.
 type ConnectAllowSink interface {
 	AllowConnect(ctx context.Context, dst netip.AddrPort, once bool) error
+}
+
+// onceRefuser is implemented by a sink whose session cannot allow a connect
+// once. The gate then asks for an approval with session scope.
+type onceRefuser interface {
+	RefusesOnce() bool
 }
 
 // ConnectGate decides held inet TCP connect() notifications; no sink means continue.
@@ -152,7 +160,7 @@ func handleConnectNotification(
 		actx, stop, stale := fileNotificationApprovalContext(
 			ctx, productionFileNotificationOps, int(fd), req.ID,
 		)
-		allow, once = g.approve(actx, req.Pid, dst, dec)
+		allow, once = g.approve(actx, req.Pid, dst, dec, refusesOnce(sink))
 		stop()
 		if stale.Load() {
 			return true
@@ -182,12 +190,19 @@ func handleConnectNotification(
 	return true
 }
 
+// refusesOnce reports whether s cannot allow a connect once.
+func refusesOnce(s ConnectAllowSink) bool {
+	r, ok := s.(onceRefuser)
+	return ok && r.RefusesOnce()
+}
+
 // approve asks the approver about one held connect. Any error denies.
 func (g *ConnectGate) approve(
 	ctx context.Context,
 	pid uint32,
 	dst netip.AddrPort,
 	dec policy.Decision,
+	onceRefused bool,
 ) (allow, once bool) {
 	if g.approver == nil {
 		return false, false
@@ -197,14 +212,15 @@ func (g *ConnectGate) approve(
 	cmdline, _ := os.ReadFile(filepath.Join(dir, "cmdline"))
 	argv0, _, _ := strings.Cut(string(cmdline), "\x00")
 	allowed, once, err := g.approver.RequestConnectApproval(ctx, ConnectApprovalRequest{
-		SessionID: g.sessionID,
-		PID:       int(pid),
-		Target:    dst.String(),
-		Rule:      dec.Rule,
-		Message:   dec.Message,
-		Timeout:   dec.ApprovalTimeout,
-		Program:   exe,
-		Argv0:     argv0,
+		SessionID:   g.sessionID,
+		PID:         int(pid),
+		Target:      dst.String(),
+		Rule:        dec.Rule,
+		Message:     dec.Message,
+		Timeout:     dec.ApprovalTimeout,
+		Program:     exe,
+		Argv0:       argv0,
+		OnceRefused: onceRefused,
 	})
 	if err != nil {
 		return false, false

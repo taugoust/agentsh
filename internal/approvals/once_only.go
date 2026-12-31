@@ -38,6 +38,12 @@ const (
 // and kind are refused after one was denied.
 const DefaultOnceOnlyCooldown = 30 * time.Second
 
+// ErrOnceRefused rejects a once resolution of a request that cannot be allowed
+// once. The user can resolve it with session scope.
+var ErrOnceRefused = errors.New(
+	"this connect cannot be allowed once on a nethelper session; choose session scope",
+)
+
 // ErrOnceOnlyCapacity reports that too many once-only approvals are pending.
 var ErrOnceOnlyCapacity = errors.New("too many pending pane/process approvals")
 
@@ -113,7 +119,22 @@ func (m *Manager) CheckResolution(sessionID, id, scope string, target Scope) err
 	if p == nil || sessionID != "" && p.req.SessionID != sessionID {
 		return nil
 	}
-	return CheckResolutionForKind(p.req.Kind, scope, target)
+	return checkResolutionForRequest(p.req, scope, target)
+}
+
+// checkResolutionForRequest applies the request's own once refusal, then the
+// kind rules.
+func checkResolutionForRequest(req Request, scope string, target Scope) error {
+	if req.OnceRefused {
+		normalized, err := NormalizeResolutionScope(scope)
+		if err != nil {
+			return err
+		}
+		if normalized == ScopeOnce {
+			return ErrOnceRefused
+		}
+	}
+	return CheckResolutionForKind(req.Kind, scope, target)
 }
 
 // CheckResolutionForKind is CheckResolution for a request whose kind is known,
