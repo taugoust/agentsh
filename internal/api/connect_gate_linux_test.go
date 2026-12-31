@@ -3,9 +3,50 @@
 package api
 
 import (
+	"context"
 	"net/netip"
 	"testing"
+	"time"
+
+	"github.com/agentsh/agentsh/internal/approvals"
+	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 )
+
+func TestConnectApproverOnceResolutionIsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		scope string
+		once  bool
+	}{{approvals.ScopeOnce, true}, {approvals.ScopeSession, false}} {
+		mgr := approvals.New("api", 5*time.Second, nil)
+		type result struct {
+			allowed, once bool
+			err           error
+		}
+		done := make(chan result, 1)
+		go func() {
+			allowed, once, err := connectApprover{mgr: mgr}.RequestConnectApproval(
+				context.Background(),
+				unixmon.ConnectApprovalRequest{SessionID: "s1", Target: "192.0.2.1:443"},
+			)
+			done <- result{allowed, once, err}
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(mgr.ListPending()) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: approval never became pending", tc.scope)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !mgr.ResolveWithScope(mgr.ListPending()[0].ID, true, "ok", tc.scope) {
+			t.Fatalf("%s: resolution failed", tc.scope)
+		}
+		res := <-done
+		if res.err != nil || !res.allowed || res.once != tc.once {
+			t.Fatalf("%s: allowed=%v once=%v err=%v, want once=%v",
+				tc.scope, res.allowed, res.once, res.err, tc.once)
+		}
+	}
+}
 
 func TestConnectAllowKeyMatchesBPFLayout(t *testing.T) {
 	v4 := connectAllowKey(7, netip.MustParseAddrPort("192.0.2.1:443"))

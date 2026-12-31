@@ -716,10 +716,11 @@ func isNoEntry(err error) bool {
 		strings.Contains(err.Error(), "not found")
 }
 
-// AddAllowEntry inserts one exact TCP allow entry for key.CgroupID. Unlike
-// PopulateAllowlist it neither locks the cgroup nor replaces other entries, so
-// no deny-all window opens while a connect is held.
-func AddAllowEntry(coll *ebpf.Collection, key AllowKey) error {
+// AddAllowEntry inserts one exact TCP allow entry for key.CgroupID. A once
+// entry is spent by the first connect it matches. Unlike PopulateAllowlist it
+// neither locks the cgroup nor replaces other entries, so no deny-all window
+// opens while a connect is held.
+func AddAllowEntry(coll *ebpf.Collection, key AllowKey, once bool) error {
 	if coll == nil {
 		return fmt.Errorf("nil collection")
 	}
@@ -733,5 +734,9 @@ func AddAllowEntry(coll *ebpf.Collection, key AllowKey) error {
 	if m == nil {
 		return fmt.Errorf("allowlist map missing")
 	}
-	return m.Put(key, uint8(1))
+	value := uint8(1)
+	if once {
+		value = 2
+	}
+	return m.Put(key, value)
 }

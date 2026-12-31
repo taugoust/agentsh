@@ -310,8 +310,12 @@ static __always_inline bool allow(struct ctx_info *info, __u8 protocol) {
     }
 
     __u8 *val = bpf_map_lookup_elem(&allowlist, &key);
-    if (val)
+    if (val) {
+        // Value 2 is a once entry: the first connect it matches spends it.
+        if (*val == 2)
+            bpf_map_delete_elem(&allowlist, &key);
         return true;
+    }
     if (info->dport != 0) {
         key.dport = 0;
         val = bpf_map_lookup_elem(&allowlist, &key);
