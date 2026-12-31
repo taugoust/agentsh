@@ -3,6 +3,7 @@ package composite
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -103,6 +104,21 @@ func TestEventMasksEachCredentialForm(t *testing.T) {
 			[]string{"curl", "-u", "alice:FAKEBASICPASS", "https://example.test"},
 			"FAKEBASICPASS",
 		},
+		{
+			"curl --user=",
+			[]string{"curl", "--user=alice:FAKEEQPASS", "https://example.test"},
+			"FAKEEQPASS",
+		},
+		{
+			"curl -u attached",
+			[]string{"curl", "-ualice:FAKEATTACHPASS", "https://example.test"},
+			"FAKEATTACHPASS",
+		},
+		{
+			"curl --user split",
+			[]string{"curl", "--user", "alice:FAKESPLITPASS", "https://example.test"},
+			"FAKESPLITPASS",
+		},
 		{"--password=", []string{"tool", "--password=FAKEFLAGPASS"}, "FAKEFLAGPASS"},
 		{"slack bot token", []string{"notify", "xoxb-FAKE-FAKE-FAKEFAKEFAKE"}, "FAKE-FAKEFAKEFAKE"},
 		{
@@ -120,5 +136,14 @@ func TestEventMasksEachCredentialForm(t *testing.T) {
 				t.Fatalf("masked event still has %q: %s", tc.secret, got)
 			}
 		})
+	}
+
+	// A -u whose argument is a file name is not a credential and stays as it is.
+	plain := []string{"sort", "-u", "file.txt"}
+	got := eventredact.Event(
+		types.Event{Argv: plain, PayloadCommand: strings.Join(plain, " ")},
+	)
+	if !reflect.DeepEqual(got.Argv, plain) || got.PayloadCommand != "sort -u file.txt" {
+		t.Fatalf("sort -u file.txt was masked: argv=%q payload=%q", got.Argv, got.PayloadCommand)
 	}
 }

@@ -5,6 +5,7 @@ package eventredact
 
 import (
 	"regexp"
+	"strings"
 
 	"github.com/agentsh/agentsh/pkg/types"
 )
@@ -23,8 +24,8 @@ var (
 	)
 	// The password in URL userinfo, as in https://user:pass@host.
 	urlPassword = regexp.MustCompile(`(://[^\s/:@"']+:)[^\s/@"']+@`)
-	// The user:password argument of curl-style -u.
-	basicAuthFlag = regexp.MustCompile(`((?:^|\s)-u\s+)[^\s:"']+:[^\s"']+`)
+	// The user:password argument of curl-style -u and --user, joined or split.
+	basicAuthFlag = regexp.MustCompile(`((?:^|\s)(?:-u\s*|--user[\s=]))[^\s:"']+:[^\s"']+`)
 	// The value of --password=.
 	passwordFlag = regexp.MustCompile(`(--password=)[^\s"']+`)
 	// Known token formats: GitHub (ghp_, gho_, ghs_, ghu_, github_pat_),
@@ -86,8 +87,11 @@ func Event(ev types.Event) types.Event {
 		argv := make([]string, len(ev.Argv))
 		for i, arg := range ev.Argv {
 			argv[i] = maskString(arg)
-			// The argument after -u or --user is the credential itself.
-			if i > 0 && (ev.Argv[i-1] == "-u" || ev.Argv[i-1] == "--user") {
+			// The argument after a separate -u or --user is the credential when it
+			// has the user:password shape. A file name such as sort -u file.txt is
+			// left alone.
+			if i > 0 && (ev.Argv[i-1] == "-u" || ev.Argv[i-1] == "--user") &&
+				strings.Contains(ev.Argv[i], ":") {
 				argv[i] = redacted
 			}
 		}
