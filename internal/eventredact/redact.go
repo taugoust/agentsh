@@ -31,7 +31,8 @@ var (
 	// GitLab (glpat-), sk- style API keys, Slack bot tokens (xox[abprs]-) and
 	// AWS access key IDs (AKIA).
 	tokenValue = regexp.MustCompile(
-		`\b(?:gh[pous]_|github_pat_|glpat-|sk-)[A-Za-z0-9_-]{16,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b`,
+		`\b(?:gh[pous]_|github_pat_|glpat-|sk-)[A-Za-z0-9_-]{16,}|` +
+			`\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b`,
 	)
 )
 
