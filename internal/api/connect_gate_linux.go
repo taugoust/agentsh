@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
 
@@ -105,9 +106,9 @@ type connectApprover struct {
 func (c connectApprover) RequestConnectApproval(
 	ctx context.Context,
 	req unixmon.ConnectApprovalRequest,
-) (bool, error) {
+) (allowed, once bool, err error) {
 	if c.mgr == nil {
-		return false, nil
+		return false, false, nil
 	}
 	res, err := c.mgr.RequestApproval(ctx, approvals.Request{
 		ID:        "approval-" + uuid.NewString(),
@@ -125,9 +126,9 @@ func (c connectApprover) RequestConnectApproval(
 		Origin: &approvals.Origin{PID: req.PID},
 	})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return res.Approved, nil
+	return res.Approved, res.Approved && res.Scope == approvals.ScopeOnce, nil
 }
 
 // localConnectSink writes exact entries into a direct-root eBPF collection.
@@ -136,8 +137,8 @@ type localConnectSink struct {
 	cgroupID uint64
 }
 
-func (s localConnectSink) AllowConnect(_ context.Context, dst netip.AddrPort) error {
-	return ebpftrace.AddAllowEntry(s.coll, connectAllowKey(s.cgroupID, dst))
+func (s localConnectSink) AllowConnect(_ context.Context, dst netip.AddrPort, once bool) error {
+	return ebpftrace.AddAllowEntry(s.coll, connectAllowKey(s.cgroupID, dst), once)
 }
 
 // connectAllowKey builds the exact TCP key that the BPF connect hook looks up.
@@ -162,7 +163,14 @@ type helperConnectSink struct {
 	tmpl   nethelper.UpdatePolicyMapRequest
 }
 
-func (s helperConnectSink) AllowConnect(ctx context.Context, dst netip.AddrPort) error {
+// errNethelperOnce is the visible reason for a once allow. The helper's policy
+// map has no once entries, so the connect is denied instead of left allowed.
+var errNethelperOnce = errors.New("once approval needs nethelper once entries")
+
+func (s helperConnectSink) AllowConnect(ctx context.Context, dst netip.AddrPort, once bool) error {
+	if once {
+		return errNethelperOnce
+	}
 	req := s.tmpl
 	req.RequestID = uuid.NewString()
 	req.Allow = []nethelper.PolicyMapEntry{{

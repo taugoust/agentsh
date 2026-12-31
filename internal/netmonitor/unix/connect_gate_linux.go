@@ -33,15 +33,20 @@ type ConnectApprovalRequest struct {
 	Argv0     string
 }
 
-// ConnectApprover resolves a held connect() through the approvals manager.
+// ConnectApprover resolves a held connect() through the approvals manager. Once
+// reports an approval that covers only this connect.
 type ConnectApprover interface {
-	RequestConnectApproval(ctx context.Context, req ConnectApprovalRequest) (bool, error)
+	RequestConnectApproval(
+		ctx context.Context,
+		req ConnectApprovalRequest,
+	) (allowed, once bool, err error)
 }
 
-// ConnectAllowSink adds one session-scoped exact TCP allow entry to the eBPF
-// connect gate without resetting the session's other policy state.
+// ConnectAllowSink adds one exact TCP allow entry to the eBPF connect gate
+// without resetting the session's other policy state. A once entry is spent by
+// the first connect it matches.
 type ConnectAllowSink interface {
-	AllowConnect(ctx context.Context, dst netip.AddrPort) error
+	AllowConnect(ctx context.Context, dst netip.AddrPort, once bool) error
 }
 
 // ConnectGate decides held inet TCP connect() notifications; no sink means continue.
@@ -146,7 +151,7 @@ func handleConnectNotification(
 
 	loopback := dst.Addr().IsLoopback()
 	dec := pol.CheckNetworkIP("", net.IP(dst.Addr().AsSlice()), int(dst.Port()))
-	allow := false
+	allow, once := false, false
 	switch dec.EffectiveDecision {
 	case types.DecisionAllow, types.DecisionAudit:
 		if loopback {
@@ -163,7 +168,7 @@ func handleConnectNotification(
 		actx, stop, stale := fileNotificationApprovalContext(
 			ctx, productionFileNotificationOps, int(fd), req.ID,
 		)
-		allow = g.approve(actx, req.Pid, dst, dec)
+		allow, once = g.approve(actx, req.Pid, dst, dec)
 		stop()
 		if stale.Load() {
 			return true
@@ -171,12 +176,12 @@ func handleConnectNotification(
 	}
 	reason := ""
 	if allow {
-		if err := sink.AllowConnect(ctx, dst); err != nil {
+		if err := sink.AllowConnect(ctx, dst, once); err != nil {
 			slog.Warn("connect gate: allow entry failed; denying",
 				"session_id", g.sessionID, "dst", dst, "error", err)
 			reason = err.Error()
 			allow = false
-		} else {
+		} else if !once {
 			g.mu.Lock()
 			g.allowed[dst] = struct{}{}
 			g.mu.Unlock()
@@ -197,15 +202,15 @@ func (g *ConnectGate) approve(
 	pid uint32,
 	dst netip.AddrPort,
 	dec policy.Decision,
-) bool {
+) (allow, once bool) {
 	if g.approver == nil {
-		return false
+		return false, false
 	}
 	dir := filepath.Join("/proc", fmt.Sprint(pid))
 	exe, _ := os.Readlink(filepath.Join(dir, "exe"))
 	cmdline, _ := os.ReadFile(filepath.Join(dir, "cmdline"))
 	argv0, _, _ := strings.Cut(string(cmdline), "\x00")
-	res, err := g.approver.RequestConnectApproval(ctx, ConnectApprovalRequest{
+	allowed, once, err := g.approver.RequestConnectApproval(ctx, ConnectApprovalRequest{
 		SessionID: g.sessionID,
 		PID:       int(pid),
 		Target:    dst.String(),
@@ -215,7 +220,10 @@ func (g *ConnectGate) approve(
 		Program:   exe,
 		Argv0:     argv0,
 	})
-	return err == nil && res
+	if err != nil {
+		return false, false
+	}
+	return allowed, once
 }
 
 // emitDecision publishes one held decision after the kernel has been answered.
