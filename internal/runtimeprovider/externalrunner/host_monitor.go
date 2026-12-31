@@ -169,6 +169,20 @@ func RunHostMonitorWithStartupGate(ctx context.Context, stateDir string, gateFD,
 	return runHostMonitor(ctx, stateDir, productionHostMonitorDeps(), journal)
 }
 
+// hasEarlierReadyLaunch reports whether an earlier launch of the session reached
+// readiness. Readiness publishes ControlPlaneSnapshot metadata, which the
+// never-started Goal probe reads as its absence record.
+func hasEarlierReadyLaunch(stateDir, sessionID string) (bool, error) {
+	_, _, err := detached.ReadMetadataFromRoot(filepath.Dir(stateDir), sessionID)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
 func runHostMonitor(
 	ctx context.Context,
 	stateDir string,
@@ -322,11 +336,17 @@ func runHostMonitor(
 	}
 	// A launch that never reached guest readiness has no Git Draft to finalize.
 	// Once its terminal failed status is durable, remove its exact volume and
-	// session artifacts so Goal cleanup can prove they are gone.
+	// session artifacts so Goal cleanup can prove they are gone. A resumed or
+	// relaunched session reuses its volume and state dir, so the cleanup is only
+	// for a session that never had a ready launch.
 	removeUnreadyWorkspace := func() error {
 		if !volumeRequired || volume == nil || status.Guest != nil ||
 			status.State != HostMonitorFailed {
 			return nil
+		}
+		ready, err := hasEarlierReadyLaunch(stateDir, request.SessionID)
+		if err != nil || ready {
+			return err
 		}
 		volumeRequest := WorkspaceVolumeRequest{
 			StateDir: stateDir, SessionID: request.SessionID,
