@@ -16,59 +16,71 @@ import (
 	"github.com/google/uuid"
 )
 
-// connectGates shares one held-connect gate per session. The notify loop and
-// the eBPF setup start at different times, so the setup publishes its sink on
-// the gate the loop already holds.
+// connectGates holds one held-connect gate per command. A command's notify loop
+// and its eBPF setup start at different times, so the setup publishes its sink
+// on the gate the loop holds. The sink is the command's own cgroup, so
+// concurrent commands of one session must not share a gate.
 var connectGates = struct {
 	sync.Mutex
-	byID map[string]*unixmon.ConnectGate
-}{byID: map[string]*unixmon.ConnectGate{}}
+	byKey map[connectGateKey]*unixmon.ConnectGate
+}{byKey: map[connectGateKey]*unixmon.ConnectGate{}}
+
+type connectGateKey struct{ sessionID, cmdID string }
 
 func connectGateFor(
-	sessionID string,
+	sessionID, cmdID string,
 	mgr *approvals.Manager,
 	emit unixmon.Emitter,
 ) *unixmon.ConnectGate {
 	connectGates.Lock()
 	defer connectGates.Unlock()
-	g := connectGates.byID[sessionID]
+	k := connectGateKey{sessionID, cmdID}
+	g := connectGates.byKey[k]
 	if g == nil {
 		g = unixmon.NewConnectGate(sessionID, connectApprover{mgr: mgr}, emit)
-		connectGates.byID[sessionID] = g
+		connectGates.byKey[k] = g
 	}
 	return g
 }
 
-// connectGateDetach clears the sink on eBPF teardown; the gate stays registered.
-func connectGateDetach(app *App, sessionID string, emit storeEmitter) {
-	connectGateFor(sessionID, app.approvals, emit).Attach(nil, "", nil)
+// connectGateRelease clears the command's sink and drops its gate. eBPF
+// teardown and the end of the notify loop both call it.
+func connectGateRelease(sessionID, cmdID string) {
+	connectGates.Lock()
+	k := connectGateKey{sessionID, cmdID}
+	g := connectGates.byKey[k]
+	delete(connectGates.byKey, k)
+	connectGates.Unlock()
+	if g != nil {
+		g.Attach(nil, "", nil)
+	}
 }
 
 // connectGateAttachLocal publishes the direct-root sink after the cgroup's
 // allowlist is populated and default-deny.
 func connectGateAttachLocal(
 	app *App,
-	sessionID string,
+	sessionID, cmdID string,
 	emit storeEmitter,
 	coll *ebpf.Collection,
 	cgroupID uint64,
 	cgroupDir string,
 	proxies []ebpftrace.AllowKey,
 ) {
-	connectGateFor(sessionID, app.approvals, emit).Attach(
+	connectGateFor(sessionID, cmdID, app.approvals, emit).Attach(
 		localConnectSink{coll: coll, cgroupID: cgroupID}, cgroupDir, allowKeyAddrPorts(proxies))
 }
 
 // connectGateAttachHelper installs the nethelper sink for a default-deny session.
 func connectGateAttachHelper(
 	app *App,
-	sessionID string,
+	sessionID, cmdID string,
 	emit storeEmitter,
 	client *nethelper.Client,
 	tmpl nethelper.UpdatePolicyMapRequest,
 	proxies []nethelper.PolicyMapEntry,
 ) {
-	connectGateFor(sessionID, app.approvals, emit).Attach(
+	connectGateFor(sessionID, cmdID, app.approvals, emit).Attach(
 		helperConnectSink{
 			client: client,
 			tmpl:   tmpl,

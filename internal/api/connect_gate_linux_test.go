@@ -121,3 +121,21 @@ func TestConnectAllowKeyMatchesBPFLayout(t *testing.T) {
 		t.Fatalf("mapped key = %+v, want AF_INET6 family", mapped)
 	}
 }
+
+// Each command has its own gate, because its sink adds entries for that
+// command's cgroup. Release drops the gate so the next lookup starts fresh.
+func TestConnectGatePerCommand(t *testing.T) {
+	a := connectGateFor("s1", "cmd-a", nil, nil)
+	if b := connectGateFor("s1", "cmd-b", nil, nil); a == b {
+		t.Fatal("two commands of one session share a gate")
+	}
+	if again := connectGateFor("s1", "cmd-a", nil, nil); again != a {
+		t.Fatal("one command got two gates")
+	}
+	connectGateRelease("s1", "cmd-a")
+	connectGateRelease("s1", "cmd-b")
+	if fresh := connectGateFor("s1", "cmd-a", nil, nil); fresh == a {
+		t.Fatal("released gate was reused")
+	}
+	connectGateRelease("s1", "cmd-a")
+}

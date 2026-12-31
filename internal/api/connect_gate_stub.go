@@ -10,15 +10,15 @@ import (
 
 // Without the cgo notify loop these hooks are no-ops.
 
-func connectGateDetach(*App, string, storeEmitter) {}
+func connectGateRelease(string, string) {}
 
 func connectGateAttachLocal(
-	*App, string, storeEmitter, *ebpf.Collection, uint64, string, []ebpftrace.AllowKey,
+	*App, string, string, storeEmitter, *ebpf.Collection, uint64, string, []ebpftrace.AllowKey,
 ) {
 }
 
 func connectGateAttachHelper(
-	*App, string, storeEmitter, *nethelper.Client, nethelper.UpdatePolicyMapRequest,
+	*App, string, string, storeEmitter, *nethelper.Client, nethelper.UpdatePolicyMapRequest,
 	[]nethelper.PolicyMapEntry,
 ) {
 }
