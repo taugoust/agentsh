@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -98,21 +99,34 @@ func PrepareInputBundle(ctx context.Context, git, repository, output string) (In
 			"linked Git worktrees are unsupported for autonomous Drafts",
 		)
 	}
+	// Ignored files are not Draft inputs: the input is built from the baseline
+	// commit's Git objects, so they are not listed and not refused here.
 	status, err := run(
 		repository,
 		false,
 		"status",
 		"--porcelain=v2",
+		"-z",
 		"--untracked-files=all",
-		"--ignored=matching",
 	)
 	if err != nil {
 		return InputReport{}, err
 	}
-	if strings.TrimSpace(status) != "" {
-		return InputReport{}, fmt.Errorf(
-			"autonomous Drafts require a clean repository without untracked or ignored files",
-		)
+	var untracked []string
+	for _, record := range strings.Split(status, "\x00") {
+		if record == "" {
+			continue
+		}
+		path, isUntracked := strings.CutPrefix(record, "? ")
+		if !isUntracked {
+			return InputReport{}, fmt.Errorf(
+				"autonomous Drafts require a clean repository without uncommitted changes",
+			)
+		}
+		untracked = append(untracked, path)
+	}
+	if len(untracked) > 0 {
+		return InputReport{}, untrackedPathsError(untracked)
 	}
 	sparse, _ := run(repository, true, "config", "--bool", "core.sparseCheckout")
 	if strings.TrimSpace(sparse) == "true" {
@@ -222,6 +236,24 @@ func PrepareInputBundle(ctx context.Context, git, repository, output string) (In
 		SHA256:         "sha256:" + hex.EncodeToString(hasher.Sum(nil)),
 		Size:           size,
 	}, nil
+}
+
+// untrackedPathsError names up to five untracked paths so the user can act on them.
+func untrackedPathsError(paths []string) error {
+	const maxNamed = 5
+	shown := paths
+	if len(shown) > maxNamed {
+		shown = shown[:maxNamed]
+	}
+	quoted := make([]string, 0, len(shown))
+	for _, path := range shown {
+		quoted = append(quoted, strconv.Quote(path))
+	}
+	message := "autonomous Drafts refuse untracked files: " + strings.Join(quoted, ", ")
+	if extra := len(paths) - len(shown); extra > 0 {
+		message += fmt.Sprintf(" (and %d more)", extra)
+	}
+	return errors.New(message)
 }
 
 func pathsOverlap(left, right string) bool {
