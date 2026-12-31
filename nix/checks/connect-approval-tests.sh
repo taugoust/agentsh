@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+go test ./internal/netmonitor/unix -run '^(TestParseInetSockaddr|TestConnectGate|TestParseProcNetAddr|TestOwnsLoopbackListener)'
+go test ./internal/approvals -run '^TestOnceRefused'
+go test ./internal/api -run '^(TestConnectApprover|TestHelperConnectSink|TestConnectAllowKey)'
+go test ./internal/nethelper -run '^TestOnceEntryIsAddPolicyEntryOnly$'
+# The eBPF map tests skip where BPF map creation is denied, as in the build sandbox.
+go test ./internal/netmonitor/ebpf -run '^(TestAddAllowEntry|TestPinnedAllowlistAcceptsPendingOnceEntry)'

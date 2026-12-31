@@ -163,7 +163,14 @@ func handleConnectNotification(
 	switch dec.EffectiveDecision {
 	case types.DecisionAllow, types.DecisionAudit:
 		if loopback {
-			// An explicit loopback rule keeps today's eBPF-only path.
+			// An explicit loopback rule leaves the decision to eBPF. An owned listener
+			// also gets a once entry: a proxy-required allowlist has no loopback rule.
+			if ownsLoopbackListener(dst, cgroupDir) {
+				if err := sink.AllowConnect(ctx, dst, true); err != nil {
+					slog.Debug("connect gate: owned loopback entry failed",
+						"session_id", g.sessionID, "dst", dst, "error", err)
+				}
+			}
 			cont()
 			return true
 		}

@@ -570,7 +570,7 @@ func (m *Manager) resolveDecisionForSession(
 		}
 		return p, terminal, nil, false
 	}
-	if checkResolutionForRequest(p.req, scope, target) != nil {
+	if checkResolutionForRequest(p.req, approved, scope, target) != nil {
 		return nil, terminalResolution{}, nil, false
 	}
 	if IsCommandRunScope(target) {

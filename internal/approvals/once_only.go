@@ -106,11 +106,16 @@ func onceOnlyResolutionError(scope string, target Scope) error {
 	return nil
 }
 
-// CheckResolution reports why resolving the pending approval id with scope and
-// target would be rejected. sessionID restricts the lookup when non-empty. It
+// CheckResolution reports why resolving the pending approval id with approved,
+// scope and target would be rejected. sessionID restricts the lookup when non-empty. It
 // returns nil when the approval is not pending so callers keep their
 // not-found handling.
-func (m *Manager) CheckResolution(sessionID, id, scope string, target Scope) error {
+func (m *Manager) CheckResolution(
+	sessionID, id string,
+	approved bool,
+	scope string,
+	target Scope,
+) error {
 	if m == nil || id == "" {
 		return nil
 	}
@@ -120,13 +125,13 @@ func (m *Manager) CheckResolution(sessionID, id, scope string, target Scope) err
 	if p == nil || sessionID != "" && p.req.SessionID != sessionID {
 		return nil
 	}
-	return checkResolutionForRequest(p.req, scope, target)
+	return checkResolutionForRequest(p.req, approved, scope, target)
 }
 
-// checkResolutionForRequest applies the request's own once refusal, then the
-// kind rules.
-func checkResolutionForRequest(req Request, scope string, target Scope) error {
-	if req.OnceRefused {
+// checkResolutionForRequest applies the request's own once refusal, which
+// refuses only an approval so a once denial still works, then the kind rules.
+func checkResolutionForRequest(req Request, approved bool, scope string, target Scope) error {
+	if req.OnceRefused && approved {
 		normalized, err := NormalizeResolutionScope(scope)
 		if err != nil {
 			return err

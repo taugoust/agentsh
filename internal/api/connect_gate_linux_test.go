@@ -42,6 +42,10 @@ func TestConnectApproverOnceResolutionIsOnce(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		// The destination scope is what lets a client offer a session allow.
+		if key := mgr.ListPending()[0].Fields["scope_key"]; key != "network:192.0.2.1:443" {
+			t.Fatalf("%s: scope_key = %v", tc.scope, key)
+		}
 		if !mgr.ResolveWithScope(mgr.ListPending()[0].ID, true, "ok", tc.scope) {
 			t.Fatalf("%s: resolution failed", tc.scope)
 		}

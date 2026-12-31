@@ -90,15 +90,15 @@ func (d *decisionLog) Publish(ev types.Event) {
 	d.allowed = append(d.allowed, ev.Policy.EffectiveDecision == types.DecisionAllow)
 }
 
-// A held connect to a loopback listener this session owns is allowed once
-// without approval. When the owner has gone, the same connect is not allowed
-// and goes to approval.
-func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
+// loopbackConnect listens on 127.0.0.1 and returns a function that hands a
+// held connect() to that listener to the gate under a one-rule policy.
+func loopbackConnect(t *testing.T, decision string) func(*ConnectGate) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("loopback listener unavailable: %v", err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	dst := netip.MustParseAddrPort(ln.Addr().String())
 	inodes, err := listenerInodes(dst)
 	if err != nil || len(inodes) == 0 {
@@ -107,14 +107,13 @@ func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
 	if _, err := socketHolders(inodes); err != nil {
 		t.Skipf("cannot read every process fd table: %v", err)
 	}
-
 	engine, err := policy.NewEngine(&policy.Policy{
 		Version: 1,
 		Name:    "loopback",
 		NetworkRules: []policy.NetworkRule{{
-			Name:     "loopback-approve",
+			Name:     "loopback-" + decision,
 			CIDRs:    []string{"127.0.0.0/8"},
-			Decision: "approve",
+			Decision: decision,
 		}},
 	}, true, false)
 	if err != nil {
@@ -124,23 +123,13 @@ func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(sock)
-
+	t.Cleanup(func() { unix.Close(sock) })
 	raw := make([]byte, 16)
 	binary.NativeEndian.PutUint16(raw[:2], unix.AF_INET)
 	binary.BigEndian.PutUint16(raw[2:4], dst.Port())
 	a4 := dst.Addr().As4()
 	copy(raw[4:8], a4[:])
-
-	sink := &recordingSink{}
-	approver := &refusingApprover{}
-	log := &decisionLog{}
-	own := t.TempDir()
-	writeProcs(t, own, strconv.Itoa(os.Getpid()))
-	g := NewConnectGate("s1", approver, log)
-	g.Attach(sink, own, nil)
-
-	connect := func() {
+	return func(g *ConnectGate) {
 		req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
 		req.Data.Args = []uint64{
 			uint64(sock),
@@ -149,8 +138,22 @@ func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
 		}
 		handleConnectNotification(context.Background(), seccomp.ScmpFd(-1), req, g, engine)
 	}
+}
 
-	connect()
+// A held connect to a loopback listener this session owns is allowed once
+// without approval. When the owner has gone, the same connect is not allowed
+// and goes to approval.
+func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
+	connect := loopbackConnect(t, "approve")
+	sink := &recordingSink{}
+	approver := &refusingApprover{}
+	log := &decisionLog{}
+	own := t.TempDir()
+	writeProcs(t, own, strconv.Itoa(os.Getpid()))
+	g := NewConnectGate("s1", approver, log)
+	g.Attach(sink, own, nil)
+
+	connect(g)
 	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 ||
 		len(log.allowed) != 1 || !log.allowed[0] {
 		t.Fatalf("owned connect: once=%v asked=%d allowed=%v",
@@ -158,10 +161,34 @@ func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
 	}
 
 	g.Attach(sink, t.TempDir(), nil)
-	connect()
+	connect(g)
 	if approver.asked != 1 || len(sink.once) != 1 ||
 		len(log.allowed) != 2 || log.allowed[1] {
 		t.Fatalf("connect after owner gone: once=%v asked=%d allowed=%v",
 			sink.once, approver.asked, log.allowed)
+	}
+}
+
+// An explicit loopback allow rule also gives an owned listener a once entry,
+// because a proxy-required allowlist holds no loopback rule. A listener the
+// session does not own keeps the eBPF-only path and gets no entry.
+func TestConnectGateLoopbackAllowRuleAddsOwnedOnceEntry(t *testing.T) {
+	connect := loopbackConnect(t, "allow")
+	sink := &recordingSink{}
+	approver := &refusingApprover{}
+	own := t.TempDir()
+	writeProcs(t, own, strconv.Itoa(os.Getpid()))
+	g := NewConnectGate("s1", approver, nil)
+	g.Attach(sink, own, nil)
+
+	connect(g)
+	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 {
+		t.Fatalf("owned connect: once=%v asked=%d", sink.once, approver.asked)
+	}
+
+	g.Attach(sink, t.TempDir(), nil)
+	connect(g)
+	if len(sink.once) != 1 || approver.asked != 0 {
+		t.Fatalf("foreign connect: once=%v asked=%d", sink.once, approver.asked)
 	}
 }

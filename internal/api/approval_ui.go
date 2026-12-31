@@ -291,6 +291,7 @@ func (ui *approvalUIEndpoint) handleRequest(req approvalUIRequest) approvalUIRes
 		if err := ui.app.approvals.CheckResolution(
 			ui.sessionID,
 			id,
+			approved,
 			scope,
 			target,
 		); err != nil {

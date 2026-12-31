@@ -1312,6 +1312,7 @@ func (s *grpcServer) ResolveApproval(
 	if err := s.app.approvals.CheckResolution(
 		"",
 		id,
+		approved,
 		scope,
 		approvals.Scope{},
 	); err != nil {

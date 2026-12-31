@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"sync"
 
@@ -97,7 +98,8 @@ func policyEntryAddrPorts(entries []nethelper.PolicyMapEntry) []netip.AddrPort {
 }
 
 // connectApprover raises a network approval for a held connect() through the
-// approvals manager. Without a manager it denies.
+// approvals manager. The request carries the destination's network scope so it
+// can be allowed for the session. Without a manager it denies.
 type connectApprover struct {
 	mgr *approvals.Manager
 }
@@ -109,7 +111,11 @@ func (c connectApprover) RequestConnectApproval(
 	if c.mgr == nil {
 		return false, false, nil
 	}
-	res, err := c.mgr.RequestApproval(ctx, approvals.Request{
+	scope, ok := approvals.NewNetworkScopeFromTarget(req.Target, 0)
+	if !ok {
+		return false, false, fmt.Errorf("connect target %q has no network scope", req.Target)
+	}
+	res, err := c.mgr.RequestApprovalScoped(ctx, approvals.Request{
 		ID:        "approval-" + uuid.NewString(),
 		SessionID: req.SessionID,
 		Kind:      "network",
@@ -124,7 +130,7 @@ func (c connectApprover) RequestConnectApproval(
 		},
 		Origin:      &approvals.Origin{PID: req.PID},
 		OnceRefused: req.OnceRefused,
-	})
+	}, scope)
 	if err != nil {
 		return false, false, err
 	}
