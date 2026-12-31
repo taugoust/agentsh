@@ -66,6 +66,10 @@ type FilePolicyDecision struct {
 	// approval manager apply its default.
 	ApprovalTimeout time.Duration
 
+	// ExactApproval asks that only an approval of this exact file answers
+	// the request, as policy.Decision.ExactApproval does.
+	ExactApproval bool
+
 	// RuleIndex identifies the matched rule when names are not unique, as
 	// policy.Decision.FileRuleIndex does. Zero means it is not known.
 	RuleIndex int

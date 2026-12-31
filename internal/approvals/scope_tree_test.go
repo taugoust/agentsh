@@ -65,4 +65,12 @@ func TestFileTreeScopedDecisionMatchesSubtreeAndRule(t *testing.T) {
 	if _, ok := m.CheckScoped(context.Background(), "s1", "cmd4", outside); ok {
 		t.Fatal("tree approval must not match sibling directories")
 	}
+
+	write, ok := NewFileScopeWithRule("write", "/workspace/vendor/README.md", "outside-read")
+	if !ok {
+		t.Fatal("NewFileScopeWithRule write returned !ok")
+	}
+	if _, ok := m.CheckScoped(context.Background(), "s1", "cmd5", write); ok {
+		t.Fatal("read tree approval must not cover a write")
+	}
 }

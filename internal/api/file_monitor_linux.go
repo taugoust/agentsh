@@ -50,6 +50,7 @@ func (w *filePolicyEngineWrapper) CheckFile(
 		Message:           dec.Message,
 		CacheOutcome:      unixmon.FileApprovalCacheNotApplicable,
 		ApprovalTimeout:   dec.ApprovalTimeout,
+		ExactApproval:     dec.ExactApproval,
 	}
 	if dec.PolicyDecision != types.DecisionApprove ||
 		dec.EffectiveDecision != types.DecisionApprove {
@@ -63,7 +64,7 @@ func (w *filePolicyEngineWrapper) CheckFile(
 		out.CacheOutcome = unixmon.FileApprovalCacheUnsupported
 		return out
 	}
-	scope, ok := fileApprovalScope(operation, path, dec.Rule)
+	scope, ok, _ := fileApprovalScopeOptions(operation, path, dec.Rule, dec.ExactApproval)
 	if !ok {
 		out.EffectiveDecision = string(types.DecisionDeny)
 		out.CacheOutcome = unixmon.FileApprovalCacheUnsupported
@@ -111,7 +112,9 @@ func (w *filePolicyEngineWrapper) ResolveFileApproval(
 		out.CacheOutcome = unixmon.FileApprovalCacheUnsupported
 		return out, nil
 	}
-	scope, ok, scopeOptions := fileApprovalScopeOptions(operation, path, prepared.Rule)
+	scope, ok, scopeOptions := fileApprovalScopeOptions(
+		operation, path, prepared.Rule, prepared.ExactApproval,
+	)
 	if !ok || prepared.ApprovalScopeKey == "" || scope.Key != prepared.ApprovalScopeKey {
 		out.EffectiveDecision = string(types.DecisionDeny)
 		out.CacheOutcome = unixmon.FileApprovalCacheUnsupported
