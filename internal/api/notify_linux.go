@@ -362,6 +362,7 @@ func startNotifyHandler(
 		approvalsMgr,
 		sess,
 		sess,
+		nil,
 		expectedWrapperPID,
 		compositionControlRoot,
 		compositionSetup,
@@ -385,6 +386,7 @@ func startNotifyHandlerForState(
 	approvalsMgr *approvals.Manager,
 	sess *session.Session,
 	runtimeState session.CommandRuntimeState,
+	ownSocketRoots []commandOwnSocketRoot,
 	expectedWrapperPID int,
 	compositionControlRoot string,
 	compositionSetup *os.File,
@@ -777,9 +779,14 @@ func startNotifyHandlerForState(
 				cmdID = runtimeState.CurrentCommandID()
 			}
 			gate := connectGateFor(sessID, cmdID, approvalsMgr, emitter)
+			roots := make([]unixmon.OwnSocketRoot, 0, len(ownSocketRoots))
+			for _, root := range ownSocketRoots {
+				roots = append(roots, unixmon.OwnSocketRoot{Path: root.Path, Source: root.Source})
+			}
 			unixmon.ServeNotifyWithExecve(
 				ctx, notifyFD, sessID, pol, emitter, h, fileHandler, bl,
 				unixmon.WithConnectGate(gate),
+				unixmon.WithOwnSocketRoots(roots),
 			)
 			connectGateRelease(sessID, cmdID)
 			slog.Debug("ServeNotifyWithExecve returned", "session_id", sessID)

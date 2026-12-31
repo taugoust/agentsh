@@ -23,5 +23,6 @@ func connectGateAttachHelper(
 	*App, string, string, storeEmitter, *policy.Engine, *nethelper.Client,
 	nethelper.UpdatePolicyMapRequest,
 	[]nethelper.PolicyMapEntry,
+	bool,
 ) {
 }

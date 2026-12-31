@@ -292,6 +292,53 @@ func TestConnectGateLocalAllowRuleAddsOnlyOwnedOnceEntry(t *testing.T) {
 	}
 }
 
+// eventLog keeps every emitted connect event.
+type eventLog struct{ events []types.Event }
+
+func (e *eventLog) AppendEvent(context.Context, types.Event) error { return nil }
+
+func (e *eventLog) Publish(ev types.Event) { e.events = append(e.events, ev) }
+
+// With a proxy-only allowlist the eBPF hook refuses an unowned local listener
+// without a word, so the gate refuses it itself under an allow rule and
+// records why for the command. An owned listener still gets its once entry.
+func TestConnectGateProxyOnlyRefusesUnownedLocalWithReason(t *testing.T) {
+	withOnceTTL(t, time.Hour)
+	connect := loopbackConnect(t, "allow")
+	sink := &recordingSink{}
+	approver := &refusingApprover{}
+	events := &eventLog{}
+	cl := &classifier{target: netmonitor.TargetForeign}
+	g := NewCommandConnectGate("s1", "cmd-1", approver, events)
+	g.AttachProxyOnly(sink, cl.classify, nil)
+
+	connect.run(g)
+	if len(sink.once) != 0 || approver.asked != 0 || sink.revoked != 1 || len(events.events) != 1 {
+		t.Fatalf("foreign connect: once=%v asked=%d revoked=%d events=%d",
+			sink.once, approver.asked, sink.revoked, len(events.events))
+	}
+	ev := events.events[0]
+	if ev.Type != "net_connect" || ev.CommandID != "cmd-1" || ev.Remote != connect.dst.String() ||
+		ev.Policy.EffectiveDecision != types.DecisionDeny ||
+		ev.Fields["reason"] != unownedLocalReason {
+		t.Fatalf("foreign connect event: %+v", ev)
+	}
+
+	cl.target = netmonitor.TargetOwned
+	connect.run(g)
+	if len(sink.once) != 1 || !sink.once[0] || len(events.events) != 1 {
+		t.Fatalf("owned connect: once=%v events=%d", sink.once, len(events.events))
+	}
+
+	// Without proxy-only mode the hook decides an unowned listener, as before.
+	plain := NewConnectGate("s1", approver, events)
+	plain.Attach(sink, (&classifier{target: netmonitor.TargetForeign}).classify, nil)
+	connect.run(plain)
+	if len(events.events) != 1 || approver.asked != 0 {
+		t.Fatalf("plain gate: events=%d asked=%d", len(events.events), approver.asked)
+	}
+}
+
 // A socket that is already connected fails connect() before the eBPF hook, so
 // it gets no once entry that would stay pending.
 func TestConnectGateNoOnceEntryForConnectedSocket(t *testing.T) {

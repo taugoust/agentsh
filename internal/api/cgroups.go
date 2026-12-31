@@ -1179,7 +1179,7 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 			ProtocolVersion: nethelper.CurrentProtocolVersion, SessionID: sessionID,
 			CgroupID: regResp.CgroupID, CgroupPath: cgroupPath, Mode: mode, DefaultDeny: true,
 		}
-		connectGateAttachHelper(app, sessionID, cmdID, emit, pol, client, tmpl, allow)
+		connectGateAttachHelper(app, sessionID, cmdID, emit, pol, client, tmpl, allow, strictSetup)
 	}
 
 	helperWarnings := append([]string{}, regResp.Warnings...)

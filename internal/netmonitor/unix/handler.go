@@ -454,7 +454,9 @@ func ServeNotifyWithExecve(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				verdict := evaluateUnixSocket(pol, ctxReq.PID, path, abstract, op)
+				verdict := evaluateUnixSocketOwned(
+					pol, ctxReq.PID, path, abstract, op, so.ownSocketRoots,
+				)
 				allow = verdict.Allowed()
 				if !allow {
 					errno = int32(verdict.Errno)

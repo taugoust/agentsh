@@ -63,11 +63,18 @@ type onceRefuser interface {
 // ConnectGate decides held inet TCP connect() notifications; no sink means continue.
 type ConnectGate struct {
 	sessionID string
+	// commandID attributes the gate's events to its command, so the
+	// command's exec response reports its refused connects.
+	commandID string
 	approver  ConnectApprover
 	emit      Emitter
 	mu        sync.Mutex
 	sink      ConnectAllowSink
 	classify  func(netip.AddrPort) netmonitor.LocalTarget
+	// proxyOnly is set when the eBPF allowlist admits no local destination
+	// but the proxies and the gate's own entries, so the hook refuses every
+	// local connect the gate continues without an entry.
+	proxyOnly bool
 	// proxies are the session's proxy endpoints, which are always allowed.
 	proxies map[netip.AddrPort]struct{}
 	// allowed are remote destinations allowed for the session.
@@ -80,8 +87,19 @@ type ConnectGate struct {
 
 // NewConnectGate returns a gate for one session.
 func NewConnectGate(sessionID string, approver ConnectApprover, emit Emitter) *ConnectGate {
+	return NewCommandConnectGate(sessionID, "", approver, emit)
+}
+
+// NewCommandConnectGate returns a gate for one command of a session. Its
+// events carry the command ID.
+func NewCommandConnectGate(
+	sessionID, commandID string,
+	approver ConnectApprover,
+	emit Emitter,
+) *ConnectGate {
 	return &ConnectGate{
 		sessionID: sessionID,
+		commandID: commandID,
 		approver:  approver,
 		emit:      emit,
 		proxies:   make(map[netip.AddrPort]struct{}),
@@ -99,9 +117,30 @@ func (g *ConnectGate) Attach(
 	classify func(netip.AddrPort) netmonitor.LocalTarget,
 	proxies []netip.AddrPort,
 ) {
+	g.attach(s, classify, proxies, false)
+}
+
+// AttachProxyOnly is Attach for a sink whose allowlist admits no local
+// destination but the proxies and the gate's own entries. The gate then
+// refuses a connect to a local listener the session does not own itself,
+// which the eBPF hook would refuse, and records why.
+func (g *ConnectGate) AttachProxyOnly(
+	s ConnectAllowSink,
+	classify func(netip.AddrPort) netmonitor.LocalTarget,
+	proxies []netip.AddrPort,
+) {
+	g.attach(s, classify, proxies, true)
+}
+
+func (g *ConnectGate) attach(
+	s ConnectAllowSink,
+	classify func(netip.AddrPort) netmonitor.LocalTarget,
+	proxies []netip.AddrPort,
+	proxyOnly bool,
+) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.sink, g.classify = s, classify
+	g.sink, g.classify, g.proxyOnly = s, classify, proxyOnly && s != nil
 	for _, p := range proxies {
 		g.proxies[p] = struct{}{}
 	}
@@ -290,7 +329,7 @@ func handleConnectNotification(
 		return false
 	}
 	g.mu.Lock()
-	sink, classify := g.sink, g.classify
+	sink, classify, proxyOnly := g.sink, g.classify, g.proxyOnly
 	_, proxy := g.proxies[dst]
 	_, known := g.allowed[dst]
 	g.mu.Unlock()
@@ -373,6 +412,13 @@ func handleConnectNotification(
 			// An allow rule never adds a direct entry for a local target; eBPF
 			// decides. An owned listener also gets a once entry, because a
 			// proxy-required allowlist has no rule for it.
+			if !owned && target == netmonitor.TargetForeign && proxyOnly {
+				// The hook would refuse it without a word. Refuse it here, so
+				// the command's output can say that AgentSH did.
+				refuse(unix.EACCES)
+				g.emitDecision(req.Pid, dst, dec, false, unownedLocalReason)
+				return true
+			}
 			if owned && st.fresh {
 				if err := g.allowOnce(ctx, sink, dst); err != nil {
 					slog.Debug("connect gate: owned local entry failed",
@@ -439,6 +485,11 @@ func handleConnectNotification(
 	return true
 }
 
+// unownedLocalReason is recorded for a refused connect to a local address
+// where no listener of the session's own commands is.
+const unownedLocalReason = "no listener of this session's commands is on this local " +
+	"address; services of other processes are not reachable from the sandbox"
+
 // refusesOnce reports whether s cannot allow a connect once.
 func refusesOnce(s ConnectAllowSink) bool {
 	r, ok := s.(onceRefuser)
@@ -497,6 +548,7 @@ func (g *ConnectGate) emitDecision(
 		Timestamp: time.Now().UTC(),
 		Type:      "net_connect",
 		SessionID: g.sessionID,
+		CommandID: g.commandID,
 		Remote:    dst.String(),
 		Policy: &types.PolicyInfo{
 			Decision:          dec.PolicyDecision,
@@ -516,9 +568,18 @@ type ServeOption func(*serveOptions)
 
 type serveOptions struct {
 	connectGate *ConnectGate
+	// ownSocketRoots are the jail's directories that hold only the
+	// session's own files. See evaluateUnixSocketOwned.
+	ownSocketRoots []OwnSocketRoot
 }
 
 // WithConnectGate routes held inet TCP connect() notifications to g.
 func WithConnectGate(g *ConnectGate) ServeOption {
 	return func(o *serveOptions) { o.connectGate = g }
+}
+
+// WithOwnSocketRoots lets the unix-socket policy allow the sockets the
+// session created in roots, its own temporary directory as the jail binds it.
+func WithOwnSocketRoots(roots []OwnSocketRoot) ServeOption {
+	return func(o *serveOptions) { o.ownSocketRoots = append([]OwnSocketRoot(nil), roots...) }
 }

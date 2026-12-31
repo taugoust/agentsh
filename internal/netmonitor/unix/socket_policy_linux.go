@@ -66,12 +66,33 @@ func evaluateUnixSocket(
 	abstract bool,
 	op string,
 ) unixSocketVerdict {
+	return evaluateUnixSocketOwned(pol, pid, path, abstract, op, nil)
+}
+
+// evaluateUnixSocketOwned is evaluateUnixSocket for a command whose jail
+// binds the session's own temporary directory at the roots in own. A
+// pathname socket that no rule names is allowed when it lies in one of them,
+// so a command can bind and reach the sockets the session itself created
+// there, such as a tmux -S /tmp/x.sock server. See ownSessionSocket.
+func evaluateUnixSocketOwned(
+	pol *policy.Engine,
+	pid int,
+	path string,
+	abstract bool,
+	op string,
+	own []OwnSocketRoot,
+) unixSocketVerdict {
 	if abstract || (op != "connect" && op != "sendto" && op != "bind") {
 		return unixSocketVerdictFor(pol.CheckUnixSocketTarget(path, nil, nil, op))
 	}
 	resolved, resolveErr := resolveUnixSocketPath(pid, path, op == "bind")
 	typed := pol.CheckUnixSocketTarget(path, resolved.Target, nil, op)
 	if typed.EffectiveDecision != types.DecisionAllow {
+		if typed.Rule == defaultDenyUnixRule && len(own) > 0 {
+			if v, ok := ownSessionSocketVerdict(pol, path, op, resolved, resolveErr, own); ok {
+				return v
+			}
+		}
 		return unixSocketVerdictFor(typed)
 	}
 	if errors.Is(resolveErr, errSocketPathTypedOnly) {
@@ -95,6 +116,112 @@ func evaluateUnixSocket(
 	target.Message = strings.TrimSpace(target.Message + " (" + path + " resolves to " +
 		resolved.Path + ")")
 	return unixSocketVerdictFor(target)
+}
+
+// OwnSocketRoot is a directory of a command jail that holds only the
+// session's own files: Path as the command sees it, bound from Source as
+// the supervisor sees it. A strict jail binds the session's temporary
+// directory at /tmp and /var/tmp and keeps it at its own path too.
+type OwnSocketRoot struct {
+	Path   string
+	Source string
+}
+
+// ownSessionSocketRule names allows of sockets in the session's own
+// temporary directory.
+const ownSessionSocketRule = "session-own-socket"
+
+// ownSessionSocketVerdict decides a socket address that no rule names and
+// that may lie in one of the session's own directories. ok is false when
+// the address is not there, and the default deny stands.
+//
+// The resolved address must be in an own root, and the file the process
+// reaches must be the very file at the same place below the root's source,
+// as the supervisor sees it: the socket itself for connect and sendto, its
+// directory for bind. Only the session's commands can create files in its
+// temporary directory. A socket the jail binds back into /tmp, such as the
+// approval UI's or an ssh agent's, is a mount over a placeholder there, so
+// it is a different file and stays refused. So does anything the process
+// reaches through a symlink or a mount of its own. Rules that name a path
+// still decide it, since only the default deny is lifted. A connect to a
+// missing socket gets ENOENT as from the kernel, so a client such as tmux
+// goes on to start its server.
+func ownSessionSocketVerdict(
+	pol *policy.Engine,
+	path string,
+	op string,
+	resolved unixSocketPath,
+	resolveErr error,
+	own []OwnSocketRoot,
+) (unixSocketVerdict, bool) {
+	if resolveErr != nil {
+		if op == "bind" || !errors.Is(resolveErr, os.ErrNotExist) ||
+			!filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return unixSocketVerdict{}, false
+		}
+		if _, ok := ownRootSource(path, own); !ok {
+			return unixSocketVerdict{}, false
+		}
+		return unresolvedUnixSocketVerdict(path, resolveErr), true
+	}
+	if resolved.Path != path &&
+		pol.CheckUnixSocket(resolved.Path, op).Rule != defaultDenyUnixRule {
+		return unixSocketVerdict{}, false
+	}
+	if !ownSessionSocket(resolved, op == "bind", own) {
+		return unixSocketVerdict{}, false
+	}
+	return unixSocketVerdict{
+		Decision: policy.Decision{
+			PolicyDecision:    types.DecisionAllow,
+			EffectiveDecision: types.DecisionAllow,
+			Rule:              ownSessionSocketRule,
+		},
+	}, true
+}
+
+// ownSessionSocket reports whether resolved names a socket, or for bind a
+// directory, that is the same file as its place below an own root's source.
+func ownSessionSocket(resolved unixSocketPath, bind bool, own []OwnSocketRoot) bool {
+	processView := resolved.Target
+	supervisorPath := resolved.Path
+	if bind {
+		processView = resolved.Dir
+		supervisorPath = filepath.Dir(resolved.Path)
+	}
+	if processView == nil {
+		return false
+	}
+	if !bind && processView.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	for _, root := range own {
+		source, ok := ownRootSource(supervisorPath, []OwnSocketRoot{root})
+		if !ok {
+			continue
+		}
+		info, err := os.Lstat(source)
+		if err == nil && info.Mode()&os.ModeSymlink == 0 && os.SameFile(info, processView) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownRootSource maps path, as the command sees it, to its place below the
+// source of the first own root that contains it.
+func ownRootSource(path string, own []OwnSocketRoot) (string, bool) {
+	for _, root := range own {
+		if !filepath.IsAbs(root.Path) || !filepath.IsAbs(root.Source) {
+			continue
+		}
+		rel, err := filepath.Rel(root.Path, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return filepath.Join(root.Source, rel), true
+	}
+	return "", false
 }
 
 func unixSocketVerdictFor(dec policy.Decision) unixSocketVerdict {

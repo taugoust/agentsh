@@ -39,7 +39,7 @@ func connectGateFor(
 	k := connectGateKey{sessionID, cmdID}
 	g := connectGates.byKey[k]
 	if g == nil {
-		g = unixmon.NewConnectGate(sessionID, connectApprover{mgr: mgr}, emit)
+		g = unixmon.NewCommandConnectGate(sessionID, cmdID, connectApprover{mgr: mgr}, emit)
 		connectGates.byKey[k] = g
 	}
 	return g
@@ -59,7 +59,8 @@ func connectGateRelease(sessionID, cmdID string) {
 }
 
 // connectGateAttachLocal publishes the direct-root sink after the cgroup's
-// allowlist is populated and default-deny.
+// allowlist is populated and default-deny. That allowlist holds only the exact
+// proxy endpoints, so the gate refuses unowned local listeners itself.
 func connectGateAttachLocal(
 	app *App,
 	sessionID, cmdID string,
@@ -69,14 +70,16 @@ func connectGateAttachLocal(
 	cgroupID uint64,
 	proxies []ebpftrace.AllowKey,
 ) {
-	connectGateFor(sessionID, cmdID, app.approvals, emit).Attach(
+	connectGateFor(sessionID, cmdID, app.approvals, emit).AttachProxyOnly(
 		localConnectSink{coll: coll, cgroupID: cgroupID},
 		connectGateClassifier(app, sessionID, pol),
 		allowKeyAddrPorts(proxies),
 	)
 }
 
-// connectGateAttachHelper installs the nethelper sink for a default-deny session.
+// connectGateAttachHelper installs the nethelper sink for a default-deny
+// session. proxyOnly reports that the allow entries are the exact proxy
+// endpoints alone, as in proxy-required mode.
 func connectGateAttachHelper(
 	app *App,
 	sessionID, cmdID string,
@@ -85,12 +88,16 @@ func connectGateAttachHelper(
 	client *nethelper.Client,
 	tmpl nethelper.UpdatePolicyMapRequest,
 	proxies []nethelper.PolicyMapEntry,
+	proxyOnly bool,
 ) {
-	connectGateFor(sessionID, cmdID, app.approvals, emit).Attach(
-		helperConnectSink{
-			client: client,
-			tmpl:   tmpl,
-		}, connectGateClassifier(app, sessionID, pol), policyEntryAddrPorts(proxies))
+	gate := connectGateFor(sessionID, cmdID, app.approvals, emit)
+	sink := helperConnectSink{client: client, tmpl: tmpl}
+	classify := connectGateClassifier(app, sessionID, pol)
+	if proxyOnly {
+		gate.AttachProxyOnly(sink, classify, policyEntryAddrPorts(proxies))
+		return
+	}
+	gate.Attach(sink, classify, policyEntryAddrPorts(proxies))
 }
 
 // connectGateClassifier returns the session's local-target classifier, the

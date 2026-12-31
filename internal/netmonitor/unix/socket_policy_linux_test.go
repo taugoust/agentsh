@@ -271,3 +271,84 @@ func TestTrustedSocketAliasNeedsRootOwnedLinksAndACleanPath(t *testing.T) {
 		t.Fatal("alias of a missing process was trusted")
 	}
 }
+
+// A jail binds the session's temporary directory at /tmp. A socket the
+// session created there is allowed although no rule names it, for bind and
+// connect, and a missing one fails with ENOENT as from the kernel. A socket
+// that is not the very file below the root's source, as a socket the jail
+// binds back over a placeholder is not, stays refused, and so do sockets
+// outside the root, sockets reached through a symlink out of it, and sockets
+// a rule names.
+func TestEvaluateUnixSocketAllowsTheSessionsOwnSockets(t *testing.T) {
+	dir := resolveTestDir(t)
+	tmp := filepath.Join(dir, "session-tmp")
+	other := filepath.Join(dir, "other")
+	placeholder := filepath.Join(dir, "placeholder")
+	listenPolicyTestSocket(t, filepath.Join(tmp, "q.sock"))
+	listenPolicyTestSocket(t, filepath.Join(tmp, "denied.sock"))
+	listenPolicyTestSocket(t, filepath.Join(other, "agent.sock"))
+	listenPolicyTestSocket(t, filepath.Join(placeholder, "q.sock"))
+	symlinkPolicyTest(t, filepath.Join(other, "agent.sock"), filepath.Join(tmp, "agent.sock"))
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "own",
+		UnixRules: []policy.UnixSocketRule{{
+			Name:       "deny-named",
+			Paths:      []string{filepath.Join(tmp, "denied.sock")},
+			Operations: []string{"connect", "bind"},
+			Decision:   "deny",
+		}},
+	}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	own := []OwnSocketRoot{{Path: tmp, Source: tmp}}
+	cases := []struct {
+		name  string
+		path  string
+		op    string
+		own   []OwnSocketRoot
+		allow bool
+		rule  string
+		errno unix.Errno
+	}{
+		{"own socket", filepath.Join(tmp, "q.sock"), "connect", own, true, "", 0},
+		{"own socket sendto", filepath.Join(tmp, "q.sock"), "sendto", own, true, "", 0},
+		{"bind in the own root", filepath.Join(tmp, "new.sock"), "bind", own, true, "", 0},
+		{"missing own socket", filepath.Join(tmp, "missing.sock"), "connect", own,
+			false, unresolvedUnixSocketRule, unix.ENOENT},
+		{"without own roots", filepath.Join(tmp, "q.sock"), "connect", nil,
+			false, defaultDenyUnixRule, unix.EACCES},
+		{"socket outside the root", filepath.Join(other, "agent.sock"), "connect", own,
+			false, defaultDenyUnixRule, unix.EACCES},
+		{"symlink out of the root", filepath.Join(tmp, "agent.sock"), "connect", own,
+			false, defaultDenyUnixRule, unix.EACCES},
+		{"rule names the socket", filepath.Join(tmp, "denied.sock"), "connect", own,
+			false, "deny-named", unix.EACCES},
+		{"another file at the source", filepath.Join(tmp, "q.sock"), "connect",
+			[]OwnSocketRoot{{Path: tmp, Source: placeholder}},
+			false, defaultDenyUnixRule, unix.EACCES},
+		{"bind with another source directory", filepath.Join(tmp, "new.sock"), "bind",
+			[]OwnSocketRoot{{Path: tmp, Source: placeholder}},
+			false, defaultDenyUnixRule, unix.EACCES},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluateUnixSocketOwned(engine, pid, tc.path, false, tc.op, tc.own)
+			if got.Allowed() != tc.allow {
+				t.Fatalf("allowed = %v, want %v: %+v", got.Allowed(), tc.allow, got)
+			}
+			if tc.allow {
+				if got.Decision.Rule != ownSessionSocketRule {
+					t.Fatalf("rule = %q", got.Decision.Rule)
+				}
+				return
+			}
+			if got.Decision.Rule != tc.rule || got.Errno != tc.errno {
+				t.Fatalf("got rule=%q errno=%v, want rule=%q errno=%v",
+					got.Decision.Rule, got.Errno, tc.rule, tc.errno)
+			}
+		})
+	}
+}
