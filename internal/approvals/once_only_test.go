@@ -166,3 +166,34 @@ func TestOnceOnlyRefusesScopedRequests(t *testing.T) {
 		t.Fatal("scoped once-only request left a pending approval")
 	}
 }
+
+// A request whose connect cannot be allowed once refuses a once resolution
+// with ErrOnceRefused and allows nothing. A session resolution still works.
+func TestOnceRefusedRequestRejectsOnceResolution(t *testing.T) {
+	m := New("api", time.Minute, nil)
+	done := requestOnceOnly(t, m, Request{
+		ID:          "a1",
+		SessionID:   "s1",
+		Kind:        "network",
+		OnceRefused: true,
+	})
+	waitForPending(t, m, 1)
+
+	if err := m.CheckResolution("s1", "a1", ScopeOnce, Scope{}); !errors.Is(
+		err,
+		ErrOnceRefused,
+	) {
+		t.Fatalf("CheckResolution(once) = %v", err)
+	}
+	if m.ResolveForSessionWithScope("s1", "a1", true, "op", ScopeOnce) {
+		t.Fatal("once resolution was accepted")
+	}
+	requireStillPending(t, m, "a1", done)
+
+	if !m.ResolveForSessionWithScope("s1", "a1", true, "op", ScopeSession) {
+		t.Fatal("session resolution was rejected")
+	}
+	if res := <-done; !res.Approved || res.Scope != ScopeSession {
+		t.Fatalf("resolution = %+v", res)
+	}
+}
