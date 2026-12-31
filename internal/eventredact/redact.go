@@ -24,8 +24,11 @@ var (
 	)
 	// The password in URL userinfo, as in https://user:pass@host.
 	urlPassword = regexp.MustCompile(`(://[^\s/:@"']+:)[^\s/@"']+@`)
-	// The user:password argument of curl-style -u and --user, joined or split.
-	basicAuthFlag = regexp.MustCompile(`((?:^|\s)(?:-[a-zA-Z]*u\s*|--user[\s=]))[^\s:"']+:[^\s"']+`)
+	// The user:password argument of curl-style -u and --user, joined, split or
+	// quoted, in a short option cluster such as -sku or -4u, with or without a user.
+	basicAuthFlag = regexp.MustCompile(
+		`((?:^|\s)(?:-[a-zA-Z0-9#]*u\s*|--user[\s=]\s*)["']?)[^\s:"']*:[^\s"']+`,
+	)
 	// The value of --password=.
 	passwordFlag = regexp.MustCompile(`(--password=)[^\s"']+`)
 	// Known token formats: GitHub (ghp_, gho_, ghs_, ghu_, github_pat_),
