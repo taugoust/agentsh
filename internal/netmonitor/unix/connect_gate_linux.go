@@ -161,8 +161,10 @@ func handleConnectNotification(
 		}
 		allow = true
 	case types.DecisionApprove:
+		// Ownership is checked on every connect: an owned loopback allow is spent by
+		// this connect and never recorded, so a later connect asks the check again.
 		if loopback && ownsLoopbackListener(dst, cgroupDir) {
-			allow = true
+			allow, once = true, true
 			break
 		}
 		actx, stop, stale := fileNotificationApprovalContext(
