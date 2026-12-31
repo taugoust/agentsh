@@ -73,9 +73,11 @@ func (m *Manager) awaitJoinedApproval(ctx context.Context, p *pending) (Resoluti
 }
 
 // sameCommandAttribution compares prepared requests, including any actor and
-// process identity carried by their origins. Missing identity is not a wildcard.
+// process identity carried by their origins. Missing identity is not a wildcard,
+// and an empty command ID is no attribution, so it matches nothing.
 func sameCommandAttribution(a, b Request) bool {
-	return a.CommandID == b.CommandID && reflect.DeepEqual(a.Origin, b.Origin)
+	return a.CommandID != "" && a.CommandID == b.CommandID &&
+		reflect.DeepEqual(a.Origin, b.Origin)
 }
 
 type onceRoute struct {
