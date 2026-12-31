@@ -1830,7 +1830,7 @@ Phase 4 brings ptrace mode to full feature parity with seccomp+FUSE for redirect
 
 ### 15.1 The Problem
 
-The seccomp redirect path (Phases 1-3) uses `SECCOMP_IOCTL_NOTIF_ADDFD` to inject a socketpair fd into the tracee, then overwrites the filename pointer to point at the agentsh-stub symlink. The tracee executes agentsh-stub, which discovers the injected fd at well-known fd 100 and connects back to the server.
+The seccomp redirect path (Phases 1-3) uses `SECCOMP_IOCTL_NOTIF_ADDFD` to inject a socketpair fd into the tracee, then injects the agentsh-stub binary at fd 103 and overwrites the filename pointer with `/proc/self/fd/103`, which resolves in any mount namespace, including a strict command jail with a private `/tmp`. The tracee executes agentsh-stub, which discovers the injected fd at well-known fd 100 and connects back to the server.
 
 ptrace has no equivalent of `SECCOMP_ADDFD`. We need a different mechanism to inject the socketpair fd and redirect the exec.
 
@@ -1861,7 +1861,7 @@ execve("/usr/bin/curl", ...)
   │                             3. ExecveHandler.Handle() → ActionRedirect
   │                             4. Create socketpair in tracer process
   │                             5. Inject dup2() syscall → places stub fd at fd 100
-  │                             6. Overwrite filename in tracee memory → stub symlink path
+  │                             6. Overwrite filename in tracee memory → /proc/self/fd/103 (agentsh-stub)
   │                             7. Overwrite AGENTSH_STUB_FD in tracee environ (optional)
   │                             8. Restore original registers with modified filename ptr
   │                             9. Resume tracee
