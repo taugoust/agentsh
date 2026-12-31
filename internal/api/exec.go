@@ -64,6 +64,10 @@ type extraProcConfig struct {
 	// prevents command admission from being reported as successful.
 	onProcessStarted func(pid, processGroupID int) error
 
+	// direnvLane selects the child lane whose direnv import the command
+	// receives. Empty means the parent's session import.
+	direnvLane string
+
 	// outputArtifact receives the complete combined stdout/stderr write stream
 	// for trusted callers that requested a bounded remote overflow artifact.
 	outputArtifact *commandOutputArtifactCapture
@@ -1241,6 +1245,18 @@ func buildPolicyEnv(
 	s *session.Session,
 	overrides map[string]string,
 ) ([]string, error) {
+	return buildPolicyEnvForLane(pol, hostEnv, s, overrides, "")
+}
+
+// buildPolicyEnvForLane builds the policy environment with the direnv import
+// of one child lane, or of the parent when direnvLane is empty.
+func buildPolicyEnvForLane(
+	pol policy.ResolvedEnvPolicy,
+	hostEnv []string,
+	s *session.Session,
+	overrides map[string]string,
+	direnvLane string,
+) ([]string, error) {
 	minimal := map[string]string{}
 	hostMap := map[string]string{}
 	for _, kv := range hostEnv {
@@ -1342,7 +1358,7 @@ func buildPolicyEnv(
 	// Direnv imports have their own policy boundary and intentionally bypass the
 	// ordinary request/session env allowlist. They remain private session state.
 	if s != nil {
-		direnvEnv, _ := s.DirenvEnvironment()
+		direnvEnv, _ := s.DirenvEnvironmentForLane(direnvLane)
 		for key := range direnvEnv {
 			if policy.DirenvImportImmutableDenied(key) {
 				delete(direnvEnv, key)
@@ -1373,7 +1389,11 @@ func buildCommandEnvironment(
 	overrides map[string]string,
 	extra *extraProcConfig,
 ) ([]string, error) {
-	env, err := buildPolicyEnv(envPol, hostEnv, s, overrides)
+	direnvLane := ""
+	if extra != nil {
+		direnvLane = extra.direnvLane
+	}
+	env, err := buildPolicyEnvForLane(envPol, hostEnv, s, overrides, direnvLane)
 	if err != nil {
 		return nil, err
 	}
