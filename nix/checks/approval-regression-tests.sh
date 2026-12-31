@@ -7,3 +7,6 @@ go test ./internal/netmonitor/unix -run 'TestExecveHandler_Action/approve_preser
 # Draft publication approval: API grant scoping and the host terminal command.
 go test ./internal/api -run '^TestDraftPublicationApproval'
 go test -v ./internal/cli -run '^TestDraftApprovePublication'
+# CONNECT approvals: a client that closes keeps its approval pending, an allow
+# after close routes the retry, duplicates join, and timeout denies.
+go test ./internal/netmonitor -run '^(TestHandleConnectApproval|TestMaybeApprove)'

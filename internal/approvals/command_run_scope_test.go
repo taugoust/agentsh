@@ -178,3 +178,18 @@ func TestCommandRunScopeCannotBecomeSessionGrant(t *testing.T) {
 		t.Fatal("command-run scope was usable at session lifetime")
 	}
 }
+
+// Requests without a command ID share no attribution, so a repeat of one does
+// not join the other's pending approval.
+func TestEmptyCommandIDRequestsDoNotJoinPending(t *testing.T) {
+	m := New("api", time.Minute, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, id := range []string{"first", "second"} {
+		go m.RequestApprovalJoin(
+			ctx,
+			commandRunTestRequest(id, "", "network", "example.test:443", Scope{}),
+		)
+	}
+	waitForPending(t, m, 2)
+}
