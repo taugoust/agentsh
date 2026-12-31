@@ -15,19 +15,32 @@ var (
 	// A whole header passed through git's -c, as in
 	// git -c "http.extraheader=AUTHORIZATION: basic <b64>" push.
 	extraHeaderValue = regexp.MustCompile(`(?i)(http\.extraheader=)[^"'\n]*`)
-	// An Authorization header value. An auth scheme is kept so the event
-	// still says which kind of credential was used.
+	// An Authorization header value. An auth scheme word is kept so the event
+	// still says which kind of credential was used; everything after it is
+	// masked, including the parts of a Digest header.
 	authorizationValue = regexp.MustCompile(
-		`(?i)(authorization:\s*(?:(?:basic|bearer|token)\s+)?)[^\s"'&;,]+`,
+		`(?i)(authorization:\s*(?:[a-z][a-z0-9-]*\s+)?)[^"'\n\r&;]+`,
 	)
+	// The password in URL userinfo, as in https://user:pass@host.
+	urlPassword = regexp.MustCompile(`(://[^\s/:@"']+:)[^\s/@"']+@`)
+	// The user:password argument of curl-style -u.
+	basicAuthFlag = regexp.MustCompile(`((?:^|\s)-u\s+)[^\s:"']+:[^\s"']+`)
+	// The value of --password=.
+	passwordFlag = regexp.MustCompile(`(--password=)[^\s"']+`)
 	// Known token formats: GitHub (ghp_, gho_, ghs_, ghu_, github_pat_),
-	// GitLab (glpat-) and sk- style API keys.
-	tokenValue = regexp.MustCompile(`\b(?:gh[pous]_|github_pat_|glpat-|sk-)[A-Za-z0-9_-]{16,}`)
+	// GitLab (glpat-), sk- style API keys, Slack bot tokens (xox[abprs]-) and
+	// AWS access key IDs (AKIA).
+	tokenValue = regexp.MustCompile(
+		`\b(?:gh[pous]_|github_pat_|glpat-|sk-)[A-Za-z0-9_-]{16,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b`,
+	)
 )
 
 func maskString(s string) string {
 	s = extraHeaderValue.ReplaceAllString(s, "${1}"+redacted)
 	s = authorizationValue.ReplaceAllString(s, "${1}"+redacted)
+	s = urlPassword.ReplaceAllString(s, "${1}"+redacted+"@")
+	s = basicAuthFlag.ReplaceAllString(s, "${1}"+redacted)
+	s = passwordFlag.ReplaceAllString(s, "${1}"+redacted)
 	return tokenValue.ReplaceAllString(s, redacted)
 }
 
@@ -72,6 +85,10 @@ func Event(ev types.Event) types.Event {
 		argv := make([]string, len(ev.Argv))
 		for i, arg := range ev.Argv {
 			argv[i] = maskString(arg)
+			// The argument after -u or --user is the credential itself.
+			if i > 0 && (ev.Argv[i-1] == "-u" || ev.Argv[i-1] == "--user") {
+				argv[i] = redacted
+			}
 		}
 		ev.Argv = argv
 	}

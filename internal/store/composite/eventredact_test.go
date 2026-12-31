@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentsh/agentsh/internal/eventredact"
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
@@ -72,5 +73,52 @@ func TestAppendEventMasksCredentialsInStoredEventOnly(t *testing.T) {
 	}
 	if ev.Fields["target"] != patToken {
 		t.Errorf("caller fields were mutated: %v", ev.Fields["target"])
+	}
+}
+
+// Fake credentials only, one case per masked form.
+func TestEventMasksEachCredentialForm(t *testing.T) {
+	cases := []struct {
+		name   string
+		argv   []string
+		secret string
+	}{
+		{
+			"negotiate header",
+			[]string{"curl", "-H", "Authorization: Negotiate FAKEFAKEnego"},
+			"FAKEFAKEnego",
+		},
+		{
+			"digest header",
+			[]string{"curl", "-H", "Authorization: Digest username=FAKEUSER, response=FAKEDIGEST"},
+			"FAKEDIGEST",
+		},
+		{
+			"url userinfo",
+			[]string{"git", "clone", "https://alice:FAKEURLPASS@example.test/repo"},
+			"FAKEURLPASS",
+		},
+		{
+			"curl -u",
+			[]string{"curl", "-u", "alice:FAKEBASICPASS", "https://example.test"},
+			"FAKEBASICPASS",
+		},
+		{"--password=", []string{"tool", "--password=FAKEFLAGPASS"}, "FAKEFLAGPASS"},
+		{"slack bot token", []string{"notify", "xoxb-FAKE-FAKE-FAKEFAKEFAKE"}, "FAKE-FAKEFAKEFAKE"},
+		{
+			"aws access key",
+			[]string{"aws", "--key", "AKIAFAKEFAKEFAKEFAKE"},
+			"AKIAFAKEFAKEFAKEFAKE",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := eventredact.Event(
+				types.Event{Argv: tc.argv, PayloadCommand: strings.Join(tc.argv, " ")},
+			)
+			if got := fmt.Sprint(ev.Argv, ev.PayloadCommand); strings.Contains(got, tc.secret) {
+				t.Fatalf("masked event still has %q: %s", tc.secret, got)
+			}
+		})
 	}
 }
