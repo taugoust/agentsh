@@ -34,6 +34,10 @@ type Request struct {
 	Fields    map[string]any `json:"fields,omitempty"`
 	Origin    *Origin        `json:"origin,omitempty"`
 
+	// OnceRefused refuses a once resolution when one connect cannot be allowed
+	// once, so the user must choose a scope that persists.
+	OnceRefused bool `json:"once_refused,omitempty"`
+
 	// Timeout overrides the manager default wait for this request, usually
 	// with the matched policy rule's timeout. Zero uses the manager default.
 	// ExpiresAt carries the resulting deadline to clients.
@@ -566,7 +570,7 @@ func (m *Manager) resolveDecisionForSession(
 		}
 		return p, terminal, nil, false
 	}
-	if CheckResolutionForKind(p.req.Kind, scope, target) != nil {
+	if checkResolutionForRequest(p.req, scope, target) != nil {
 		return nil, terminalResolution{}, nil, false
 	}
 	if IsCommandRunScope(target) {

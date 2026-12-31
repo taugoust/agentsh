@@ -3,6 +3,7 @@
 package ebpf
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -554,7 +555,9 @@ func validatePinnedExactMap(m *ebpf.Map, name string, cgroupID uint64) error {
 	var key AllowKey
 	var value uint8
 	for iter.Next(&key, &value) {
-		if key.CgroupID != cgroupID || value != 1 {
+		// A pending once entry is value 2 until the first connect spends it.
+		pendingOnce := value == 2 && name == "allowlist"
+		if key.CgroupID != cgroupID || (value != 1 && !pendingOnce) {
 			return fmt.Errorf("%s contains an entry outside the registered cgroup schema", name)
 		}
 		if err := validatePolicyEntries(cgroupID, []AllowKey{key}, nil, name); err != nil {
@@ -714,4 +717,34 @@ func isNoEntry(err error) bool {
 	}
 	return strings.Contains(err.Error(), "no such file or directory") ||
 		strings.Contains(err.Error(), "not found")
+}
+
+// AddAllowEntry inserts one exact TCP allow entry for key.CgroupID. A once
+// entry is spent by the first connect it matches. Unlike PopulateAllowlist it
+// neither locks the cgroup nor replaces other entries, so no deny-all window
+// opens while a connect is held.
+func AddAllowEntry(coll *ebpf.Collection, key AllowKey, once bool) error {
+	if coll == nil {
+		return fmt.Errorf("nil collection")
+	}
+	if err := validatePolicyEntries(key.CgroupID, []AllowKey{key}, nil, "allow"); err != nil {
+		return err
+	}
+	if key.Protocol != 6 || key.Dport == 0 {
+		return fmt.Errorf("allow entry must be an exact TCP address and port")
+	}
+	m := coll.Maps["allowlist"]
+	if m == nil {
+		return fmt.Errorf("allowlist map missing")
+	}
+	if once {
+		// A once approval must not downgrade an existing entry, which may be a
+		// session allow. UpdateNoExist keeps the check and insert atomic.
+		err := m.Update(key, uint8(2), ebpf.UpdateNoExist)
+		if errors.Is(err, ebpf.ErrKeyExist) {
+			return nil
+		}
+		return err
+	}
+	return m.Put(key, uint8(1))
 }

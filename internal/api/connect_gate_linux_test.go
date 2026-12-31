@@ -1,0 +1,119 @@
+//go:build linux && cgo
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/nethelper"
+	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
+)
+
+func TestConnectApproverOnceResolutionIsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		scope string
+		once  bool
+	}{{approvals.ScopeOnce, true}, {approvals.ScopeSession, false}} {
+		mgr := approvals.New("api", 5*time.Second, nil)
+		type result struct {
+			allowed, once bool
+			err           error
+		}
+		done := make(chan result, 1)
+		go func() {
+			allowed, once, err := connectApprover{mgr: mgr}.RequestConnectApproval(
+				context.Background(),
+				unixmon.ConnectApprovalRequest{SessionID: "s1", Target: "192.0.2.1:443"},
+			)
+			done <- result{allowed, once, err}
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(mgr.ListPending()) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: approval never became pending", tc.scope)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !mgr.ResolveWithScope(mgr.ListPending()[0].ID, true, "ok", tc.scope) {
+			t.Fatalf("%s: resolution failed", tc.scope)
+		}
+		res := <-done
+		if res.err != nil || !res.allowed || res.once != tc.once {
+			t.Fatalf("%s: allowed=%v once=%v err=%v, want once=%v",
+				tc.scope, res.allowed, res.once, res.err, tc.once)
+		}
+	}
+}
+
+// A once allow reaches the helper as a once add-entry request and is accepted.
+func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "helper.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan nethelper.UpdatePolicyMapRequest, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		data, _ := io.ReadAll(conn)
+		var env nethelper.RequestEnvelope
+		var req nethelper.UpdatePolicyMapRequest
+		_ = json.Unmarshal(data, &env)
+		_ = json.Unmarshal(env.Request, &req)
+		got <- req
+		_ = json.NewEncoder(conn).Encode(nethelper.UpdatePolicyMapResponse{
+			ProtocolVersion: nethelper.CurrentProtocolVersion,
+			RequestID:       req.RequestID,
+			SessionID:       req.SessionID,
+			OK:              true,
+		})
+	}()
+
+	client := nethelper.NewClient(sock)
+	client.Dial = (&net.Dialer{}).DialContext
+	sink := helperConnectSink{client: client, tmpl: nethelper.UpdatePolicyMapRequest{
+		SessionID:   "s1",
+		CgroupID:    7,
+		DefaultDeny: true,
+	}}
+	if err := sink.AllowConnect(
+		context.Background(),
+		netip.MustParseAddrPort("192.0.2.1:443"),
+		true,
+	); err != nil {
+		t.Fatalf("once allow: %v", err)
+	}
+	req := <-got
+	if !req.Once || len(req.Allow) != 1 || req.Allow[0].IP != "192.0.2.1" ||
+		req.Allow[0].Port != 443 {
+		t.Fatalf("helper request = %+v, want one once entry for 192.0.2.1:443", req)
+	}
+}
+
+func TestConnectAllowKeyMatchesBPFLayout(t *testing.T) {
+	v4 := connectAllowKey(7, netip.MustParseAddrPort("192.0.2.1:443"))
+	if v4.CgroupID != 7 || v4.Family != 2 || v4.Protocol != 6 || v4.Dport != 443 {
+		t.Fatalf("ipv4 key = %+v", v4)
+	}
+	if v4.Addr[0] != 192 || v4.Addr[3] != 1 || v4.Addr[4] != 0 {
+		t.Fatalf("ipv4 addr bytes = %v", v4.Addr)
+	}
+
+	mapped := connectAllowKey(7, netip.MustParseAddrPort("[::ffff:198.51.100.7]:8080"))
+	if mapped.Family != 10 || mapped.Dport != 8080 {
+		t.Fatalf("mapped key = %+v, want AF_INET6 family", mapped)
+	}
+}
