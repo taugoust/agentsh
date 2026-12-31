@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -474,16 +473,6 @@ func startNotifyHandlerForState(
 				"session_id",
 				sessID,
 			)
-			// A strict jail wrapper that closed its control socket before
-			// the prelude exited during setup and never got GO. Report the
-			// clean EOF so the caller can reap it and retry the command once.
-			if ptraceReady != nil && commandJailRequired && errors.Is(err, io.EOF) {
-				select {
-				case ptraceReady <- newCommandJailReadyFailure(0, io.EOF):
-					readySignaled = true
-				default:
-				}
-			}
 			return
 		}
 		if ptraceReady != nil {

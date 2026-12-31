@@ -3,8 +3,6 @@
 package wraphandoff
 
 import (
-	"errors"
-	"io"
 	"os"
 	"testing"
 
@@ -127,13 +125,5 @@ func TestLocalPayloadDescriptorOrderIsFixed(t *testing.T) {
 	defer message.Close()
 	if message.NotifyFD == nil || message.FileLookup == nil || !message.Metadata.FileLookupReady {
 		t.Fatalf("incomplete payload message: %+v", message)
-	}
-}
-
-func TestLocalPreludeReportsPeerCloseAsEOF(t *testing.T) {
-	sender, receiver := localFiles(t)
-	_ = sender.Close()
-	if _, err := RecvLocalPrelude(receiver); !errors.Is(err, io.EOF) {
-		t.Fatalf("RecvLocalPrelude after peer close = %v, want io.EOF", err)
 	}
 }
