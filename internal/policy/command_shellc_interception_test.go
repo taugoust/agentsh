@@ -271,3 +271,42 @@ func TestCheckExecve_DeniesWrapperBypassPayloadAtRuntime(t *testing.T) {
 		t.Fatalf("got %s rule=%q, want runtime execve denial", dec.PolicyDecision, dec.Rule)
 	}
 }
+
+// A command that needs approval must prompt once. With execve enforcement
+// active, the approve on the inner executable is left to CheckExecve at exec
+// time, so the outer `sh -c` invocation is allowed without a second prompt.
+// Without enforcement the approve still gates the shell invocation.
+func TestCheckCommand_DerivedApproveDeferredToExecveWhenEnforced(t *testing.T) {
+	p := &Policy{
+		CommandRules: []CommandRule{
+			{
+				Name:     "ask-systemctl",
+				Commands: []string{"systemctl"},
+				Decision: "approve",
+				Context:  DefaultContext(),
+			},
+			{Name: "allow-shells", Commands: []string{"sh", "bash"}, Decision: "allow"},
+		},
+	}
+	e, err := NewEngine(p, true /*enforceApprovals*/, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-c", "systemctl status"}
+
+	dec := e.CheckCommandWithExecve("/bin/sh", args, true, ShellCOpaqueEnforce)
+	if dec.PolicyDecision != types.DecisionAllow {
+		t.Fatalf("execve on: shell = %s (rule=%q), want allow", dec.PolicyDecision, dec.Rule)
+	}
+
+	ex := e.CheckExecve("/usr/bin/systemctl", []string{"systemctl", "status"}, 1)
+	if ex.PolicyDecision != types.DecisionApprove {
+		t.Fatalf("execve: decision = %s (rule=%q), want approve", ex.PolicyDecision, ex.Rule)
+	}
+
+	dec = e.CheckCommandWithExecve("/bin/sh", args, false, ShellCOpaqueEnforce)
+	if dec.PolicyDecision != types.DecisionApprove || dec.Rule != "ask-systemctl" {
+		t.Fatalf("execve off: got %s rule=%q, want approve ask-systemctl",
+			dec.PolicyDecision, dec.Rule)
+	}
+}
