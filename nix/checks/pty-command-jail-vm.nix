@@ -225,10 +225,11 @@ pkgs.testers.runNixOSTest {
         assert "pty-net-reachable" in out, out
         # ... but not from a PTY command under the default-deny policy: the
         # agentsh proxy refuses it ...
-        rc, out = pty(f"curl -sS --max-time 5 {url}; echo curl-rc=$?")
+        rc, out = pty(
+            f"curl -sS -w http=%{{http_code}} --max-time 5 {url}; echo curl-rc=$?")
         assert rc == 0 and "curl-rc=" in out, out
         assert "pty-net-reachable" not in out, out
-        assert "blocked by policy" in out or "curl-rc=0" not in out, out
+        assert "http=403" in out or "curl-rc=0" not in out, out
         # ... and a direct connection that bypasses the proxy fails.
         rc, out = pty(f"curl -sS --noproxy '*' --max-time 5 {url}; echo curl-rc=$?")
         assert rc == 0 and "curl-rc=" in out, out
