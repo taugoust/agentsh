@@ -51,3 +51,29 @@ func TestPopulateAllowlistCIDR(t *testing.T) {
 		t.Fatalf("expected miss for different port")
 	}
 }
+
+// A once allow must leave an existing session entry for the same key as it is.
+func TestAddAllowEntryOnceKeepsSessionEntry(t *testing.T) {
+	coll, err := LoadConnectProgram()
+	if err != nil {
+		t.Skipf("load bpf object: %v", err)
+	}
+	defer coll.Close()
+
+	key := AllowKey{CgroupID: 1234, Family: 2, Protocol: 6, Dport: 443}
+	copy(key.Addr[:4], []byte{192, 0, 2, 1})
+	if err := AddAllowEntry(coll, key, false); err != nil {
+		t.Fatalf("session entry: %v", err)
+	}
+	if err := AddAllowEntry(coll, key, true); err != nil {
+		t.Fatalf("once entry: %v", err)
+	}
+
+	var val uint8
+	if err := coll.Maps["allowlist"].Lookup(key, &val); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if val != 1 {
+		t.Fatalf("value = %d, want the session entry 1 kept", val)
+	}
+}
