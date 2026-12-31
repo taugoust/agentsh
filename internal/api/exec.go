@@ -1245,17 +1245,20 @@ func buildPolicyEnv(
 	s *session.Session,
 	overrides map[string]string,
 ) ([]string, error) {
-	return buildPolicyEnvForLane(pol, hostEnv, s, overrides, "")
+	return buildPolicyEnvFor(pol, hostEnv, s, overrides, "", true)
 }
 
-// buildPolicyEnvForLane builds the policy environment with the direnv import
-// of one child lane, or of the parent when direnvLane is empty.
-func buildPolicyEnvForLane(
+// buildPolicyEnvFor builds the policy environment with the direnv import of one
+// child lane, or of the parent when direnvLane is empty. It sets TMPDIR, TEMP
+// and TMP to the session temporary directory only when sessionTmp is set; a
+// jail that shares the host /tmp keeps the caller's values instead.
+func buildPolicyEnvFor(
 	pol policy.ResolvedEnvPolicy,
 	hostEnv []string,
 	s *session.Session,
 	overrides map[string]string,
 	direnvLane string,
+	sessionTmp bool,
 ) ([]string, error) {
 	minimal := map[string]string{}
 	hostMap := map[string]string{}
@@ -1300,7 +1303,7 @@ func buildPolicyEnvForLane(
 			}
 		}
 	}
-	if tmp := s.RuntimeTmpPath(); tmp != "" {
+	if tmp := s.RuntimeTmpPath(); tmp != "" && sessionTmp {
 		minimal["TMPDIR"] = tmp
 		minimal["TEMP"] = tmp
 		minimal["TMP"] = tmp
@@ -1393,7 +1396,14 @@ func buildCommandEnvironment(
 	if extra != nil {
 		direnvLane = extra.direnvLane
 	}
-	env, err := buildPolicyEnvForLane(envPol, hostEnv, s, overrides, direnvLane)
+	env, err := buildPolicyEnvFor(
+		envPol,
+		hostEnv,
+		s,
+		overrides,
+		direnvLane,
+		!commandJailSharesTmp(cfg),
+	)
 	if err != nil {
 		return nil, err
 	}
