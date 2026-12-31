@@ -1031,6 +1031,7 @@ func TestNixDaemonEnvironment(t *testing.T) {
 		"/nix/var/nix/agentsh/1000/abc/socket",
 		proxy,
 		"/etc/ssl/certs/ca-certificates.crt",
+		nil,
 	)
 	got := map[string]string{}
 	for _, kv := range env {
@@ -1060,6 +1061,28 @@ func TestNixDaemonEnvironment(t *testing.T) {
 	}
 	if _, err := parseLoopbackProxy("10.0.0.1:80"); err == nil {
 		t.Fatal("non-loopback proxy accepted")
+	}
+}
+
+func TestNixDaemonExtraSandboxPaths(t *testing.T) {
+	if got := NixDaemonConfig(nil); strings.Contains(got, "extra-sandbox-paths") {
+		t.Fatalf("empty paths changed NIX_CONFIG: %q", got)
+	}
+	want := "extra-sandbox-paths = /share/xilinx /opt/tools\n"
+	got := NixDaemonConfig([]string{"/share/xilinx", "/opt/tools"})
+	if !strings.HasSuffix(got, want) {
+		t.Fatalf("NIX_CONFIG = %q, want suffix %q", got, want)
+	}
+	for _, bad := range []string{
+		"", "relative", "/share/../etc", "/share/xilinx/", "/", "/share/x y", "/share/x\tz",
+		"/share/x=y", "/share/x\nbuilders = /evil",
+	} {
+		if err := ValidateNixDaemonExtraSandboxPaths([]string{bad}); err == nil {
+			t.Fatalf("extra sandbox path %q accepted", bad)
+		}
+	}
+	if err := ValidateNixDaemonExtraSandboxPaths([]string{"/share/xilinx"}); err != nil {
+		t.Fatalf("valid path rejected: %v", err)
 	}
 }
 
