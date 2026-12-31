@@ -186,7 +186,7 @@ func TestEmptyCommandIDRequestsDoNotJoinPending(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	for _, id := range []string{"first", "second"} {
-		go m.RequestApproval(
+		go m.RequestApprovalJoin(
 			ctx,
 			commandRunTestRequest(id, "", "network", "example.test:443", Scope{}),
 		)
