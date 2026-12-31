@@ -200,12 +200,53 @@ func checkListenersOwned(sess *session.Session, norm netip.AddrPort) error {
 	return nil
 }
 
-// SessionOwnsLoopbackListener reports whether a connect to the loopback
-// target reaches only listeners created in sess's command cgroups. It is the
-// proxy's own-listener rule, and any doubt returns false.
-func SessionOwnsLoopbackListener(sess *session.Session, target netip.AddrPort) bool {
-	norm, _ := localDialTarget(target, &interfaceAddrCache{})
-	return norm.Addr().IsLoopback() && checkListenersOwned(sess, norm) == nil
+// LocalTarget classifies a TCP destination the way the proxy's listener
+// guards do.
+type LocalTarget int
+
+const (
+	// TargetRemote is not on this host.
+	TargetRemote LocalTarget = iota
+	// TargetSupervisor can reach an AgentSH supervisor listener. It is always
+	// refused.
+	TargetSupervisor
+	// TargetExempt is local but reachable without an owned listener: the
+	// session's LLM proxy or a host_service opt-in.
+	TargetExempt
+	// TargetOwned is local, and every listener that could accept it was
+	// created in one of the session's command cgroups.
+	TargetOwned
+	// TargetForeign is local, and some listener belongs to another process or
+	// has an unknown owner, or no listener exists.
+	TargetForeign
+)
+
+// ClassifyLocalTarget applies the proxy's rules to a direct connect: the
+// supervisor listener refusal, local-address detection (loopback, 0.0.0.0, ::
+// and the host's interface addresses), the host_service and LLM proxy
+// exemptions, and the own-listener check. Any doubt classifies a local
+// destination as foreign or supervisor, never as owned.
+func ClassifyLocalTarget(
+	sess *session.Session,
+	engine *policy.Engine,
+	target netip.AddrPort,
+) LocalTarget {
+	ifaces := &interfaceAddrCache{}
+	if refuseSupervisorListenerDial(sess, ifaces, "tcp", target.String()) != nil {
+		return TargetSupervisor
+	}
+	g := listenerGuard{sess: sess, engine: engine, enforce: true, ifaces: ifaces}
+	norm, local := localDialTarget(target, ifaces)
+	switch {
+	case !local:
+		return TargetRemote
+	case g.exempt(norm):
+		return TargetExempt
+	case checkListenersOwned(sess, norm) == nil:
+		return TargetOwned
+	default:
+		return TargetForeign
+	}
 }
 
 // verifyConn checks the owner of the socket that accepted conn.

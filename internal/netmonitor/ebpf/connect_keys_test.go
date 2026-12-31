@@ -96,3 +96,35 @@ func TestPinnedAllowlistAcceptsPendingOnceEntry(t *testing.T) {
 		t.Fatalf("validate allowlist with pending once entry: %v", err)
 	}
 }
+
+// RemoveOnceEntry drops a pending once entry and keeps a session entry.
+func TestRemoveOnceEntryKeepsSessionEntry(t *testing.T) {
+	coll, err := LoadConnectProgram()
+	if err != nil {
+		t.Skipf("load bpf object: %v", err)
+	}
+	defer coll.Close()
+
+	once := AllowKey{CgroupID: 1234, Family: 2, Protocol: 6, Dport: 8080}
+	copy(once.Addr[:4], []byte{127, 0, 0, 1})
+	session := once
+	session.Dport = 8081
+	if err := AddAllowEntry(coll, once, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddAllowEntry(coll, session, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []AllowKey{once, session, once} {
+		if err := RemoveOnceEntry(coll, key); err != nil {
+			t.Fatalf("remove %+v: %v", key, err)
+		}
+	}
+	var val uint8
+	if err := coll.Maps["allowlist"].Lookup(once, &val); err == nil {
+		t.Fatal("once entry kept")
+	}
+	if err := coll.Maps["allowlist"].Lookup(session, &val); err != nil || val != 1 {
+		t.Fatalf("session entry: val=%d err=%v", val, err)
+	}
+}

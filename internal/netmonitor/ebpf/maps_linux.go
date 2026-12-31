@@ -748,3 +748,30 @@ func AddAllowEntry(coll *ebpf.Collection, key AllowKey, once bool) error {
 	}
 	return m.Put(key, uint8(1))
 }
+
+// RemoveOnceEntry deletes a pending once entry for key and leaves a session
+// entry as it is. A missing entry is not an error.
+func RemoveOnceEntry(coll *ebpf.Collection, key AllowKey) error {
+	if coll == nil {
+		return fmt.Errorf("nil collection")
+	}
+	m := coll.Maps["allowlist"]
+	if m == nil {
+		return fmt.Errorf("allowlist map missing")
+	}
+	var value uint8
+	if err := m.Lookup(key, &value); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		return err
+	}
+	if value != 2 {
+		return nil
+	}
+	// A connect can spend the entry between the lookup and the delete.
+	if err := m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return err
+	}
+	return nil
+}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/agentsh/agentsh/internal/netmonitor"
 	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/agentsh/agentsh/pkg/types"
 	seccomp "github.com/seccomp/libseccomp-golang"
@@ -61,11 +62,19 @@ func TestParseInetSockaddr(t *testing.T) {
 	}
 }
 
-// recordingSink records the once flag of each allow it receives.
-type recordingSink struct{ once []bool }
+// recordingSink records the once flag of each allow and counts revokes.
+type recordingSink struct {
+	once    []bool
+	revoked int
+}
 
 func (s *recordingSink) AllowConnect(_ context.Context, _ netip.AddrPort, once bool) error {
 	s.once = append(s.once, once)
+	return nil
+}
+
+func (s *recordingSink) RevokeOnce(context.Context, netip.AddrPort) error {
+	s.revoked++
 	return nil
 }
 
@@ -89,16 +98,22 @@ func (d *decisionLog) Publish(ev types.Event) {
 	d.allowed = append(d.allowed, ev.Policy.EffectiveDecision == types.DecisionAllow)
 }
 
-// loopbackConnect listens on 127.0.0.1 and returns a function that hands a
-// held connect() to that listener to the gate under a one-rule policy.
-func loopbackConnect(t *testing.T, decision string) func(*ConnectGate) {
+// heldConnect hands a held connect() from sock to dst to a gate.
+type heldConnect struct {
+	sock   int
+	dst    netip.AddrPort
+	engine *policy.Engine
+}
+
+// loopbackConnect listens on 127.0.0.1 and returns a held connect() to that
+// listener from a fresh, unconnected socket under a one-rule policy.
+func loopbackConnect(t *testing.T, decision string) *heldConnect {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("loopback listener unavailable: %v", err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	dst := netip.MustParseAddrPort(ln.Addr().String())
 	engine, err := policy.NewEngine(&policy.Policy{
 		Version: 1,
 		Name:    "loopback",
@@ -116,80 +131,126 @@ func loopbackConnect(t *testing.T, decision string) func(*ConnectGate) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { unix.Close(sock) })
-	raw := make([]byte, 16)
-	binary.NativeEndian.PutUint16(raw[:2], unix.AF_INET)
-	binary.BigEndian.PutUint16(raw[2:4], dst.Port())
-	a4 := dst.Addr().As4()
-	copy(raw[4:8], a4[:])
-	return func(g *ConnectGate) {
-		req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
-		req.Data.Args = []uint64{
-			uint64(sock),
-			uint64(uintptr(unsafe.Pointer(&raw[0]))),
-			uint64(len(raw)),
-		}
-		handleConnectNotification(context.Background(), seccomp.ScmpFd(-1), req, g, engine)
+	return &heldConnect{
+		sock:   sock,
+		dst:    netip.MustParseAddrPort(ln.Addr().String()),
+		engine: engine,
 	}
 }
 
-// owner answers the gate's loopback ownership check and counts the calls.
-type owner struct {
-	owned bool
-	asked int
+func (h *heldConnect) run(g *ConnectGate) {
+	raw := make([]byte, 16)
+	binary.NativeEndian.PutUint16(raw[:2], unix.AF_INET)
+	binary.BigEndian.PutUint16(raw[2:4], h.dst.Port())
+	a4 := h.dst.Addr().As4()
+	copy(raw[4:8], a4[:])
+	req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+	req.Data.Args = []uint64{
+		uint64(h.sock),
+		uint64(uintptr(unsafe.Pointer(&raw[0]))),
+		uint64(len(raw)),
+	}
+	handleConnectNotification(context.Background(), seccomp.ScmpFd(-1), req, g, h.engine)
 }
 
-func (o *owner) owns(netip.AddrPort) bool {
-	o.asked++
-	return o.owned
+// classifier answers the gate's local-target classification and counts calls.
+type classifier struct {
+	target netmonitor.LocalTarget
+	asked  int
 }
 
-// A held connect to a loopback listener this session owns is allowed once
-// without approval. When the owner has gone, the same connect is not allowed
-// and goes to approval.
-func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
+func (c *classifier) classify(netip.AddrPort) netmonitor.LocalTarget {
+	c.asked++
+	return c.target
+}
+
+// A held connect to a local listener this session owns is allowed once
+// without approval. When the owner has gone, the same connect revokes any
+// pending once entry and goes to approval.
+func TestConnectGateOwnedLocalOnceThenForeignPrompts(t *testing.T) {
 	connect := loopbackConnect(t, "approve")
 	sink := &recordingSink{}
 	approver := &refusingApprover{}
 	log := &decisionLog{}
-	own := &owner{owned: true}
+	cl := &classifier{target: netmonitor.TargetOwned}
 	g := NewConnectGate("s1", approver, log)
-	g.Attach(sink, own.owns, nil)
+	g.Attach(sink, cl.classify, nil)
 
-	connect(g)
-	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 ||
+	connect.run(g)
+	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 || sink.revoked != 0 ||
 		len(log.allowed) != 1 || !log.allowed[0] {
-		t.Fatalf("owned connect: once=%v asked=%d allowed=%v",
-			sink.once, approver.asked, log.allowed)
+		t.Fatalf("owned connect: once=%v asked=%d revoked=%d allowed=%v",
+			sink.once, approver.asked, sink.revoked, log.allowed)
 	}
 
-	own.owned = false
-	connect(g)
-	if own.asked != 2 || approver.asked != 1 || len(sink.once) != 1 ||
+	cl.target = netmonitor.TargetForeign
+	connect.run(g)
+	if cl.asked != 2 || approver.asked != 1 || len(sink.once) != 1 || sink.revoked != 1 ||
 		len(log.allowed) != 2 || log.allowed[1] {
-		t.Fatalf("connect after owner gone: once=%v asked=%d allowed=%v",
-			sink.once, approver.asked, log.allowed)
+		t.Fatalf("foreign connect: once=%v asked=%d revoked=%d allowed=%v",
+			sink.once, approver.asked, sink.revoked, log.allowed)
 	}
 }
 
-// An explicit loopback allow rule also gives an owned listener a once entry,
-// because a proxy-required allowlist holds no loopback rule. A listener the
-// session does not own keeps the eBPF-only path and gets no entry.
-func TestConnectGateLoopbackAllowRuleAddsOwnedOnceEntry(t *testing.T) {
+// A supervisor listener is refused before the policy: no prompt and no entry,
+// even under an allow rule.
+func TestConnectGateRefusesSupervisorListener(t *testing.T) {
+	for _, decision := range []string{"allow", "approve"} {
+		connect := loopbackConnect(t, decision)
+		sink := &recordingSink{}
+		approver := &refusingApprover{}
+		log := &decisionLog{}
+		g := NewConnectGate("s1", approver, log)
+		g.Attach(sink, (&classifier{target: netmonitor.TargetSupervisor}).classify, nil)
+
+		connect.run(g)
+		if approver.asked != 0 || len(sink.once) != 0 || len(log.allowed) != 1 || log.allowed[0] {
+			t.Fatalf("%s: once=%v asked=%d allowed=%v",
+				decision, sink.once, approver.asked, log.allowed)
+		}
+	}
+}
+
+// An explicit allow rule gives an owned local listener a once entry, because
+// a proxy-required allowlist holds no rule for it. A foreign local listener
+// keeps the eBPF-only path: no direct entry, and a pending once entry is
+// revoked.
+func TestConnectGateLocalAllowRuleAddsOnlyOwnedOnceEntry(t *testing.T) {
 	connect := loopbackConnect(t, "allow")
 	sink := &recordingSink{}
 	approver := &refusingApprover{}
-	own := &owner{owned: true}
+	cl := &classifier{target: netmonitor.TargetOwned}
 	g := NewConnectGate("s1", approver, nil)
-	g.Attach(sink, own.owns, nil)
+	g.Attach(sink, cl.classify, nil)
 
-	connect(g)
+	connect.run(g)
 	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 {
 		t.Fatalf("owned connect: once=%v asked=%d", sink.once, approver.asked)
 	}
 
-	own.owned = false
-	connect(g)
-	if len(sink.once) != 1 || approver.asked != 0 {
-		t.Fatalf("foreign connect: once=%v asked=%d", sink.once, approver.asked)
+	cl.target = netmonitor.TargetForeign
+	connect.run(g)
+	if len(sink.once) != 1 || approver.asked != 0 || sink.revoked != 1 {
+		t.Fatalf("foreign connect: once=%v asked=%d revoked=%d",
+			sink.once, approver.asked, sink.revoked)
+	}
+}
+
+// A socket that is already connected fails connect() before the eBPF hook, so
+// it gets no once entry that would stay pending.
+func TestConnectGateNoOnceEntryForConnectedSocket(t *testing.T) {
+	connect := loopbackConnect(t, "approve")
+	sa := &unix.SockaddrInet4{Port: int(connect.dst.Port()), Addr: connect.dst.Addr().As4()}
+	if err := unix.Connect(connect.sock, sa); err != nil {
+		t.Skipf("loopback connect: %v", err)
+	}
+	sink := &recordingSink{}
+	approver := &refusingApprover{}
+	g := NewConnectGate("s1", approver, nil)
+	g.Attach(sink, (&classifier{target: netmonitor.TargetOwned}).classify, nil)
+
+	connect.run(g)
+	if len(sink.once) != 0 || approver.asked != 0 {
+		t.Fatalf("connected socket: once=%v asked=%d", sink.once, approver.asked)
 	}
 }

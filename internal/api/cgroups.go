@@ -811,7 +811,7 @@ func applyCgroupV2WithProxyEndpoints(
 							emit.Publish(ev)
 						}
 
-						connectGateAttachLocal(app, sessionID, cmdID, emit, coll, cgid, ep)
+						connectGateAttachLocal(app, sessionID, cmdID, emit, pol, coll, cgid, ep)
 
 						// Optional DNS refresh loop for domain-based rules.
 						if hasDomains && strict && refreshInterval > 0 {
@@ -1179,7 +1179,7 @@ func setupEBPFViaNethelperWithProxyEndpoints(
 			ProtocolVersion: nethelper.CurrentProtocolVersion, SessionID: sessionID,
 			CgroupID: regResp.CgroupID, CgroupPath: cgroupPath, Mode: mode, DefaultDeny: true,
 		}
-		connectGateAttachHelper(app, sessionID, cmdID, emit, client, tmpl, allow)
+		connectGateAttachHelper(app, sessionID, cmdID, emit, pol, client, tmpl, allow)
 	}
 
 	helperWarnings := append([]string{}, regResp.Warnings...)

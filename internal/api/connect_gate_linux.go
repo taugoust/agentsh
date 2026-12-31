@@ -13,6 +13,7 @@ import (
 	"github.com/agentsh/agentsh/internal/netmonitor"
 	ebpftrace "github.com/agentsh/agentsh/internal/netmonitor/ebpf"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
+	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/cilium/ebpf"
 	"github.com/google/uuid"
 )
@@ -63,13 +64,14 @@ func connectGateAttachLocal(
 	app *App,
 	sessionID, cmdID string,
 	emit storeEmitter,
+	pol *policy.Engine,
 	coll *ebpf.Collection,
 	cgroupID uint64,
 	proxies []ebpftrace.AllowKey,
 ) {
 	connectGateFor(sessionID, cmdID, app.approvals, emit).Attach(
 		localConnectSink{coll: coll, cgroupID: cgroupID},
-		connectGateOwner(app, sessionID),
+		connectGateClassifier(app, sessionID, pol),
 		allowKeyAddrPorts(proxies),
 	)
 }
@@ -79,6 +81,7 @@ func connectGateAttachHelper(
 	app *App,
 	sessionID, cmdID string,
 	emit storeEmitter,
+	pol *policy.Engine,
 	client *nethelper.Client,
 	tmpl nethelper.UpdatePolicyMapRequest,
 	proxies []nethelper.PolicyMapEntry,
@@ -87,14 +90,20 @@ func connectGateAttachHelper(
 		helperConnectSink{
 			client: client,
 			tmpl:   tmpl,
-		}, connectGateOwner(app, sessionID), policyEntryAddrPorts(proxies))
+		}, connectGateClassifier(app, sessionID, pol), policyEntryAddrPorts(proxies))
 }
 
-// connectGateOwner returns the session's own-listener check. It is the rule the
-// proxy applies to local destinations: every listener was created in one of the
-// session's command cgroups. sock_diag reports that without reading other
-// processes' fd tables, which an unprivileged supervisor cannot do.
-func connectGateOwner(app *App, sessionID string) func(netip.AddrPort) bool {
+// connectGateClassifier returns the session's local-target classifier, the
+// proxy's rules for a direct connect: supervisor listeners are refused, local
+// addresses include 0.0.0.0 and the host's interface addresses, and a local
+// listener is owned only when it was created in one of the session's command
+// cgroups, as sock_diag reports. sock_diag needs no access to other processes'
+// fd tables, which an unprivileged supervisor cannot read.
+func connectGateClassifier(
+	app *App,
+	sessionID string,
+	pol *policy.Engine,
+) func(netip.AddrPort) netmonitor.LocalTarget {
 	if app == nil || app.sessions == nil {
 		return nil
 	}
@@ -102,8 +111,8 @@ func connectGateOwner(app *App, sessionID string) func(netip.AddrPort) bool {
 	if !ok || sess == nil {
 		return nil
 	}
-	return func(dst netip.AddrPort) bool {
-		return netmonitor.SessionOwnsLoopbackListener(sess, dst)
+	return func(dst netip.AddrPort) netmonitor.LocalTarget {
+		return netmonitor.ClassifyLocalTarget(sess, pol, dst)
 	}
 }
 
@@ -179,6 +188,10 @@ func (s localConnectSink) AllowConnect(_ context.Context, dst netip.AddrPort, on
 	return ebpftrace.AddAllowEntry(s.coll, connectAllowKey(s.cgroupID, dst), once)
 }
 
+func (s localConnectSink) RevokeOnce(_ context.Context, dst netip.AddrPort) error {
+	return ebpftrace.RemoveOnceEntry(s.coll, connectAllowKey(s.cgroupID, dst))
+}
+
 // connectAllowKey builds the exact TCP key that the BPF connect hook looks up.
 // IPv4 destinations use AF_INET, and IPv4-mapped IPv6 keeps AF_INET6.
 func connectAllowKey(cgroupID uint64, dst netip.AddrPort) ebpftrace.AllowKey {
@@ -206,14 +219,27 @@ type helperConnectSink struct {
 func (s helperConnectSink) RefusesOnceApprovals() bool { return true }
 
 func (s helperConnectSink) AllowConnect(ctx context.Context, dst netip.AddrPort, once bool) error {
+	req := s.entryRequest(dst)
+	req.Once = once
+	_, err := s.client.AddPolicyEntry(ctx, req)
+	return err
+}
+
+func (s helperConnectSink) RevokeOnce(ctx context.Context, dst netip.AddrPort) error {
+	req := s.entryRequest(dst)
+	req.Once = true
+	_, err := s.client.RemoveOnceEntry(ctx, req)
+	return err
+}
+
+// entryRequest is the session template with one exact TCP entry for dst.
+func (s helperConnectSink) entryRequest(dst netip.AddrPort) nethelper.UpdatePolicyMapRequest {
 	req := s.tmpl
 	req.RequestID = uuid.NewString()
-	req.Once = once
 	req.Allow = []nethelper.PolicyMapEntry{{
 		IP:       dst.Addr().String(),
 		Port:     int(dst.Port()),
 		Protocol: nethelper.TransportProtocolTCP,
 	}}
-	_, err := s.client.AddPolicyEntry(ctx, req)
-	return err
+	return req
 }

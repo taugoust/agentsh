@@ -463,33 +463,64 @@ func TestListenerGuardRefusalRules(t *testing.T) {
 	}
 }
 
-// The eBPF connect gate shares the proxy's own-listener rule. A listener from
-// any of the session's command cgroups, such as a background lane, counts as
-// owned. A foreign listener, a non-loopback target and a failed listener scan
-// do not.
-func TestSessionOwnsLoopbackListener(t *testing.T) {
+// stubSupervisorListeners replaces this process's listener list.
+func stubSupervisorListeners(t *testing.T, listeners []tcpListenEndpoint) {
+	t.Helper()
+	supervisorListenerMu.Lock()
+	prev := supervisorListenerProbe
+	supervisorListenerProbe = func() ([]tcpListenEndpoint, error) { return listeners, nil }
+	supervisorListenerMu.Unlock()
+	t.Cleanup(func() {
+		supervisorListenerMu.Lock()
+		supervisorListenerProbe = prev
+		supervisorListenerMu.Unlock()
+	})
+}
+
+// The eBPF connect gate classifies a direct connect with the proxy's rules.
+// Supervisor listeners are refused. Loopback, 0.0.0.0 and the host's interface
+// addresses are local. A local listener from any of the session's command
+// cgroups, such as a background lane, is owned. Any other local listener, or
+// a failed listener scan, is foreign.
+func TestClassifyLocalTarget(t *testing.T) {
 	const laneCgroup = uint64(300)
+	stubInterfaceAddrs(t, []net.Addr{
+		&net.IPNet{IP: net.ParseIP("192.0.2.10"), Mask: net.CIDRMask(24, 32)},
+	}, nil)
+	stubSupervisorListeners(t, []tcpListenEndpoint{
+		{addr: netip.MustParseAddr("127.0.0.1"), port: 7000},
+	})
 	stubSessionListeners(t, []listenSocket{
 		lsock("127.0.0.1", 3000, ownedCgroup),
 		lsock("127.0.0.1", 3002, laneCgroup),
 		lsock("127.0.0.1", 3001, foreignCgroup),
+		lsock("0.0.0.0", 4000, foreignCgroup),
 		lsock("192.0.2.10", 3003, ownedCgroup),
+		lsock("192.0.2.10", 3004, foreignCgroup),
 	}, nil)
 	sess := sessionWithCgroups(t, ownedCgroup, laneCgroup)
-	for target, want := range map[string]bool{
-		"127.0.0.1:3000":  true,
-		"127.0.0.1:3002":  true,
-		"127.0.0.1:3001":  false,
-		"127.0.0.1:3999":  false,
-		"192.0.2.10:3003": false,
+	for target, want := range map[string]LocalTarget{
+		"127.0.0.1:7000":   TargetSupervisor,
+		"0.0.0.0:7000":     TargetSupervisor,
+		"127.0.0.1:3000":   TargetOwned,
+		"127.0.0.1:3002":   TargetOwned,
+		"0.0.0.0:3000":     TargetOwned,
+		"192.0.2.10:3003":  TargetOwned,
+		"127.0.0.1:3001":   TargetForeign,
+		"127.0.0.1:4000":   TargetForeign,
+		"192.0.2.10:3004":  TargetForeign,
+		"192.0.2.10:4000":  TargetForeign,
+		"127.0.0.1:3999":   TargetForeign,
+		"198.51.100.7:443": TargetRemote,
 	} {
-		if got := SessionOwnsLoopbackListener(sess, netip.MustParseAddrPort(target)); got != want {
-			t.Errorf("SessionOwnsLoopbackListener(%s) = %v, want %v", target, got, want)
+		if got := ClassifyLocalTarget(sess, nil, netip.MustParseAddrPort(target)); got != want {
+			t.Errorf("ClassifyLocalTarget(%s) = %v, want %v", target, got, want)
 		}
 	}
 
 	stubSessionListeners(t, nil, errors.New("sock_diag unavailable"))
-	if SessionOwnsLoopbackListener(sess, netip.MustParseAddrPort("127.0.0.1:3000")) {
-		t.Error("a failed listener scan counted as owned")
+	if got := ClassifyLocalTarget(sess, nil, netip.MustParseAddrPort("127.0.0.1:3000")); got !=
+		TargetForeign {
+		t.Errorf("a failed listener scan classified as %v, want foreign", got)
 	}
 }

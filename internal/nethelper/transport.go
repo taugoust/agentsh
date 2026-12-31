@@ -61,6 +61,7 @@ const (
 	OperationRegisterSessionCgroup    Operation = "register_session_cgroup"
 	OperationUpdatePolicyMap          Operation = "update_policy_map"
 	OperationAddPolicyEntry           Operation = "add_policy_entry"
+	OperationRemoveOnceEntry          Operation = "remove_once_entry"
 	OperationCleanupSession           Operation = "cleanup_session"
 	OperationInstanceStatus           Operation = "instance_status"
 	OperationRenewInstance            Operation = "renew_instance"
@@ -75,6 +76,7 @@ func (op Operation) Valid() bool {
 	case OperationRegisterSessionCgroup,
 		OperationUpdatePolicyMap,
 		OperationAddPolicyEntry,
+		OperationRemoveOnceEntry,
 		OperationCleanupSession,
 		OperationInstanceStatus,
 		OperationRenewInstance,
@@ -169,6 +171,13 @@ type Backend interface {
 // add_policy_entry requests closed instead of silently dropping them.
 type policyEntryAdder interface {
 	AddPolicyEntry(
+		context.Context,
+		PeerInfo,
+		UpdatePolicyMapRequest,
+	) (UpdatePolicyMapResponse, error)
+	// RemoveOnceEntry drops the request's pending once entry, keeping a
+	// session entry.
+	RemoveOnceEntry(
 		context.Context,
 		PeerInfo,
 		UpdatePolicyMapRequest,
@@ -667,7 +676,7 @@ func (s *Server) dispatch(ctx context.Context, peer PeerInfo, data []byte) any {
 			}
 		}
 		return out
-	case OperationAddPolicyEntry:
+	case OperationAddPolicyEntry, OperationRemoveOnceEntry:
 		done, err := admitLifecycleOperation(s.Authorizer)
 		if err != nil {
 			return UpdatePolicyMapResponse{
@@ -695,10 +704,12 @@ func (s *Server) dispatch(ctx context.Context, peer PeerInfo, data []byte) any {
 			}
 		}
 		var resp UpdatePolicyMapResponse
-		if adder, ok := s.Backend.(policyEntryAdder); ok {
-			resp, err = adder.AddPolicyEntry(ctx, peer, req)
-		} else {
+		if adder, ok := s.Backend.(policyEntryAdder); !ok {
 			err = errors.New("nethelper backend does not support incremental policy entries")
+		} else if env.Operation == OperationRemoveOnceEntry {
+			resp, err = adder.RemoveOnceEntry(ctx, peer, req)
+		} else {
+			resp, err = adder.AddPolicyEntry(ctx, peer, req)
 		}
 		out := ensureUpdateResponse(req, resp, err)
 		if lifecycle, ok := s.Authorizer.(updateLifecycle); ok {
@@ -1096,12 +1107,29 @@ func (c *Client) AddPolicyEntry(
 	ctx context.Context,
 	req UpdatePolicyMapRequest,
 ) (UpdatePolicyMapResponse, error) {
+	return c.policyEntryRoundTrip(ctx, OperationAddPolicyEntry, req)
+}
+
+// RemoveOnceEntry drops a pending once entry for the request's one allow entry
+// and keeps a session entry.
+func (c *Client) RemoveOnceEntry(
+	ctx context.Context,
+	req UpdatePolicyMapRequest,
+) (UpdatePolicyMapResponse, error) {
+	return c.policyEntryRoundTrip(ctx, OperationRemoveOnceEntry, req)
+}
+
+func (c *Client) policyEntryRoundTrip(
+	ctx context.Context,
+	op Operation,
+	req UpdatePolicyMapRequest,
+) (UpdatePolicyMapResponse, error) {
 	c.fillUpdateRegistration(&req)
 	if err := validateAddPolicyEntry(req); err != nil {
 		return UpdatePolicyMapResponse{}, err
 	}
 	var resp UpdatePolicyMapResponse
-	if err := c.roundTrip(ctx, OperationAddPolicyEntry, req, &resp); err != nil {
+	if err := c.roundTrip(ctx, op, req, &resp); err != nil {
 		return resp, err
 	}
 	if err := validateResponseIdentity(

@@ -57,15 +57,17 @@ func TestConnectApproverOnceResolutionIsOnce(t *testing.T) {
 	}
 }
 
-// A once allow reaches the helper as a once add-entry request and is accepted.
-func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
+// fakeHelper accepts one nethelper request on a unix socket, records its
+// operation and body, and answers OK.
+func fakeHelper(t *testing.T) (*nethelper.Client, <-chan nethelper.RequestEnvelope) {
+	t.Helper()
 	sock := filepath.Join(t.TempDir(), "helper.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	got := make(chan nethelper.UpdatePolicyMapRequest, 1)
+	t.Cleanup(func() { ln.Close() })
+	got := make(chan nethelper.RequestEnvelope, 1)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -77,7 +79,7 @@ func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
 		var req nethelper.UpdatePolicyMapRequest
 		_ = json.Unmarshal(data, &env)
 		_ = json.Unmarshal(env.Request, &req)
-		got <- req
+		got <- env
 		_ = json.NewEncoder(conn).Encode(nethelper.UpdatePolicyMapResponse{
 			ProtocolVersion: nethelper.CurrentProtocolVersion,
 			RequestID:       req.RequestID,
@@ -85,14 +87,21 @@ func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
 			OK:              true,
 		})
 	}()
-
 	client := nethelper.NewClient(sock)
 	client.Dial = (&net.Dialer{}).DialContext
-	sink := helperConnectSink{client: client, tmpl: nethelper.UpdatePolicyMapRequest{
-		SessionID:   "s1",
-		CgroupID:    7,
-		DefaultDeny: true,
-	}}
+	return client, got
+}
+
+var helperSinkTemplate = nethelper.UpdatePolicyMapRequest{
+	SessionID:   "s1",
+	CgroupID:    7,
+	DefaultDeny: true,
+}
+
+// A once allow reaches the helper as a once add-entry request and is accepted.
+func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
+	client, got := fakeHelper(t)
+	sink := helperConnectSink{client: client, tmpl: helperSinkTemplate}
 	if err := sink.AllowConnect(
 		context.Background(),
 		netip.MustParseAddrPort("192.0.2.1:443"),
@@ -100,10 +109,32 @@ func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
 	); err != nil {
 		t.Fatalf("once allow: %v", err)
 	}
-	req := <-got
-	if !req.Once || len(req.Allow) != 1 || req.Allow[0].IP != "192.0.2.1" ||
-		req.Allow[0].Port != 443 {
-		t.Fatalf("helper request = %+v, want one once entry for 192.0.2.1:443", req)
+	env := <-got
+	var req nethelper.UpdatePolicyMapRequest
+	_ = json.Unmarshal(env.Request, &req)
+	if env.Operation != nethelper.OperationAddPolicyEntry || !req.Once || len(req.Allow) != 1 ||
+		req.Allow[0].IP != "192.0.2.1" || req.Allow[0].Port != 443 {
+		t.Fatalf("helper request = %s %+v, want one once entry for 192.0.2.1:443",
+			env.Operation, req)
+	}
+}
+
+// A revoke reaches the helper as a remove-once request for the one entry.
+func TestHelperConnectSinkRevokesOnceEntry(t *testing.T) {
+	client, got := fakeHelper(t)
+	sink := helperConnectSink{client: client, tmpl: helperSinkTemplate}
+	if err := sink.RevokeOnce(
+		context.Background(),
+		netip.MustParseAddrPort("127.0.0.1:8080"),
+	); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	env := <-got
+	var req nethelper.UpdatePolicyMapRequest
+	_ = json.Unmarshal(env.Request, &req)
+	if env.Operation != nethelper.OperationRemoveOnceEntry || len(req.Allow) != 1 ||
+		req.Allow[0].IP != "127.0.0.1" || req.Allow[0].Port != 8080 {
+		t.Fatalf("helper request = %s %+v", env.Operation, req)
 	}
 }
 

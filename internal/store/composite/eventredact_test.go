@@ -172,6 +172,9 @@ func TestEventMasksEachCredentialForm(t *testing.T) {
 	for _, payload := range []string{
 		`curl -u "alice:FAKEQUOTEPASS" https://example.test`,
 		`curl --user ':FAKEQUOTEPASS' https://example.test`,
+		`curl -u alice:'FAKEQUOTEPASS' https://example.test`,
+		`curl -u alice:"sec FAKEQUOTEPASS" https://example.test`,
+		`curl -u "alice:pass FAKEQUOTEPASS" https://example.test`,
 	} {
 		got := eventredact.Event(types.Event{PayloadCommand: payload}).PayloadCommand
 		if strings.Contains(got, "FAKEQUOTEPASS") {

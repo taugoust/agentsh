@@ -5,6 +5,7 @@ package api
 import (
 	"github.com/agentsh/agentsh/internal/nethelper"
 	ebpftrace "github.com/agentsh/agentsh/internal/netmonitor/ebpf"
+	"github.com/agentsh/agentsh/internal/policy"
 	"github.com/cilium/ebpf"
 )
 
@@ -13,12 +14,14 @@ import (
 func connectGateRelease(string, string) {}
 
 func connectGateAttachLocal(
-	*App, string, string, storeEmitter, *ebpf.Collection, uint64, []ebpftrace.AllowKey,
+	*App, string, string, storeEmitter, *policy.Engine, *ebpf.Collection, uint64,
+	[]ebpftrace.AllowKey,
 ) {
 }
 
 func connectGateAttachHelper(
-	*App, string, string, storeEmitter, *nethelper.Client, nethelper.UpdatePolicyMapRequest,
+	*App, string, string, storeEmitter, *policy.Engine, *nethelper.Client,
+	nethelper.UpdatePolicyMapRequest,
 	[]nethelper.PolicyMapEntry,
 ) {
 }
