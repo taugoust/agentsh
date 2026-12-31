@@ -10,3 +10,4 @@ go test -v ./internal/cli -run '^TestDraftApprovePublication'
 # CONNECT approvals: a client that closes keeps its approval pending, an allow
 # after close routes the retry, duplicates join, and timeout denies.
 go test ./internal/netmonitor -run '^(TestHandleConnectApproval|TestMaybeApprove)'
+go test ./internal/draftapproval
