@@ -100,14 +100,18 @@ func (a *App) refreshDirenvTool(w http.ResponseWriter, r *http.Request) {
 	// turns harmless probes such as /.envrc into approval prompts. Search only
 	// through the effective workspace. If no .envrc exists there, clear any
 	// prior imported snapshot without dispatching direnv at all. A working
-	// directory outside the workspace, which a real-paths session's commands
-	// may use (for example a worker's own git worktree), is searched alone:
-	// direnv then loads only that directory's .envrc.
+	// directory outside the workspace may still be a real-paths session's
+	// worker worktree, so it is searched only through its git worktree root.
+	// Outside both, no .envrc is evaluated.
 	searchRoot := s.WorkspaceMountPath()
+	var discoveryErr error
 	if !session.IsRealPathUnder(filepath.Clean(workdir), filepath.Clean(searchRoot)) {
-		searchRoot = workdir
+		searchRoot, discoveryErr = gitWorktreeRoot(workdir)
 	}
-	hasEnvrc, discoveryErr := direnvFileWithinWorkspace(workdir, searchRoot)
+	hasEnvrc := false
+	if discoveryErr == nil {
+		hasEnvrc, discoveryErr = direnvFileWithinWorkspace(workdir, searchRoot)
+	}
 	if discoveryErr != nil {
 		_, generation := s.DirenvEnvironmentForLane(lane)
 		result := refreshDirenvResult{State: "unavailable", Generation: generation}
@@ -245,6 +249,25 @@ func (a *App) persistDetachedDirenvLane(s *session.Session, lane string) error {
 		return nil
 	}
 	return a.persistDetachedDirenvState(s, true)
+}
+
+// gitWorktreeRoot returns the nearest directory at or above dir that holds a
+// .git entry, the worktree dir belongs to.
+func gitWorktreeRoot(dir string) (string, error) {
+	for current := filepath.Clean(dir); ; {
+		_, err := os.Lstat(filepath.Join(current, ".git"))
+		if err == nil {
+			return current, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", fmt.Errorf("direnv directory is outside the workspace and any git worktree")
+		}
+		current = parent
+	}
 }
 
 func direnvFileWithinWorkspace(workdir, workspaceRoot string) (bool, error) {

@@ -49,6 +49,19 @@ func TestChildExecutionLanes_DirenvImportStaysInClaimLane(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A git worktree carries a .git entry, which is what makes it a worktree root.
+	if err := os.WriteFile(
+		filepath.Join(worktree, ".git"),
+		[]byte("gitdir: /nowhere\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// An .envrc outside the workspace and outside any git worktree is never loaded.
+	stray := realDir(filepath.Join(t.TempDir(), "stray"))
+	if err := os.WriteFile(filepath.Join(stray, ".envrc"), []byte("# stray\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	bin := realDir(filepath.Join(t.TempDir(), "bin"))
 	// The fake direnv exports DEV_SHELL named after the directory it runs in
 	// and reports no change once that value is already in its environment.
@@ -145,6 +158,10 @@ func TestChildExecutionLanes_DirenvImportStaysInClaimLane(t *testing.T) {
 	// The child's next refresh sees its own import, not the parent's.
 	if state := refresh(child.token, worktree); state != "unchanged" {
 		t.Fatalf("repeated child refresh state = %q", state)
+	}
+	refresh(child.token, stray)
+	if got, _ := sess.DirenvEnvironmentForLane(lane); got["DEV_SHELL"] != "worker-tree" {
+		t.Fatalf("stray .envrc changed the child lane import: %#v", got)
 	}
 
 	app.revokeChildCapability(child, errChildCapabilityRevoked)
