@@ -322,7 +322,8 @@ func runHostMonitor(
 	}
 	// A launch that never reached guest readiness has no Git Draft to finalize.
 	// Once its terminal failed status is durable, remove its exact volume and
-	// session artifacts so Goal cleanup can prove they are gone.
+	// its own input bundle so Goal cleanup can prove they are gone. Artifacts of
+	// earlier runs in the session are kept.
 	removeUnreadyWorkspace := func() error {
 		if !volumeRequired || volume == nil || status.Guest != nil ||
 			status.State != HostMonitorFailed {
@@ -339,6 +340,9 @@ func runHostMonitor(
 		); err != nil {
 			return err
 		}
+		if request.InputArtifact == nil {
+			return nil
+		}
 		store, err := artifact.NewStore(
 			stateDir,
 			request.SessionID,
@@ -347,7 +351,7 @@ func runHostMonitor(
 		if err != nil {
 			return err
 		}
-		return deleteAllGitDraftArtifacts(store, request.SessionID)
+		return store.Delete(request.InputArtifact.ArtifactID, artifact.KindGitInputBundle)
 	}
 	if volumeRequired {
 		volumeRequest := WorkspaceVolumeRequest{

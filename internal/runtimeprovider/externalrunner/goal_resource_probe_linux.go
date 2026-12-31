@@ -1077,6 +1077,15 @@ func probeNeverStartedExternalSession(
 			return launchStatus, "never-started launch is not retired: " + launchDetail, evidence
 		}
 	}
+	absent, err := probeAbsentPath(r.SupervisorSocket)
+	if err != nil {
+		return "unknown", "cannot inspect never-started relay socket", map[string]any{
+			"error": err.Error(),
+		}
+	}
+	if !absent {
+		return "present", "never-started relay socket still exists", evidence
+	}
 	evidence["supervisor_socket_absent"] = true
 	evidence["relay_finished_unpublished"] = true
 	evidence["owner_process_stopped"] = true
