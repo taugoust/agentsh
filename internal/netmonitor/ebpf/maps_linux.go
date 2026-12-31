@@ -555,7 +555,9 @@ func validatePinnedExactMap(m *ebpf.Map, name string, cgroupID uint64) error {
 	var key AllowKey
 	var value uint8
 	for iter.Next(&key, &value) {
-		if key.CgroupID != cgroupID || value != 1 {
+		// A pending once entry is value 2 until the first connect spends it.
+		pendingOnce := value == 2 && name == "allowlist"
+		if key.CgroupID != cgroupID || (value != 1 && !pendingOnce) {
 			return fmt.Errorf("%s contains an entry outside the registered cgroup schema", name)
 		}
 		if err := validatePolicyEntries(cgroupID, []AllowKey{key}, nil, name); err != nil {

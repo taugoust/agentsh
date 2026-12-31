@@ -77,3 +77,22 @@ func TestAddAllowEntryOnceKeepsSessionEntry(t *testing.T) {
 		t.Fatalf("value = %d, want the session entry 1 kept", val)
 	}
 }
+
+// TestPinnedAllowlistAcceptsPendingOnceEntry pins that a helper restart can
+// adopt an allowlist that still holds a pending once entry.
+func TestPinnedAllowlistAcceptsPendingOnceEntry(t *testing.T) {
+	coll, err := LoadConnectProgram()
+	if err != nil {
+		t.Skipf("load bpf object: %v", err)
+	}
+	defer coll.Close()
+
+	key := AllowKey{CgroupID: 1234, Family: 2, Protocol: 6, Dport: 443}
+	copy(key.Addr[:4], []byte{192, 0, 2, 2})
+	if err := AddAllowEntry(coll, key, true); err != nil {
+		t.Fatalf("once entry: %v", err)
+	}
+	if err := validatePinnedExactMap(coll.Maps["allowlist"], "allowlist", 1234); err != nil {
+		t.Fatalf("validate allowlist with pending once entry: %v", err)
+	}
+}
