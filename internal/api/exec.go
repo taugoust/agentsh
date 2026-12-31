@@ -64,6 +64,10 @@ type extraProcConfig struct {
 	// prevents command admission from being reported as successful.
 	onProcessStarted func(pid, processGroupID int) error
 
+	// direnvLane selects the child lane whose direnv import the command
+	// receives. Empty means the parent's session import.
+	direnvLane string
+
 	// outputArtifact receives the complete combined stdout/stderr write stream
 	// for trusted callers that requested a bounded remote overflow artifact.
 	outputArtifact *commandOutputArtifactCapture
@@ -1241,6 +1245,21 @@ func buildPolicyEnv(
 	s *session.Session,
 	overrides map[string]string,
 ) ([]string, error) {
+	return buildPolicyEnvFor(pol, hostEnv, s, overrides, "", true)
+}
+
+// buildPolicyEnvFor builds the policy environment with the direnv import of one
+// child lane, or of the parent when direnvLane is empty. It sets TMPDIR, TEMP
+// and TMP to the session temporary directory only when sessionTmp is set; a
+// jail that shares the host /tmp keeps the caller's values instead.
+func buildPolicyEnvFor(
+	pol policy.ResolvedEnvPolicy,
+	hostEnv []string,
+	s *session.Session,
+	overrides map[string]string,
+	direnvLane string,
+	sessionTmp bool,
+) ([]string, error) {
 	minimal := map[string]string{}
 	hostMap := map[string]string{}
 	for _, kv := range hostEnv {
@@ -1284,7 +1303,7 @@ func buildPolicyEnv(
 			}
 		}
 	}
-	if tmp := s.RuntimeTmpPath(); tmp != "" {
+	if tmp := s.RuntimeTmpPath(); tmp != "" && sessionTmp {
 		minimal["TMPDIR"] = tmp
 		minimal["TEMP"] = tmp
 		minimal["TMP"] = tmp
@@ -1342,7 +1361,7 @@ func buildPolicyEnv(
 	// Direnv imports have their own policy boundary and intentionally bypass the
 	// ordinary request/session env allowlist. They remain private session state.
 	if s != nil {
-		direnvEnv, _ := s.DirenvEnvironment()
+		direnvEnv, _ := s.DirenvEnvironmentForLane(direnvLane)
 		for key := range direnvEnv {
 			if policy.DirenvImportImmutableDenied(key) {
 				delete(direnvEnv, key)
@@ -1373,7 +1392,18 @@ func buildCommandEnvironment(
 	overrides map[string]string,
 	extra *extraProcConfig,
 ) ([]string, error) {
-	env, err := buildPolicyEnv(envPol, hostEnv, s, overrides)
+	direnvLane := ""
+	if extra != nil {
+		direnvLane = extra.direnvLane
+	}
+	env, err := buildPolicyEnvFor(
+		envPol,
+		hostEnv,
+		s,
+		overrides,
+		direnvLane,
+		!commandJailSharesTmp(cfg),
+	)
 	if err != nil {
 		return nil, err
 	}

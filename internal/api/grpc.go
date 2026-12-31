@@ -636,15 +636,16 @@ func (s *grpcServer) ExecStream(in *structpb.Struct, stream grpc.ServerStream) e
 				code = "E_APPROVAL_TIMEOUT"
 			}
 		}
+		denied := policyDeniedText(pre)
 		outcome := &types.ExecOutcome{
 			CommandStarted: false,
 			DispatchState:  "not_dispatched",
 			FailureKind:    types.ExecFailureDenied,
 			Code:           code,
-			Message:        "command denied by policy",
+			Message:        denied,
 		}
 		emitRefusal(outcome)
-		return status.Error(codes.PermissionDenied, "command denied by policy")
+		return status.Error(codes.PermissionDenied, denied)
 	}
 
 	commandStarted := false

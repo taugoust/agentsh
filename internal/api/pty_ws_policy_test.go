@@ -50,7 +50,10 @@ func TestPTYWebSocket_RespectsCommandPolicyDeny(t *testing.T) {
 		Version: 1,
 		Name:    "test",
 		CommandRules: []policy.CommandRule{
-			{Name: "deny-sh", Commands: []string{"sh"}, Decision: string(types.DecisionDeny)},
+			{
+				Name: "deny-sh", Commands: []string{"sh"}, Decision: string(types.DecisionDeny),
+				Message: ruleDenialMessage,
+			},
 		},
 	}
 	engine, err := policy.NewEngine(p, false, true)
@@ -108,5 +111,9 @@ func TestPTYWebSocket_RespectsCommandPolicyDeny(t *testing.T) {
 	}
 	if m["type"] != "error" {
 		t.Fatalf("expected type=error, got %v (%q)", m["type"], string(msg))
+	}
+	if got, _ := m["message"].(string); !strings.Contains(got, "command denied") ||
+		!strings.Contains(got, ruleDenialMessage) {
+		t.Fatalf("denial message = %q, want marker and rule message", got)
 	}
 }

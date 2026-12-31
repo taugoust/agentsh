@@ -162,7 +162,7 @@ func (a *App) startPTY(
 	if pre.EffectiveDecision == types.DecisionDeny {
 		a.emitCommandDBBypassAttempt(ctx, sess, sessionID, cmdID, pre)
 		defer unlock()
-		msg := "command denied by policy"
+		msg := policyDeniedText(pre)
 		if compositionErrorCode != "" {
 			msg = compositionErrorCode + ": " + pre.Message
 		}

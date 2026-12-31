@@ -167,8 +167,9 @@ var childPeerRoutes = []childPeerRoute{
 	newChildPeerRoute(http.MethodGet, "detached/status", childPeerAllow),
 	newChildPeerRoute(http.MethodGet, "sessions/{id}", childPeerAllow),
 	newChildPeerRoute(http.MethodGet, "sessions/{id}/network-enforcement", childPeerAllow),
-	// Runs with the same policy for parent and child and has no lane state.
-	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/refresh_direnv", childPeerAllow),
+	// A child's direnv import belongs to its lane and reaches only its own
+	// commands, never the parent's or another child's.
+	newChildPeerRoute(http.MethodPost, "sessions/{id}/tools/refresh_direnv", childPeerAttribute),
 	// File tools act in the child's lane. A read lease belongs to the lane
 	// that was granted it, so a child can neither use nor release the
 	// parent's leases or another child's.

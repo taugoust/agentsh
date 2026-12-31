@@ -164,7 +164,12 @@ let
         Type = "simple";
         ExecStart =
           "${lib.getExe cfg.package} nethelper serve --socket ${nethelperSocketPath instance} --uid ${toString instance.uid} --pin-root ${nethelperPinRoot instance}"
-          + lib.optionalString cfg.sandbox.nixDaemon.enable " --nix-daemon ${lib.getExe' cfg.sandbox.nixDaemon.package "nix-daemon"} --nix-daemon-socket-dir ${cfg.sandbox.nixDaemon.socketDir}";
+          + lib.optionalString cfg.sandbox.nixDaemon.enable (
+            " --nix-daemon ${lib.getExe' cfg.sandbox.nixDaemon.package "nix-daemon"} --nix-daemon-socket-dir ${cfg.sandbox.nixDaemon.socketDir}"
+            + lib.concatMapStrings (
+              path: " --nix-daemon-extra-sandbox-path ${path}"
+            ) cfg.sandbox.nixDaemon.extraSandboxPaths
+          );
         User = "root";
         Group = "root";
         LoadCredential = "agentsh-nethelper-instance-credential:${instance.credentialFile}";
@@ -808,6 +813,11 @@ in
           default = "/nix/var/nix/agentsh";
           description = "Root-owned directory for per-session daemon sockets. It must stay visible inside session jails.";
         };
+        extraSandboxPaths = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Absolute paths added to every session daemon's extra-sandbox-paths, passed to nethelper serve as --nix-daemon-extra-sandbox-path. Needs nixDaemon.enable.";
+        };
       };
     };
 
@@ -1003,6 +1013,15 @@ in
             && lib.hasPrefix "/nix/var/nix/" cfg.sandbox.nixDaemon.socketDir
           );
         message = "services.agentsh.sandbox.nixDaemon.socketDir must be an absolute traversal-free path below /nix/var/nix.";
+      }
+      {
+        assertion =
+          cfg.sandbox.nixDaemon.extraSandboxPaths == [ ]
+          || (
+            cfg.sandbox.nixDaemon.enable
+            && lib.all (path: safeAbsolutePath path && path != "/") cfg.sandbox.nixDaemon.extraSandboxPaths
+          );
+        message = "services.agentsh.sandbox.nixDaemon.extraSandboxPaths needs nixDaemon.enable and absolute paths of letters, digits and _./+@- only.";
       }
       {
         assertion = !cfg.nethelper.enable || cfg.nethelper.instances != { };

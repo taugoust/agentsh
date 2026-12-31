@@ -13,13 +13,20 @@ func fileApprovalScope(operation, filePath, rule string) (approvals.Scope, bool)
 	return approvals.NewFileScopeWithRule(operation, cleanPath, rule)
 }
 
+// fileApprovalScopeOptions returns the file's scope and the scopes a prompt
+// offers. A rule that asks for exact approval offers only the file itself.
 func fileApprovalScopeOptions(
 	operation, filePath, rule string,
+	exactOnly bool,
 ) (approvals.Scope, bool, []map[string]any) {
 	cleanPath := filepath.ToSlash(filepath.Clean(filePath))
 	exact, ok := fileApprovalScope(operation, cleanPath, rule)
 	if !ok {
 		return approvals.Scope{}, false, nil
+	}
+	if exactOnly {
+		exact.Exact = true
+		return exact, true, []map[string]any{approvals.ScopeFields(exact)}
 	}
 
 	dirPath := cleanPath

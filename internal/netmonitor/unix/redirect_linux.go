@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/stub"
@@ -19,9 +21,24 @@ import (
 // stubBinaryPath is the path to the agentsh-stub binary.
 var stubBinaryPath string
 
-// ErrRedirectPathTooLong is returned when the stub symlink path exceeds the
+// ErrRedirectPathTooLong is returned when the stub exec path exceeds the
 // original filename length, making in-place memory overwrite impossible.
-var ErrRedirectPathTooLong = errors.New("stub symlink path longer than original filename")
+var ErrRedirectPathTooLong = errors.New("stub exec path longer than original filename")
+
+// stubExecFD is the tracee fd that holds the agentsh-stub binary during a
+// redirected execve. It differs from wellKnownStubFD (100), the socket, and
+// from the composition channel and adapter fds (101, 102).
+const stubExecFD = 103
+
+// stubExecPath is the pathname a redirected execve runs. The tracee resolves
+// it in its own mount namespace, so it must not name a file the supervisor
+// created: a strict command jail replaces /tmp with a private one and would
+// not see a host temp directory (exit 127). /proc/self/fd/N names the stub
+// binary the supervisor injected at stubExecFD, in whatever namespace the
+// tracee lives.
+func stubExecPath() string {
+	return filepath.Join(string(filepath.Separator), "proc", "self", "fd", strconv.Itoa(stubExecFD))
+}
 
 // SetStubBinaryPath sets the path to the agentsh-stub binary.
 func SetStubBinaryPath(path string) {
@@ -54,31 +71,39 @@ func createStubSocketPair() (stubRawFD int, srvConn net.Conn, err error) {
 // Three-phase approach:
 //  1. Inject stub socket fd into tracee via SECCOMP_ADDFD (without SEND — notification stays
 //     pending)
-//  2. Overwrite filename in tracee memory with stub symlink path via process_vm_writev
+//  2. Inject the agentsh-stub binary at stubExecFD and overwrite filename in tracee memory
+//     with stubExecPath via process_vm_writev
 //  3. Return nil to signal the caller should respond with CONTINUE (kernel re-executes
 //     modified execve)
 //
-// If the stub symlink path is longer than the original filename, the overwrite
+// If the stub exec path is longer than the original filename, the overwrite
 // cannot safely fit and we return ErrRedirectPathTooLong. The caller should deny.
 //
 // Parameters:
 //   - filenamePtr: the tracee memory address of the filename string (from execve arg0)
-//   - stubSymlinkPath: short path to a symlink that points to agentsh-stub
+//   - stubPath: the agentsh-stub binary in the supervisor's mount namespace
 func handleRedirect(
 	notifFD int,
 	reqID uint64,
 	ctx ExecveContext,
 	filenamePtr uint64,
-	stubSymlinkPath string,
+	stubPath string,
 	originalFilenameLen int,
 	redirect *types.RedirectInfo,
 ) error {
 	// Validate the stub path fits within the original filename's memory.
 	// The original string at filenamePtr has originalFilenameLen+1 bytes (including null).
-	// We need len(stubSymlinkPath)+1 bytes for the replacement.
-	if len(stubSymlinkPath) > originalFilenameLen {
+	// We need len(execPath)+1 bytes for the replacement.
+	execPath := stubExecPath()
+	if len(execPath) > originalFilenameLen {
 		return ErrRedirectPathTooLong
 	}
+
+	stubFD, err := sysunix.Open(stubPath, sysunix.O_RDONLY|sysunix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open agentsh-stub: %w", err)
+	}
+	defer sysunix.Close(stubFD)
 
 	stubRawFD, srvConn, err := createStubSocketPair()
 	if err != nil {
@@ -97,9 +122,20 @@ func handleRedirect(
 		return fmt.Errorf("addfd: %w", err)
 	}
 
-	// Phase 2: Overwrite the filename in tracee memory with the stub symlink path.
+	if _, err := NotifAddFD(
+		notifFD,
+		reqID,
+		stubFD,
+		stubExecFD,
+		SECCOMP_ADDFD_FLAG_SETFD,
+	); err != nil {
+		srvConn.Close()
+		return fmt.Errorf("addfd agentsh-stub: %w", err)
+	}
+
+	// Phase 2: Overwrite the filename in tracee memory with the stub exec path.
 	// The tracee is frozen on the seccomp notification, so no race condition.
-	if err := writeString(ctx.PID, filenamePtr, stubSymlinkPath); err != nil {
+	if err := writeString(ctx.PID, filenamePtr, execPath); err != nil {
 		srvConn.Close()
 		// fd 100 is already injected but the execve will be denied by caller.
 		// The leaked fd is harmless — the tracee doesn't know about it.

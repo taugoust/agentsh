@@ -162,12 +162,29 @@ func probeGoalResourcesWithUnitQuery(
 		}
 		if goalresource.IsAllocatingResourceKind(entry.Kind) {
 			if _, ok := goalresource.CreatorCompletion(record, entry.Kind, entry.Key); !ok {
-				return GoalResourceProbe{}, fmt.Errorf(
-					"Goal resource sequence %d (%s %s) has no completed allocator transaction",
-					entry.Sequence,
-					entry.Kind,
-					entry.Key,
+				detail, evidence, proven := absentWithoutCreatorCompletion(
+					ctx, record, entry, unitQuery,
 				)
+				if !proven {
+					return GoalResourceProbe{}, fmt.Errorf(
+						"Goal resource sequence %d (%s %s) has no completed allocator transaction",
+						entry.Sequence,
+						entry.Kind,
+						entry.Key,
+					)
+				}
+				evidence["proof"] = detail
+				checks = append(
+					checks,
+					GoalResourceCheck{
+						Sequence: entry.Sequence,
+						Kind:     entry.Kind,
+						Key:      entry.Key,
+						Absent:   true,
+						Evidence: evidence,
+					},
+				)
+				continue
 			}
 		}
 		status, detail, evidence := diagnoseGoalResource(
@@ -270,12 +287,18 @@ func reportGoalResourcesWithUnitQuery(
 					entry.Kind,
 					entry.Key,
 				); !ok {
-					status, detail, evidence = "unknown",
-						"allocator reservation has no completed creator transaction",
-						map[string]any{
-							"creator_completion":   "missing",
-							"physical_observation": evidence,
-						}
+					if proofDetail, proofEvidence, proven := absentWithoutCreatorCompletion(
+						ctx, record, entry, unitQuery,
+					); proven {
+						status, detail, evidence = "gone", proofDetail, proofEvidence
+					} else {
+						status, detail, evidence = "unknown",
+							"allocator reservation has no completed creator transaction",
+							map[string]any{
+								"creator_completion":   "missing",
+								"physical_observation": evidence,
+							}
+					}
 				} else {
 					var creator struct {
 						ExitStatus int `json:"exit_status"`
@@ -313,6 +336,97 @@ func reportGoalResourcesWithUnitQuery(
 		CheckedBootID: checkedBoot,
 		Entries:       entries,
 	}
+}
+
+// absentWithoutCreatorCompletion proves that an allocating reservation with no
+// creator completion owns nothing physical. A reservation is written before its
+// creator runs, so a failed start can leave one behind with nothing created. Only
+// session and relay/egress socket kinds are proven, and only when every path they
+// would own is absent, a local user unit is quiescent, and no VM rows name the
+// session. Anything else, including an unreadable row, stays unproven.
+func absentWithoutCreatorCompletion(
+	ctx context.Context,
+	record goalresource.Record,
+	entry goalresource.Entry,
+	unitQuery unitQuery,
+) (string, map[string]any, bool) {
+	var r probeResource
+	if json.Unmarshal(entry.Resource, &r) != nil {
+		return "", nil, false
+	}
+	switch entry.Kind {
+	case "session":
+		return sessionAbsentWithoutCreator(ctx, record, r, unitQuery)
+	case "relay", "egress_socket":
+		absent, err := probeAbsentPath(r.SocketPath)
+		if err != nil || !absent {
+			return "", nil, false
+		}
+		for _, other := range record.Resources {
+			var session probeResource
+			if other.Kind != "session" || json.Unmarshal(other.Resource, &session) != nil ||
+				session.SessionID != r.SessionID {
+				continue
+			}
+			detail, evidence, proven := sessionAbsentWithoutCreator(
+				ctx, record, session, unitQuery,
+			)
+			if !proven {
+				return "", nil, false
+			}
+			evidence["socket_path"] = r.SocketPath
+			return detail, evidence, true
+		}
+	}
+	return "", nil, false
+}
+
+func sessionAbsentWithoutCreator(
+	ctx context.Context,
+	record goalresource.Record,
+	r probeResource,
+	unitQuery unitQuery,
+) (string, map[string]any, bool) {
+	if r.SessionID != record.SessionID || r.StatePath == "" || r.SupervisorSocket == "" ||
+		(r.ProviderKind != "local" && r.ProviderKind != "external") {
+		return "", nil, false
+	}
+	for _, path := range []string{r.SupervisorSocket, r.StatePath} {
+		absent, err := probeAbsentPath(path)
+		if err != nil || !absent {
+			return "", nil, false
+		}
+	}
+	evidence := map[string]any{
+		"creator_completion": "missing",
+		"state_path":         r.StatePath,
+		"supervisor_socket":  r.SupervisorSocket,
+	}
+	if r.ProviderKind == "local" {
+		if r.UnitName == "" || unitQuery == nil {
+			return "", nil, false
+		}
+		state, err := unitQuery(ctx, "session", r.UnitName)
+		if err != nil {
+			return "", nil, false
+		}
+		if gone, _, unknown := unitQuiescence("session", state); !gone || unknown {
+			return "", nil, false
+		}
+		evidence["unit"] = r.UnitName
+		evidence["load_state"] = state.loadState
+	}
+	for _, other := range record.Resources {
+		switch other.Kind {
+		case "vm_identity", "vm_launch", "vm_boot":
+			var row probeResource
+			if json.Unmarshal(other.Resource, &row) != nil || row.SessionID == r.SessionID {
+				return "", nil, false
+			}
+		}
+	}
+	return "no creator completion, and every path and unit the session would own " +
+		"is provably absent", evidence, true
 }
 
 func creatorCompletionEvidence(
@@ -895,6 +1009,9 @@ func probeExternalSessionResource(
 		record.SessionID,
 	)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return probeNeverStartedExternalSession(ctx, record, r, boot, refs, evidence)
+		}
 		return "unknown", "retained external ControlPlaneSnapshot metadata is unreadable",
 			map[string]any{
 				"error": err.Error(),
@@ -959,6 +1076,135 @@ func probeExternalSessionResource(
 	evidence["vm_launches"] = launchEvidence
 	return "gone", "external session hashed relay is absent, " +
 		"exact monitor owner and every launch scope are retired", evidence
+}
+
+// probeNeverStartedExternalSession proves absence for a launch that ended before
+// ControlPlaneSnapshot metadata was written. Every check must pass; any missing
+// or unreadable proof keeps the result unknown.
+func probeNeverStartedExternalSession(
+	ctx context.Context,
+	record goalresource.Record,
+	r probeResource,
+	boot string,
+	refs map[string]goalresource.Reference,
+	evidence map[string]any,
+) (string, string, map[string]any) {
+	relayFinished := false
+	for _, entry := range record.Resources {
+		if entry.Kind != "created" || entry.Key != "relay/"+r.SupervisorSocket {
+			continue
+		}
+		var completion struct {
+			Kind       string `json:"kind"`
+			Key        string `json:"key"`
+			ExitStatus int    `json:"exit_status"`
+		}
+		if json.Unmarshal(entry.Resource, &completion) != nil {
+			return "unknown", "relay finished row is unreadable", evidence
+		}
+		if completion.Kind == "relay" && completion.Key == r.SupervisorSocket &&
+			completion.ExitStatus != 0 {
+			relayFinished = true
+		}
+	}
+	if !relayFinished {
+		return "unknown", "relay has no failed finished row proving it was never published",
+			evidence
+	}
+	status, err := ReadHostMonitorStatus(r.StatePath)
+	if err != nil || status.State != HostMonitorFailed || !hostMonitorStatusTerminal(status) {
+		return "unknown", "host monitor status is unreadable or not terminal", evidence
+	}
+	start, err := strconv.ParseUint(status.Monitor.StartIdentity, 10, 64)
+	if err != nil || start == 0 {
+		return "unknown", "host monitor start identity is invalid", evidence
+	}
+	var owner probeResource
+	ownerCount := 0
+	for _, entry := range record.Resources {
+		if entry.Kind != "vm_identity" {
+			continue
+		}
+		var candidate probeResource
+		if json.Unmarshal(entry.Resource, &candidate) != nil {
+			return "unknown", "external process identity row is unreadable", evidence
+		}
+		if candidate.SessionID == record.SessionID && candidate.ProcessRole == "host-monitor" &&
+			candidate.PID == status.Monitor.PID && candidate.Starttime == start &&
+			candidate.HostBootID == status.Monitor.BootID &&
+			candidate.ProcessUID == record.OwnerUID {
+			owner = candidate
+			ownerCount++
+		}
+	}
+	if ownerCount != 1 || status.Monitor.BootID != record.OwnerBootID {
+		return "unknown", "host monitor status does not match one recorded host-monitor identity",
+			evidence
+	}
+	ownerObservation := probeProcess(owner, boot)
+	evidence["owner_process"] = ownerObservation.evidence
+	if ownerObservation.status != "gone" {
+		return ownerObservation.status,
+			"host monitor owner is not stopped: " + ownerObservation.detail, evidence
+	}
+	volumeCount := 0
+	for _, entry := range record.Resources {
+		if entry.Kind != "volume" {
+			continue
+		}
+		var volume probeResource
+		if json.Unmarshal(entry.Resource, &volume) != nil {
+			return "unknown", "volume row is unreadable", evidence
+		}
+		if volume.SessionID != record.SessionID {
+			continue
+		}
+		volumeStatus, volumeDetail, volumeEvidence := probeVolumeResource(
+			ctx,
+			record,
+			volume,
+			boot,
+			refs,
+		)
+		if volumeStatus != "gone" {
+			return volumeStatus, "never-started volume is not removed: " + volumeDetail,
+				volumeEvidence
+		}
+		volumeCount++
+	}
+	if volumeCount != 1 {
+		return "unknown", "never-started session lacks one exact volume reservation", evidence
+	}
+	launches := matchingLaunches(record, record.SessionID, "", 0, 0, "")
+	if len(launches) == 0 {
+		return "unknown", "never-started session has no recorded VM launch scope", evidence
+	}
+	for _, launch := range launches {
+		launchStatus, launchDetail, _ := probeLaunchResource(
+			record,
+			"vm_launch",
+			launch,
+			boot,
+			refs,
+		)
+		if launchStatus != "gone" {
+			return launchStatus, "never-started launch is not retired: " + launchDetail, evidence
+		}
+	}
+	absent, err := probeAbsentPath(r.SupervisorSocket)
+	if err != nil {
+		return "unknown", "cannot inspect never-started relay socket", map[string]any{
+			"error": err.Error(),
+		}
+	}
+	if !absent {
+		return "present", "never-started relay socket still exists", evidence
+	}
+	evidence["supervisor_socket_absent"] = true
+	evidence["relay_finished_unpublished"] = true
+	evidence["owner_process_stopped"] = true
+	return "gone", "never-started external session: relay finished unpublished, " +
+		"monitor terminal and stopped, volume and launch retired", evidence
 }
 
 func probeSessionResource(

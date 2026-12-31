@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/agentsh/agentsh/internal/nixdaemonsocket"
 )
@@ -63,9 +64,32 @@ func nixDaemonUnitPattern(uid uint32) string {
 	return nixDaemonUnitPrefix + strconv.FormatUint(uint64(uid), 10) + "-*"
 }
 
-// NixDaemonConfig returns the NIX_CONFIG value for a session daemon.
-func NixDaemonConfig() string {
-	return strings.Join(NixDaemonForcedSettings, "\n") + "\n"
+// ValidateNixDaemonExtraSandboxPaths rejects paths that are not absolute and
+// clean, are the root directory, or would break the space-separated
+// extra-sandbox-paths setting (whitespace, control characters or '=').
+func ValidateNixDaemonExtraSandboxPaths(paths []string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == string(filepath.Separator) ||
+			strings.ContainsFunc(p, func(r rune) bool {
+				return r == '=' || unicode.IsSpace(r) || unicode.IsControl(r)
+			}) {
+			return fmt.Errorf(
+				"extra sandbox path %q must be absolute, clean, and free of spaces or '='",
+				p,
+			)
+		}
+	}
+	return nil
+}
+
+// NixDaemonConfig returns the NIX_CONFIG value for a session daemon. The
+// extra sandbox paths come only from the helper's own operator flags.
+func NixDaemonConfig(extraSandboxPaths []string) string {
+	lines := append([]string(nil), NixDaemonForcedSettings...)
+	if len(extraSandboxPaths) > 0 {
+		lines = append(lines, "extra-sandbox-paths = "+strings.Join(extraSandboxPaths, " "))
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 // NixDaemonEnvironment is the complete environment of a session daemon. The
@@ -77,11 +101,12 @@ func NixDaemonEnvironment(
 	socketPath string,
 	proxy netip.AddrPort,
 	caBundle string,
+	extraSandboxPaths []string,
 ) []string {
 	proxyURL := "http://" + proxy.String()
 	env := []string{
 		"PATH=" + filepath.Dir(daemonPath),
-		"NIX_CONFIG=" + NixDaemonConfig(),
+		"NIX_CONFIG=" + NixDaemonConfig(extraSandboxPaths),
 		"NIX_DAEMON_SOCKET_PATH=" + socketPath,
 		"http_proxy=" + proxyURL,
 		"https_proxy=" + proxyURL,

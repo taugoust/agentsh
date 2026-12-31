@@ -451,6 +451,14 @@ These kinds are once-only:
 
 Every exchange message fits in 1 MiB, the most either end reads. A journal record is at most 128 KiB as encoded JSON: an approval whose record would be larger is denied at once with a reason naming the limit, and resolution reasons are cut to 4096 bytes. A response carries a pending snapshot of at most 448 KiB (oldest approvals first; others appear once earlier ones end) and fills the rest of an 896 KiB budget with journal records, always at least one, so its cursor always advances. A parent sends at most 768 KiB of resolution records per request. Approval actors larger than 2 KiB, from any tool, are reduced to their short scalar entries with `"truncated": true`.
 
+### Goal egress approval routing
+
+A Draft started by `spawn_subagent` asks its host egress approvals through its parent session. A Pi Auto VM Goal is launched by the parent Pi, so the parent creates the same delegation for it:
+
+- `POST /api/v1/sessions/{id}/tools/goal_egress_approval` with `{"goal_id": "...", "actor": {...}}` (`actor` optional) answers HTTP 201 `{"goal_id": "...", "env": {"AGENTSH_HOST_EGRESS_APPROVAL_TOKEN": "...", "AGENTSH_HOST_EGRESS_APPROVAL_SESSION_ID": "session-...", "AGENTSH_HOST_EGRESS_APPROVAL_SUPERVISOR": "unix://..."}}`. Hand `env` to the Goal's pi-auto exactly as `spawn_subagent` hands it to a Draft. A second create for the same Goal is HTTP 409.
+- `DELETE /api/v1/sessions/{id}/tools/goal_egress_approval/{goal_id}` revokes it (HTTP 204, or 404 when unknown) and cancels its pending approvals. Call it when the Goal is reaped or discarded. The delegation also ends with the session and with the supervisor.
+- Both require the detached control token of the session's own top-level frontend, like a Draft `spawn_subagent`. Child capabilities, known child peers and `PI_AUTO` workers are refused with HTTP 403.
+
 ### `read_file`
 
 Request:
@@ -629,6 +637,7 @@ The user's other sockets are not AgentSH's to guard, but a jailed command must n
 
 - `/tmp` and `/var/tmp` are the session's runtime temporary directory, the same directory as `TMPDIR` and `AGENT_TMP` (`<workspaces>/<session>/tmp` under the session state, hidden from other sessions with the state root). Both names show the same directory. Files persist from one command to the next for the session's lifetime. A session without a runtime temporary directory gets an empty tmpfs per command instead (mode 1777, half of memory at most).
 - `/dev/shm` is an empty tmpfs per command (mode 1777, half of memory at most).
+- With `sandbox.command_jail.share_tmp: true`, `/tmp` and `/var/tmp` stay the host's: no session tmp is bound, file tools and working directories keep real `/tmp` paths, and the caller's `TMPDIR`/`TEMP`/`TMP` are kept. The jail masks each `/tmp/tmux-<uid>` and `/tmp/ssh-*` directory that exists at command start (empty read-only tmpfs; policy-allowed sockets stay bound back). Directories created later are not masked: only the connect-time unix socket policy and peer check guard them.
 - `/run/user` is an empty read-only tmpfs. `/run/user/<uid>`, and the supervisor's `XDG_RUNTIME_DIR` when it lies elsewhere, is an empty writable tmpfs of 16 MiB that lasts for one command.
 - A fresh writable tmpfs gets a Landlock write rule when Landlock is on, since no policy path names its new inode. It belongs to the command alone.
 - Bubblewrap composition sees the replaced directories as the command does (agentsh#105). The wrapper hands the broker each one at its path in the jail, with the Landlock rights the jail holds on the mounted directory itself: the session temporary directory's rule for `/tmp` and `/var/tmp`, the write rule of a fresh writable tmpfs. The supervisor admits those paths to the composition roots that admit the session temporary directory, as written or with symlinks resolved, and admits a writable tmpfs as a write root. It tells the wrapper which root classes it admitted each path to, and the wrapper drops any right outside them. So `--bind /tmp /tmp` clones a writable `/tmp`, and a plan can mount a tmpfs below it. `/run/user`, which no rule names, gets no rights. The bound-back paths keep their read-only mounts in the clone.

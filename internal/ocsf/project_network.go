@@ -83,6 +83,7 @@ func buildConnInfo(ev types.Event) *ocsfpb.ConnectionInfo {
 		}
 	case "net_connect",
 		"connection_allowed",
+		"egress_approval_allowed",
 		"connect_redirect",
 		"ptrace_network",
 		"mcp_network_connection":
@@ -103,12 +104,13 @@ func buildConnInfo(ev types.Event) *ocsfpb.ConnectionInfo {
 
 func init() {
 	netMappings := map[string]uint32{
-		"net_connect":            NetworkActivityOpen,
-		"connection_allowed":     NetworkActivityOpen,
-		"connect_redirect":       NetworkActivityOpen,
-		"ptrace_network":         NetworkActivityOpen,
-		"unix_socket_op":         NetworkActivityOpen,
-		"transparent_net_failed": NetworkActivityClose,
+		"net_connect":             NetworkActivityOpen,
+		"connection_allowed":      NetworkActivityOpen,
+		"egress_approval_allowed": NetworkActivityOpen,
+		"connect_redirect":        NetworkActivityOpen,
+		"ptrace_network":          NetworkActivityOpen,
+		"unix_socket_op":          NetworkActivityOpen,
+		"transparent_net_failed":  NetworkActivityClose,
 		// transparent_net_ready and transparent_net_setup are lifecycle events
 		// about the transparent-networking subsystem, not individual connections.
 		// They are mapped to NetworkActivityOpen for event-class consistency

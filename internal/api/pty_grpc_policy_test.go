@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,7 +56,10 @@ func TestGRPC_PTY_RespectsCommandPolicyDeny(t *testing.T) {
 		Version: 1,
 		Name:    "test",
 		CommandRules: []policy.CommandRule{
-			{Name: "deny-sh", Commands: []string{"sh"}, Decision: string(types.DecisionDeny)},
+			{
+				Name: "deny-sh", Commands: []string{"sh"}, Decision: string(types.DecisionDeny),
+				Message: ruleDenialMessage,
+			},
 		},
 	}
 	engine, err := policy.NewEngine(p, false, true)
@@ -125,5 +129,9 @@ func TestGRPC_PTY_RespectsCommandPolicyDeny(t *testing.T) {
 	}
 	if st.Code() != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied, got %v: %v", st.Code(), st.Message())
+	}
+	if !strings.Contains(st.Message(), "command denied") ||
+		!strings.Contains(st.Message(), ruleDenialMessage) {
+		t.Fatalf("denial message = %q, want marker and rule message", st.Message())
 	}
 }

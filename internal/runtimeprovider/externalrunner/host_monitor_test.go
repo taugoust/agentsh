@@ -1490,3 +1490,24 @@ func testHostHandshake(manifest guestcontrol.Manifest) guestcontrol.Handshake {
 		EgressReady:     manifest.ProtocolVersion == guestcontrol.ProtocolVersionV4,
 	}
 }
+
+func TestHasEarlierReadyLaunchReadsControlPlaneMetadata(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "s1")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := hasEarlierReadyLaunch(stateDir, "s1")
+	if err != nil || ready {
+		t.Fatalf("never-started session: ready=%v err=%v, want not ready", ready, err)
+	}
+	if err := detached.WriteMetadata(stateDir, detached.Metadata{
+		SessionID: "s1",
+		State:     detached.LifecycleReady,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ready, err = hasEarlierReadyLaunch(stateDir, "s1")
+	if err != nil || !ready {
+		t.Fatalf("ready session: ready=%v err=%v, want ready", ready, err)
+	}
+}

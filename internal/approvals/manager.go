@@ -122,6 +122,11 @@ type Manager struct {
 	// active cooldowns and is guarded by mu.
 	onceOnlyCooldown time.Duration
 	onceOnlyDenied   map[onceOnlyKey]time.Time
+
+	// onceRoutes lets the next request for a scope with the same command
+	// attribution pass once, for allows whose client had left before the
+	// decision: sessionID -> routes. Guarded by mu.
+	onceRoutes map[string][]onceRoute
 }
 
 type terminalCause uint8
@@ -778,11 +783,11 @@ func terminalError(ctx context.Context, cause terminalCause) error {
 // registration when the request is bound to a command.
 func (m *Manager) RequestApproval(ctx context.Context, req Request) (Resolution, error) {
 	var cacheScope *Scope
-	if req.SessionID != "" && req.CommandID != "" {
+	if req.SessionID != "" && req.CommandID != "" && !requestExact(req) {
 		commandRun := NewCommandRunScope()
 		cacheScope = &commandRun
 	}
-	return m.requestApproval(ctx, req, cacheScope)
+	return m.requestApproval(ctx, req, cacheScope, false, nil)
 }
 
 // RequestApprovalScoped checks the exact requested scope (including covering
@@ -824,20 +829,27 @@ func (m *Manager) RequestApprovalScoped(
 	// target and approval payload.
 	for _, key := range []string{
 		"scope_kind", "scope_key", "scope_label", "scope_operation",
-		"scope_path", "scope_rule", "scope_prefix", "scope_lifetime",
+		"scope_path", "scope_rule", "scope_prefix", "scope_lifetime", "scope_exact",
 	} {
 		delete(req.Fields, key)
 	}
 	for key, value := range ScopeFields(scope) {
 		req.Fields[key] = value
 	}
-	return m.requestApproval(ctx, req, &scope)
+	return m.requestApproval(ctx, req, &scope, false, nil)
 }
 
+// requestApproval registers req as pending and waits for its terminal
+// resolution. When join is set and an undecided approval already covers the same
+// session, kind and target, the request waits on that approval and raises no
+// prompt. approvalID, when non-nil, receives the ID of the approval the call is
+// answered by.
 func (m *Manager) requestApproval(
 	ctx context.Context,
 	req Request,
 	cacheScope *Scope,
+	join bool,
+	approvalID *string,
 ) (Resolution, error) {
 	if m == nil {
 		err := fmt.Errorf("approval manager is unavailable")
@@ -860,7 +872,7 @@ func (m *Manager) requestApproval(
 		// advertise a scope that a grant could cover.
 		cacheScope = nil
 		stripOnceOnlyScope(&req)
-	} else if req.SessionID != "" && req.CommandID != "" {
+	} else if req.SessionID != "" && req.CommandID != "" && !requestExact(req) {
 		appendCommandRunScopeOption(&req)
 	}
 	m.prepareOrigin(ctx, &req)
@@ -901,6 +913,18 @@ func (m *Manager) requestApproval(
 			m.emitScopedEvent(ctx, eventType, req.CommandID, cached)
 			return resolutionFromScopedDecision(cached, eventType), nil
 		}
+	}
+	if join {
+		if existing := m.pendingForTargetLocked(req); existing != nil {
+			m.mu.Unlock()
+			if approvalID != nil {
+				*approvalID = existing.req.ID
+			}
+			return m.awaitJoinedApproval(ctx, existing)
+		}
+	}
+	if approvalID != nil {
+		*approvalID = req.ID
 	}
 	if _, exists := m.pending[req.ID]; exists {
 		m.mu.Unlock()
@@ -1086,13 +1110,13 @@ func (m *Manager) checkScopedLocked(
 	}
 	if commandID != "" {
 		if byCommand := m.commandScoped[sessionID][commandID]; byCommand != nil {
-			if dec, ok := byCommand[CommandRunScopeKey]; ok {
+			if dec, ok := byCommand[CommandRunScopeKey]; ok && !scope.Exact {
 				return dec, "approval_command_scope_used", true
 			}
 			if dec, ok := byCommand[scope.Key]; ok {
 				return dec, "approval_command_scope_used", true
 			}
-			if scope.Kind == "file" {
+			if scope.Kind == "file" && !scope.Exact {
 				if dec, ok := findFileDirScopedDecision(byCommand, scope, now); ok {
 					return dec, "approval_command_scope_used", true
 				}
@@ -1111,10 +1135,10 @@ func (m *Manager) checkScopedLocked(
 		delete(bySession, scope.Key)
 		ok = false
 	}
-	if !ok && scope.Kind == "file" {
+	if !ok && scope.Kind == "file" && !scope.Exact {
 		dec, ok = findFileDirScopedDecision(bySession, scope, now)
 	}
-	if !ok && scope.Kind == "file" {
+	if !ok && scope.Kind == "file" && !scope.Exact {
 		dec, ok = findFileTreeScopedDecision(bySession, scope, now)
 	}
 	if !ok {
@@ -1327,6 +1351,7 @@ func (m *Manager) ClearSession(ctx context.Context, sessionID string) {
 	}
 	delete(m.scoped, sessionID)
 	delete(m.commandScoped, sessionID)
+	delete(m.onceRoutes, sessionID)
 	for key := range m.onceOnlyDenied {
 		if key.sessionID == sessionID {
 			delete(m.onceOnlyDenied, key)
@@ -1367,7 +1392,8 @@ func (m *Manager) resolvePendingCoveredByCommandRun(
 	now := time.Now().UTC()
 	for id, p := range m.pending {
 		if p == nil || id == source.ID || p.req.SessionID != source.SessionID ||
-			p.req.CommandID != source.CommandID || IsOnceOnlyKind(p.req.Kind) {
+			p.req.CommandID != source.CommandID || IsOnceOnlyKind(p.req.Kind) ||
+			requestExact(p.req) {
 			continue
 		}
 		if p.req.ExpiresAt.Before(now) {
@@ -1482,6 +1508,13 @@ func RequestCoveredByScope(req Request, granted Scope) bool {
 	return false
 }
 
+// requestExact reports whether only a decision for the request's exact scope
+// may answer it, as its policy rule asks.
+func requestExact(req Request) bool {
+	exact, _ := req.Fields["scope_exact"].(bool)
+	return exact
+}
+
 // ScopeFromRequest returns the default scope advertised by an approval request.
 func ScopeFromRequest(req Request) (Scope, bool) {
 	return scopeFromFields(req.Fields)
@@ -1522,7 +1555,7 @@ func scopeCovers(granted Scope, requested Scope) bool {
 	if granted.Key == requested.Key {
 		return true
 	}
-	if requested.Kind != "file" {
+	if requested.Kind != "file" || requested.Exact {
 		return false
 	}
 	if granted.Operation == "" || requested.Operation == "" ||

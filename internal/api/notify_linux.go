@@ -692,7 +692,7 @@ func startNotifyHandlerForState(
 				h.RegisterSession(payloadPID, sessID)
 			}
 
-			// Create stub symlink for execve redirect
+			// Configure the agentsh-stub binary for execve redirect
 			stubPath, err := exec.LookPath("agentsh-stub")
 			if err == nil {
 				// Normalize to absolute path in case LookPath returns relative
@@ -702,19 +702,7 @@ func startNotifyHandlerForState(
 					}
 				}
 				unixmon.SetStubBinaryPath(stubPath)
-				symlinkPath, cleanup, symlinkErr := unixmon.CreateStubSymlink(stubPath)
-				if symlinkErr == nil {
-					h.SetStubSymlinkPath(symlinkPath)
-					defer cleanup()
-				} else {
-					slog.Warn(
-						"exec: failed to create stub symlink",
-						"error",
-						symlinkErr,
-						"session_id",
-						sessID,
-					)
-				}
+				h.SetStubPath(stubPath)
 			} else {
 				slog.Warn(
 					"exec: agentsh-stub not found, redirect will deny",

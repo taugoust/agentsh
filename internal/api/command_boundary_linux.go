@@ -53,19 +53,25 @@ func configureCommandBoundaryProcess(
 	attr.Cloneflags |= unix.CLONE_NEWUSER | unix.CLONE_NEWNS | unix.CLONE_NEWPID |
 		unix.CLONE_NEWCGROUP | unix.CLONE_NEWIPC
 	attr.Pdeathsig = syscall.SIGKILL
-	namespaceID := 0
+	// The command keeps its real identity inside the namespace. Mapping root
+	// there makes getuid() and geteuid() 0, which breaks tools keyed on the uid
+	// (tmux's /tmp/tmux-<uid> directory, chromium's root refusal) and shows the
+	// user's files as root's. The composition identity stays at 1.
+	uidNamespaceID, gidNamespaceID := os.Geteuid(), os.Getegid()
 	if requirements.MapCurrentUserToNonRoot {
-		namespaceID = 1
+		uidNamespaceID, gidNamespaceID = 1, 1
+	}
+	if uidNamespaceID != 0 {
 		// A non-root identity loses namespaced capabilities across the wrapper
 		// exec. Preserve only the trusted setup capabilities; the wrapper drops
 		// and verifies all capability sets before READY.
 		attr.AmbientCaps = append(attr.AmbientCaps, unix.CAP_SYS_ADMIN, unix.CAP_SETPCAP)
 	}
 	attr.UidMappings = []syscall.SysProcIDMap{
-		{ContainerID: namespaceID, HostID: os.Geteuid(), Size: 1},
+		{ContainerID: uidNamespaceID, HostID: os.Geteuid(), Size: 1},
 	}
 	attr.GidMappings = []syscall.SysProcIDMap{
-		{ContainerID: namespaceID, HostID: os.Getegid(), Size: 1},
+		{ContainerID: gidNamespaceID, HostID: os.Getegid(), Size: 1},
 	}
 	attr.GidMappingsEnableSetgroups = false
 	return nil

@@ -67,7 +67,9 @@ type nethelperNixDaemonOptions struct {
 	// Path is a nix-daemon store path, or nethelper.HostNixDaemon.
 	Path      string
 	SocketDir string
-	UID       uint32
+	// ExtraSandboxPaths are added to the sandbox paths of every daemon.
+	ExtraSandboxPaths []string
+	UID               uint32
 	// HelperUnit is the helper's own service unit.
 	HelperUnit string
 	// BindToHelper stops daemons whenever the helper unit stops, also when
@@ -107,15 +109,16 @@ func newNethelperNixDaemonManager(
 		return nil, err
 	}
 	return nethelper.NewNixDaemonManager(nethelper.NixDaemonManagerOptions{
-		NixDaemonPath:    nixDaemonPath,
-		ResolveNixDaemon: resolve,
-		SocketDir:        opts.SocketDir,
-		Launcher:         launcher,
-		SystemdRun:       systemdRun,
-		Systemctl:        systemctl,
-		HelperUnit:       opts.HelperUnit,
-		BindToHelper:     opts.BindToHelper,
-		TargetUID:        opts.UID,
+		NixDaemonPath:     nixDaemonPath,
+		ResolveNixDaemon:  resolve,
+		SocketDir:         opts.SocketDir,
+		ExtraSandboxPaths: opts.ExtraSandboxPaths,
+		Launcher:          launcher,
+		SystemdRun:        systemdRun,
+		Systemctl:         systemctl,
+		HelperUnit:        opts.HelperUnit,
+		BindToHelper:      opts.BindToHelper,
+		TargetUID:         opts.UID,
 	}, auth, kernel)
 }
 
@@ -137,6 +140,8 @@ func newNethelperNixDaemonExecCmd() *cobra.Command {
 		IntVar(&opts.HelperPID, "helper-pid", 0, "PID of the helper allowed to open the gate")
 	cmd.Flags().StringVar(&opts.NixDaemonPath, "nix-daemon", "", "nix-daemon executable")
 	cmd.Flags().StringVar(&opts.Proxy, "proxy", "", "Session proxy address:port")
+	cmd.Flags().StringArrayVar(&opts.ExtraSandboxPaths, "extra-sandbox-path", nil,
+		"Extra sandbox path for the daemon (repeatable)")
 	cmd.Flags().StringVar(&opts.SocketPath, "socket", "", "Session daemon socket path")
 	cmd.Flags().
 		DurationVar(&opts.Timeout, "timeout", 30*time.Second, "How long to wait for the gate")

@@ -314,11 +314,24 @@ func (a *App) revokeChildCapabilityDigest(digest [32]byte, cause error) {
 	record.active = false
 	closeChildCapabilityReady(record)
 	cancel := record.cancel
+	// The lane's direnv import ends with its last live claim.
+	laneLive := false
+	for _, other := range a.childCapabilities {
+		if other != nil && other != record && !other.revoked &&
+			other.sessionID == record.sessionID && other.subagentID == record.subagentID {
+			laneLive = true
+			break
+		}
+	}
+	sess, lane := record.sessionRef, record.subagentID
 	a.childCapabilityMu.Unlock()
 	if timer != nil {
 		timer.Stop()
 	}
 	cancel(cause)
+	if !laneLive && sess != nil {
+		sess.DropLaneDirenvEnvironment(lane)
+	}
 }
 
 // pruneRevokedChildCapabilitiesLocked drops records revoked longer than the
@@ -336,6 +349,9 @@ func (a *App) revokeChildCapabilitiesForSession(sessionID string, cause error) {
 	if a == nil || sessionID == "" {
 		return
 	}
+	// Goal egress approval delegations are parent-owned child authority too.
+	// They end with the session.
+	a.revokeGoalEgressApprovalsForSession(sessionID)
 	var digests [][32]byte
 	a.childCapabilityMu.Lock()
 	for digest, record := range a.childCapabilities {

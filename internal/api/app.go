@@ -161,6 +161,7 @@ type App struct {
 
 	guestEgressApprovalMu          sync.Mutex
 	guestEgressApprovalDelegations map[[32]byte]*guestEgressApprovalDelegation
+	goalEgressApprovals            map[goalEgressApprovalKey]*guestEgressApprovalHandle
 
 	approvalUIMu sync.Mutex
 	approvalUIs  map[string]*approvalUIEndpoint
@@ -649,6 +650,11 @@ func (a *App) Router() http.Handler {
 			a.requestDraftPublicationApproval,
 		)
 		r.Post("/sessions/{id}/tools/request_guest_egress_approval", a.requestGuestEgressApproval)
+		r.Post("/sessions/{id}/tools/goal_egress_approval", a.createGoalEgressApproval)
+		r.Delete(
+			"/sessions/{id}/tools/goal_egress_approval/{goalID}",
+			a.deleteGoalEgressApproval,
+		)
 		r.Post("/sessions/{id}/tools/request_approval", a.requestApprovalTool)
 
 		r.Get("/events/search", a.searchEvents)
@@ -1954,6 +1960,28 @@ func addSoftDeleteHints(
 	return stderrB, stderrTotal, softSuggestions
 }
 
+// policyDeniedMessage returns the matched rule's message for a command that
+// the rule denied or sent to approval. Other decisions, such as an allow rule
+// that matched while a package approval was denied, keep the generic text.
+func policyDeniedMessage(pre policy.Decision) string {
+	if (pre.PolicyDecision == types.DecisionDeny || pre.PolicyDecision == types.DecisionApprove) &&
+		strings.TrimSpace(pre.Message) != "" {
+		return pre.Message
+	}
+	return "command denied by policy"
+}
+
+// policyDeniedText is the denial text for PTY and gRPC clients. The CLI detects
+// policy denials by the "command denied" marker, so the rule's message follows
+// that marker rather than replacing it.
+func policyDeniedText(pre policy.Decision) string {
+	const marker = "command denied by policy"
+	if msg := policyDeniedMessage(pre); msg != marker {
+		return marker + ": " + msg
+	}
+	return marker
+}
+
 func guidanceForPolicyDenied(
 	req types.ExecRequest,
 	pre policy.Decision,
@@ -1967,6 +1995,7 @@ func guidanceForPolicyDenied(
 		Blocked:   true,
 		Retryable: approvalRelated,
 		Reason:    "command denied by policy",
+		Message:   policyDeniedMessage(pre),
 		PolicyRule: func() string {
 			if pre.Rule != "" {
 				return pre.Rule

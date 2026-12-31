@@ -80,7 +80,7 @@ func TestCommandOutputArtifactCapture_DirenvAtomicFiltering(t *testing.T) {
 	s.SetServiceEnvVars(map[string]string{"DATABASE_URL": "supervisor-owned"})
 	s.ReplaceDirenvEnvironment(map[string]string{"OLD": "keep", "REMOVE": "old"})
 	old, generation := s.DirenvEnvironment()
-	result := evaluateDirenvResult(cfg, s, old, generation, internalSensitiveExecResult{
+	result := evaluateDirenvResult(cfg, s, "", old, generation, internalSensitiveExecResult{
 		Stdout: []byte(
 			`{"DEV_SHELL":"ready","REMOVE":null,"HOME":"stolen","project_token":"secret",` +
 				`"database_url":"stolen"}`,
@@ -105,7 +105,7 @@ func TestCommandOutputArtifactCapture_DirenvAtomicFiltering(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			before, beforeGeneration := s.DirenvEnvironment()
-			failed := evaluateDirenvResult(cfg, s, before, beforeGeneration, run)
+			failed := evaluateDirenvResult(cfg, s, "", before, beforeGeneration, run)
 			after, afterGeneration := s.DirenvEnvironment()
 			if !reflect.DeepEqual(before, after) || beforeGeneration != afterGeneration {
 				t.Fatalf(
@@ -131,7 +131,7 @@ func TestCommandOutputArtifactCapture_DirenvRevokesStalePolicyAndServiceValues(t
 	cfg.Deny = []string{"POLICY_*"}
 	s.SetServiceEnvVars(map[string]string{"service_stale": "supervisor-owned"})
 	old, _ := s.DirenvEnvironment()
-	next, generation, removed := pruneDirenvEnvironment(cfg, s, old)
+	next, generation, removed := pruneDirenvEnvironment(cfg, s, "", old)
 	if removed != 2 || generation != 2 ||
 		!reflect.DeepEqual(next, map[string]string{"KEEP": "current"}) {
 		t.Fatalf(
@@ -143,7 +143,7 @@ func TestCommandOutputArtifactCapture_DirenvRevokesStalePolicyAndServiceValues(t
 	}
 
 	cfg.Enabled = false
-	next, generation, removed = pruneDirenvEnvironment(cfg, s, next)
+	next, generation, removed = pruneDirenvEnvironment(cfg, s, "", next)
 	if removed != 1 || generation != 3 || len(next) != 0 {
 		t.Fatalf(
 			"disabled transition = next=%#v generation=%d removed=%d",

@@ -152,7 +152,7 @@ func TestPiToolFileSymlink_AliasMatchKeepsRuleAndApprovalScope(t *testing.T) {
 	if req.Rule != "approve-gated" || req.Target != target {
 		t.Fatalf("approval = %q for %q, want approve-gated for %q", req.Rule, req.Target, target)
 	}
-	scope, ok, _ := fileApprovalScopeOptions("read", target, "approve-gated")
+	scope, ok, _ := fileApprovalScopeOptions("read", target, "approve-gated", false)
 	if !ok || req.Fields["scope_key"] != scope.Key {
 		t.Fatalf("approval scope key = %#v, want %q", req.Fields["scope_key"], scope.Key)
 	}
@@ -222,7 +222,7 @@ func TestPiToolFileSymlink_SameRulePathAndTargetApproveOnce(t *testing.T) {
 func TestPiToolFileSymlink_StoredDenyOfCoveredPathRefuses(t *testing.T) {
 	h := newSymlinkedHome(t)
 	visible := filepath.Join(h.home, "gated", "f")
-	scope, ok, _ := fileApprovalScopeOptions("read", visible, "approve-gated")
+	scope, ok, _ := fileApprovalScopeOptions("read", visible, "approve-gated", false)
 	if !ok {
 		t.Fatal("no approval scope for the requested path")
 	}

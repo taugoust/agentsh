@@ -70,6 +70,9 @@ in
     extraInputs = [ pkgs.git ];
   };
   policy-shellc-tests.script = ./policy-shellc-tests.sh;
+  command-boundary-tests.script = ./command-boundary-tests.sh;
+  command-jail-share-tmp-tests.script = ./command-jail-share-tmp-tests.sh;
+  event-redaction-tests.script = ./event-redaction-tests.sh;
   shadow-review-atomicity-tests.script = ./shadow-review-atomicity-tests.sh;
   detached-control-transport-tests.script = ./detached-control-transport-tests.sh;
   proxy-loopback-tests.script = ./proxy-loopback-tests.sh;
@@ -91,6 +94,7 @@ in
   background-exec-tests.script = ./background-exec-tests.sh;
   pi-file-tool-tests.script = ./pi-file-tool-tests.sh;
   file-monitor-target-tests.script = ./file-monitor-target-tests.sh;
+  execve-redirect-tests.script = ./execve-redirect-tests.sh;
   file-monitor-benchmarks.script = ./file-monitor-benchmarks.sh;
   exclusive-ops-background-tests.script = ./exclusive-ops-background-tests.sh;
   adoption-approval-tests.script = ./adoption-approval-tests.sh;

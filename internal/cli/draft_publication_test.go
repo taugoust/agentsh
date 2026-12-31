@@ -117,6 +117,15 @@ func TestDraftApprovePublicationNeedsTerminal(t *testing.T) {
 	}
 }
 
+func TestDraftApprovePublicationFlags(t *testing.T) {
+	flags := newDraftApprovePublicationCmd().Flags()
+	for _, name := range []string{"forge-repository", "base-branch", "push-destination"} {
+		if flags.Lookup(name) == nil {
+			t.Errorf("missing flag --%s", name)
+		}
+	}
+}
+
 func TestDraftApprovePublicationRefusedInsideSession(t *testing.T) {
 	master, slave, err := pty.Open()
 	if err != nil {
