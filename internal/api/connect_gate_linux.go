@@ -10,6 +10,7 @@ import (
 
 	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/nethelper"
+	"github.com/agentsh/agentsh/internal/netmonitor"
 	ebpftrace "github.com/agentsh/agentsh/internal/netmonitor/ebpf"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 	"github.com/cilium/ebpf"
@@ -52,7 +53,7 @@ func connectGateRelease(sessionID, cmdID string) {
 	delete(connectGates.byKey, k)
 	connectGates.Unlock()
 	if g != nil {
-		g.Attach(nil, "", nil)
+		g.Attach(nil, nil, nil)
 	}
 }
 
@@ -64,11 +65,13 @@ func connectGateAttachLocal(
 	emit storeEmitter,
 	coll *ebpf.Collection,
 	cgroupID uint64,
-	cgroupDir string,
 	proxies []ebpftrace.AllowKey,
 ) {
 	connectGateFor(sessionID, cmdID, app.approvals, emit).Attach(
-		localConnectSink{coll: coll, cgroupID: cgroupID}, cgroupDir, allowKeyAddrPorts(proxies))
+		localConnectSink{coll: coll, cgroupID: cgroupID},
+		connectGateOwner(app, sessionID),
+		allowKeyAddrPorts(proxies),
+	)
 }
 
 // connectGateAttachHelper installs the nethelper sink for a default-deny session.
@@ -84,7 +87,24 @@ func connectGateAttachHelper(
 		helperConnectSink{
 			client: client,
 			tmpl:   tmpl,
-		}, tmpl.CgroupPath, policyEntryAddrPorts(proxies))
+		}, connectGateOwner(app, sessionID), policyEntryAddrPorts(proxies))
+}
+
+// connectGateOwner returns the session's own-listener check. It is the rule the
+// proxy applies to local destinations: every listener was created in one of the
+// session's command cgroups. sock_diag reports that without reading other
+// processes' fd tables, which an unprivileged supervisor cannot do.
+func connectGateOwner(app *App, sessionID string) func(netip.AddrPort) bool {
+	if app == nil || app.sessions == nil {
+		return nil
+	}
+	sess, ok := app.sessions.Get(sessionID)
+	if !ok || sess == nil {
+		return nil
+	}
+	return func(dst netip.AddrPort) bool {
+		return netmonitor.SessionOwnsLoopbackListener(sess, dst)
+	}
 }
 
 func allowKeyAddrPorts(keys []ebpftrace.AllowKey) []netip.AddrPort {

@@ -139,3 +139,37 @@ func TestConnectGatePerCommand(t *testing.T) {
 	}
 	connectGateRelease("s1", "cmd-a")
 }
+
+// On a nethelper session the REST resolve refuses a once allow with a code a
+// client can show, and still accepts a once deny.
+func TestResolveOnceRefusedConnectApproval(t *testing.T) {
+	app := &App{approvals: approvals.New("api", 5*time.Second, nil)}
+	done := make(chan bool, 1)
+	go func() {
+		allowed, _, _ := connectApprover{mgr: app.approvals}.RequestConnectApproval(
+			context.Background(),
+			unixmon.ConnectApprovalRequest{
+				SessionID: "s1", Target: "192.0.2.1:443", OnceRefused: true,
+			},
+		)
+		done <- allowed
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(app.approvals.ListPending()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("approval never became pending")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	id := app.approvals.ListPending()[0].ID
+
+	status, body, _ := app.resolveApprovalLocal(id, []byte(`{"decision":"approve","scope":"once"}`))
+	if status != 400 || body["code"] != toolErrorInvalidRequest ||
+		body["error"] != approvals.ErrOnceRefused.Error() {
+		t.Fatalf("once allow: status=%d body=%v", status, body)
+	}
+	status, body, _ = app.resolveApprovalLocal(id, []byte(`{"decision":"deny","scope":"once"}`))
+	if status != 200 || <-done {
+		t.Fatalf("once deny: status=%d body=%v", status, body)
+	}
+}

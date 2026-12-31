@@ -64,7 +64,7 @@ type ConnectGate struct {
 	emit      Emitter
 	mu        sync.Mutex
 	sink      ConnectAllowSink
-	cgroupDir string
+	owns      func(netip.AddrPort) bool
 	allowed   map[netip.AddrPort]struct{}
 }
 
@@ -78,12 +78,17 @@ func NewConnectGate(sessionID string, approver ConnectApprover, emit Emitter) *C
 	}
 }
 
-// Attach sets the sink, the session cgroup dir for loopback ownership, and the
-// preallowed proxy endpoints. A nil sink turns the gate off.
-func (g *ConnectGate) Attach(s ConnectAllowSink, cgroupDir string, proxies []netip.AddrPort) {
+// Attach sets the sink, the loopback ownership check, and the preallowed proxy
+// endpoints. owns reports whether every listener on a loopback destination
+// belongs to the session; nil owns nothing. A nil sink turns the gate off.
+func (g *ConnectGate) Attach(
+	s ConnectAllowSink,
+	owns func(netip.AddrPort) bool,
+	proxies []netip.AddrPort,
+) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.sink, g.cgroupDir = s, cgroupDir
+	g.sink, g.owns = s, owns
 	for _, p := range proxies {
 		g.allowed[p] = struct{}{}
 	}
@@ -143,7 +148,7 @@ func handleConnectNotification(
 		return false
 	}
 	g.mu.Lock()
-	sink, cgroupDir := g.sink, g.cgroupDir
+	sink, owns := g.sink, g.owns
 	_, known := g.allowed[dst]
 	g.mu.Unlock()
 	cont := func() {
@@ -158,6 +163,7 @@ func handleConnectNotification(
 	}
 
 	loopback := dst.Addr().IsLoopback()
+	owned := func() bool { return loopback && owns != nil && owns(dst) }
 	dec := pol.CheckNetworkIP("", net.IP(dst.Addr().AsSlice()), int(dst.Port()))
 	allow, once := false, false
 	switch dec.EffectiveDecision {
@@ -165,7 +171,7 @@ func handleConnectNotification(
 		if loopback {
 			// An explicit loopback rule leaves the decision to eBPF. An owned listener
 			// also gets a once entry: a proxy-required allowlist has no loopback rule.
-			if ownsLoopbackListener(dst, cgroupDir) {
+			if owned() {
 				if err := sink.AllowConnect(ctx, dst, true); err != nil {
 					slog.Debug("connect gate: owned loopback entry failed",
 						"session_id", g.sessionID, "dst", dst, "error", err)
@@ -178,7 +184,7 @@ func handleConnectNotification(
 	case types.DecisionApprove:
 		// Ownership is checked on every connect: an owned loopback allow is spent by
 		// this connect and never recorded, so a later connect asks the check again.
-		if loopback && ownsLoopbackListener(dst, cgroupDir) {
+		if owned() {
 			allow, once = true, true
 			break
 		}

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"testing"
 	"unsafe"
 
@@ -100,13 +99,6 @@ func loopbackConnect(t *testing.T, decision string) func(*ConnectGate) {
 	}
 	t.Cleanup(func() { ln.Close() })
 	dst := netip.MustParseAddrPort(ln.Addr().String())
-	inodes, err := listenerInodes(dst)
-	if err != nil || len(inodes) == 0 {
-		t.Skipf("listener not visible in /proc/net/tcp: %v", err)
-	}
-	if _, err := socketHolders(inodes); err != nil {
-		t.Skipf("cannot read every process fd table: %v", err)
-	}
 	engine, err := policy.NewEngine(&policy.Policy{
 		Version: 1,
 		Name:    "loopback",
@@ -140,6 +132,17 @@ func loopbackConnect(t *testing.T, decision string) func(*ConnectGate) {
 	}
 }
 
+// owner answers the gate's loopback ownership check and counts the calls.
+type owner struct {
+	owned bool
+	asked int
+}
+
+func (o *owner) owns(netip.AddrPort) bool {
+	o.asked++
+	return o.owned
+}
+
 // A held connect to a loopback listener this session owns is allowed once
 // without approval. When the owner has gone, the same connect is not allowed
 // and goes to approval.
@@ -148,10 +151,9 @@ func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
 	sink := &recordingSink{}
 	approver := &refusingApprover{}
 	log := &decisionLog{}
-	own := t.TempDir()
-	writeProcs(t, own, strconv.Itoa(os.Getpid()))
+	own := &owner{owned: true}
 	g := NewConnectGate("s1", approver, log)
-	g.Attach(sink, own, nil)
+	g.Attach(sink, own.owns, nil)
 
 	connect(g)
 	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 ||
@@ -160,9 +162,9 @@ func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
 			sink.once, approver.asked, log.allowed)
 	}
 
-	g.Attach(sink, t.TempDir(), nil)
+	own.owned = false
 	connect(g)
-	if approver.asked != 1 || len(sink.once) != 1 ||
+	if own.asked != 2 || approver.asked != 1 || len(sink.once) != 1 ||
 		len(log.allowed) != 2 || log.allowed[1] {
 		t.Fatalf("connect after owner gone: once=%v asked=%d allowed=%v",
 			sink.once, approver.asked, log.allowed)
@@ -176,17 +178,16 @@ func TestConnectGateLoopbackAllowRuleAddsOwnedOnceEntry(t *testing.T) {
 	connect := loopbackConnect(t, "allow")
 	sink := &recordingSink{}
 	approver := &refusingApprover{}
-	own := t.TempDir()
-	writeProcs(t, own, strconv.Itoa(os.Getpid()))
+	own := &owner{owned: true}
 	g := NewConnectGate("s1", approver, nil)
-	g.Attach(sink, own, nil)
+	g.Attach(sink, own.owns, nil)
 
 	connect(g)
 	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 {
 		t.Fatalf("owned connect: once=%v asked=%d", sink.once, approver.asked)
 	}
 
-	g.Attach(sink, t.TempDir(), nil)
+	own.owned = false
 	connect(g)
 	if len(sink.once) != 1 || approver.asked != 0 {
 		t.Fatalf("foreign connect: once=%v asked=%d", sink.once, approver.asked)

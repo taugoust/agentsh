@@ -811,7 +811,7 @@ func applyCgroupV2WithProxyEndpoints(
 							emit.Publish(ev)
 						}
 
-						connectGateAttachLocal(app, sessionID, cmdID, emit, coll, cgid, cg.Path, ep)
+						connectGateAttachLocal(app, sessionID, cmdID, emit, coll, cgid, ep)
 
 						// Optional DNS refresh loop for domain-based rules.
 						if hasDomains && strict && refreshInterval > 0 {

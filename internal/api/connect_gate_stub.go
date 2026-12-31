@@ -13,7 +13,7 @@ import (
 func connectGateRelease(string, string) {}
 
 func connectGateAttachLocal(
-	*App, string, string, storeEmitter, *ebpf.Collection, uint64, string, []ebpftrace.AllowKey,
+	*App, string, string, storeEmitter, *ebpf.Collection, uint64, []ebpftrace.AllowKey,
 ) {
 }
 

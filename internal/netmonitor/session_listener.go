@@ -167,6 +167,13 @@ func (g listenerGuard) checkTarget(target netip.AddrPort) error {
 	if !local || g.exempt(norm) {
 		return nil
 	}
+	return checkListenersOwned(g.sess, norm)
+}
+
+// checkListenersOwned refuses norm unless at least one listener could accept
+// a connection to it and every such listener was created in one of sess's
+// command cgroups. A listener whose owner is unknown is refused.
+func checkListenersOwned(sess *session.Session, norm netip.AddrPort) error {
 	listProbe, _, _ := loadSessionListenerProbes()
 	listeners, err := listProbe()
 	if err != nil {
@@ -182,8 +189,8 @@ func (g listenerGuard) checkTarget(target netip.AddrPort) error {
 			owned++
 			continue
 		}
-		if !ln.hasCgroup || !g.sess.OwnsCommandCgroup(ln.cgroupID) {
-			return g.notOwned(norm)
+		if !ln.hasCgroup || !sess.OwnsCommandCgroup(ln.cgroupID) {
+			return notOwnedRefusal(sess, norm)
 		}
 		owned++
 	}
@@ -191,6 +198,14 @@ func (g listenerGuard) checkTarget(target netip.AddrPort) error {
 		return sessionListenerRefusal("no listener owned by this session on %s", norm)
 	}
 	return nil
+}
+
+// SessionOwnsLoopbackListener reports whether a connect to the loopback
+// target reaches only listeners created in sess's command cgroups. It is the
+// proxy's own-listener rule, and any doubt returns false.
+func SessionOwnsLoopbackListener(sess *session.Session, target netip.AddrPort) bool {
+	norm, _ := localDialTarget(target, &interfaceAddrCache{})
+	return norm.Addr().IsLoopback() && checkListenersOwned(sess, norm) == nil
 }
 
 // verifyConn checks the owner of the socket that accepted conn.
@@ -220,7 +235,7 @@ func (g listenerGuard) verifyConn(conn net.Conn) error {
 			if g.sess.OwnsCommandCgroup(cgroupID) {
 				return nil
 			}
-			return g.notOwned(norm)
+			return notOwnedRefusal(g.sess, norm)
 		}
 		if !time.Now().Before(deadline) {
 			return sessionListenerRefusal(
@@ -235,8 +250,8 @@ func (g listenerGuard) verifyConn(conn net.Conn) error {
 	}
 }
 
-func (g listenerGuard) notOwned(target netip.AddrPort) error {
-	if !g.sess.HasCommandCgroups() {
+func notOwnedRefusal(sess *session.Session, target netip.AddrPort) error {
+	if !sess.HasCommandCgroups() {
 		return sessionListenerRefusal(
 			"%s: this session runs no command in a cgroup, so no listener is attributable to it",
 			target,

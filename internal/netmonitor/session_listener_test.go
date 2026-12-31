@@ -462,3 +462,34 @@ func TestListenerGuardRefusalRules(t *testing.T) {
 		t.Fatal("ordinary dial error treated as a guard refusal")
 	}
 }
+
+// The eBPF connect gate shares the proxy's own-listener rule. A listener from
+// any of the session's command cgroups, such as a background lane, counts as
+// owned. A foreign listener, a non-loopback target and a failed listener scan
+// do not.
+func TestSessionOwnsLoopbackListener(t *testing.T) {
+	const laneCgroup = uint64(300)
+	stubSessionListeners(t, []listenSocket{
+		lsock("127.0.0.1", 3000, ownedCgroup),
+		lsock("127.0.0.1", 3002, laneCgroup),
+		lsock("127.0.0.1", 3001, foreignCgroup),
+		lsock("192.0.2.10", 3003, ownedCgroup),
+	}, nil)
+	sess := sessionWithCgroups(t, ownedCgroup, laneCgroup)
+	for target, want := range map[string]bool{
+		"127.0.0.1:3000":  true,
+		"127.0.0.1:3002":  true,
+		"127.0.0.1:3001":  false,
+		"127.0.0.1:3999":  false,
+		"192.0.2.10:3003": false,
+	} {
+		if got := SessionOwnsLoopbackListener(sess, netip.MustParseAddrPort(target)); got != want {
+			t.Errorf("SessionOwnsLoopbackListener(%s) = %v, want %v", target, got, want)
+		}
+	}
+
+	stubSessionListeners(t, nil, errors.New("sock_diag unavailable"))
+	if SessionOwnsLoopbackListener(sess, netip.MustParseAddrPort("127.0.0.1:3000")) {
+		t.Error("a failed listener scan counted as owned")
+	}
+}
