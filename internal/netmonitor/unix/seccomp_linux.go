@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -245,6 +246,7 @@ type FilterConfig struct {
 	InterceptMetadata  bool  // statx, newfstatat, faccessat2, readlinkat
 	WriteOnlyOpens     bool  // trap only write/create-style open/openat calls
 	BlockIOUring       bool  // io_uring_setup/enter/register → EPERM
+	BlockTCPFastOpen   bool  // TCP Fast Open → EOPNOTSUPP; implies BlockIOUring
 	BlockedSyscalls    []int // syscall numbers to block; action controlled by OnBlockAction
 	BlockedFamilies    []seccompkg.BlockedFamily
 	SocketRules        []seccompkg.SocketRule
@@ -457,7 +459,7 @@ func prepareFilterProgramWithConfig(cfg FilterConfig) (*PreparedFilterProgram, e
 
 	// Block io_uring to prevent seccomp bypass.
 	// Skip syscalls already in BlockedSyscalls to avoid duplicate rule errors.
-	if cfg.BlockIOUring {
+	if cfg.BlockIOUring || cfg.BlockTCPFastOpen {
 		blockedSet := make(map[int]bool, len(cfg.BlockedSyscalls))
 		for _, nr := range cfg.BlockedSyscalls {
 			blockedSet[nr] = true
@@ -479,6 +481,16 @@ func prepareFilterProgramWithConfig(cfg FilterConfig) (*PreparedFilterProgram, e
 			ioUringRulesAdded++
 		}
 		ruleCounts["io_uring_block"] = ioUringRulesAdded
+	}
+
+	if cfg.BlockTCPFastOpen {
+		added, err := installTCPFastOpenDenyRules(
+			filt, cfg.UnixSocketEnabled, cfg.BlockedSyscalls,
+		)
+		if err != nil {
+			return nil, err
+		}
+		ruleCounts["tcp_fast_open_block"] = added
 	}
 
 	if cfg.FreezeLookupSecurityContext {
@@ -677,6 +689,67 @@ func installUnixSocketNotifyRules(
 		}
 		if err := adder.AddRule(sc, action); err != nil {
 			return added, fmt.Errorf("add notify rule %v: %w", sc, err)
+		}
+		added++
+	}
+	return added, nil
+}
+
+// installTCPFastOpenDenyRules refuses TCP Fast Open with EOPNOTSUPP, as when
+// it is off. A Fast Open send connects the socket and runs the eBPF connect
+// hook without a connect() the connect gate holds, so it could spend an entry
+// the gate added for another connect. It covers sendmsg and sendmmsg with
+// MSG_FASTOPEN, and setsockopt(TCP_FASTOPEN_CONNECT), which makes a later
+// write() connect. sendto with MSG_FASTOPEN is refused here too, unless
+// sendtoTrapped: the unix-socket monitor then traps every sendto, and the
+// notify handler refuses it. Syscalls already in blocked are skipped.
+func installTCPFastOpenDenyRules(
+	adder unixSocketNotifyRuleAdder,
+	sendtoTrapped bool,
+	blocked []int,
+) (int, error) {
+	deny := seccomp.ActErrno.SetReturnCode(int16(unix.EOPNOTSUPP))
+	fastOpenFlag := func(arg uint) []seccomp.ScmpCondition {
+		return []seccomp.ScmpCondition{{
+			Argument: arg,
+			Op:       seccomp.CompareMaskedEqual,
+			Operand1: unix.MSG_FASTOPEN,
+			Operand2: unix.MSG_FASTOPEN,
+		}}
+	}
+	// level and optname are ints, so only their low 32 bits are compared.
+	low32 := func(arg uint, value uint64) seccomp.ScmpCondition {
+		return seccomp.ScmpCondition{
+			Argument: arg,
+			Op:       seccomp.CompareMaskedEqual,
+			Operand1: 0xffffffff,
+			Operand2: value,
+		}
+	}
+	rules := []struct {
+		nr   int
+		cond []seccomp.ScmpCondition
+	}{
+		{unix.SYS_SENDMSG, fastOpenFlag(2)},
+		{unix.SYS_SENDMMSG, fastOpenFlag(3)},
+		{unix.SYS_SETSOCKOPT, []seccomp.ScmpCondition{
+			low32(1, unix.IPPROTO_TCP),
+			low32(2, unix.TCP_FASTOPEN_CONNECT),
+		}},
+	}
+	if !sendtoTrapped {
+		rules = append(rules, struct {
+			nr   int
+			cond []seccomp.ScmpCondition
+		}{unix.SYS_SENDTO, fastOpenFlag(3)})
+	}
+	added := 0
+	for _, r := range rules {
+		if slices.Contains(blocked, r.nr) {
+			continue
+		}
+		if err := adder.AddRuleConditional(seccomp.ScmpSyscall(r.nr), deny, r.cond); err != nil {
+			return added, fmt.Errorf("add TCP Fast Open deny rule %v: %w", r.nr, err)
 		}
 		added++
 	}
@@ -1088,6 +1161,7 @@ func filterDiagnosticFields(
 		"cfg_intercept_metadata", cfg.InterceptMetadata,
 		"cfg_write_only_opens", cfg.WriteOnlyOpens,
 		"cfg_block_io_uring", cfg.BlockIOUring,
+		"cfg_block_tcp_fast_open", cfg.BlockTCPFastOpen,
 	}
 }
 

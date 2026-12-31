@@ -400,6 +400,9 @@ type UpdatePolicyMapRequest struct {
 	Allow           []PolicyMapEntry `json:"allow,omitempty"`
 	Deny            []PolicyMapEntry `json:"deny,omitempty"`
 	Proxy           *ProxyEndpoint   `json:"proxy,omitempty"`
+	// Once is valid only for add_policy_entry. The allow entry is spent by the
+	// first connect it matches.
+	Once bool `json:"once,omitempty"`
 }
 
 // Validate rejects malformed or unsafe map-update requests.
@@ -706,13 +709,47 @@ func DecodeRegisterSessionCgroupRequestJSON(data []byte) (RegisterSessionCgroupR
 }
 
 // DecodeUpdatePolicyMapRequestJSON decodes a map-update request using strict
-// JSON field checking, then validates it.
+// JSON field checking, then validates it. A full update must not carry a once
+// entry, which would be installed as a session allow.
 func DecodeUpdatePolicyMapRequestJSON(data []byte) (UpdatePolicyMapRequest, error) {
+	req, err := decodeUpdatePolicyMapBody(data)
+	if err == nil && req.Once {
+		err = fmt.Errorf("once is valid only for add_policy_entry")
+	}
+	return req, err
+}
+
+// decodeUpdatePolicyMapBody strictly decodes and validates a map-update body.
+func decodeUpdatePolicyMapBody(data []byte) (UpdatePolicyMapRequest, error) {
 	var req UpdatePolicyMapRequest
 	if err := decodeStrictJSON(data, &req); err != nil {
 		return req, err
 	}
 	return req, req.Validate()
+}
+
+// DecodeAddPolicyEntryRequestJSON decodes an incremental add-entry request. It
+// reuses the map-update body, strictly decoded and validated.
+func DecodeAddPolicyEntryRequestJSON(data []byte) (UpdatePolicyMapRequest, error) {
+	req, err := decodeUpdatePolicyMapBody(data)
+	if err != nil {
+		return req, err
+	}
+	return req, validateAddPolicyEntry(req)
+}
+
+// validateAddPolicyEntry requires a default-deny session update carrying exactly
+// one exact TCP address+port allow entry and nothing else.
+func validateAddPolicyEntry(req UpdatePolicyMapRequest) error {
+	if !req.DefaultDeny || len(req.Allow) != 1 || len(req.Deny) != 0 || req.Proxy != nil {
+		return fmt.Errorf("add_policy_entry requires default-deny with exactly one allow entry")
+	}
+	entry := req.Allow[0]
+	if strings.TrimSpace(entry.CIDR) != "" || strings.TrimSpace(entry.IP) == "" ||
+		entry.Protocol.Normalized() != TransportProtocolTCP || entry.Port <= 0 {
+		return fmt.Errorf("add_policy_entry requires one exact TCP address and port")
+	}
+	return nil
 }
 
 // DecodeCleanupSessionRequestJSON decodes a cleanup request using strict JSON

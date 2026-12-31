@@ -76,6 +76,7 @@ in
   shadow-review-atomicity-tests.script = ./shadow-review-atomicity-tests.sh;
   detached-control-transport-tests.script = ./detached-control-transport-tests.sh;
   proxy-loopback-tests.script = ./proxy-loopback-tests.sh;
+  connect-approval-tests.script = ./connect-approval-tests.sh;
   runtime-provider-tests = {
     script = ./runtime-provider-tests.sh;
     args = [ "${pkgs.git}/bin/git" ];

@@ -167,6 +167,13 @@ func (g listenerGuard) checkTarget(target netip.AddrPort) error {
 	if !local || g.exempt(norm) {
 		return nil
 	}
+	return checkListenersOwned(g.sess, norm)
+}
+
+// checkListenersOwned refuses norm unless at least one listener could accept
+// a connection to it and every such listener was created in one of sess's
+// command cgroups. A listener whose owner is unknown is refused.
+func checkListenersOwned(sess *session.Session, norm netip.AddrPort) error {
 	listProbe, _, _ := loadSessionListenerProbes()
 	listeners, err := listProbe()
 	if err != nil {
@@ -182,8 +189,8 @@ func (g listenerGuard) checkTarget(target netip.AddrPort) error {
 			owned++
 			continue
 		}
-		if !ln.hasCgroup || !g.sess.OwnsCommandCgroup(ln.cgroupID) {
-			return g.notOwned(norm)
+		if !ln.hasCgroup || !sess.OwnsCommandCgroup(ln.cgroupID) {
+			return notOwnedRefusal(sess, norm)
 		}
 		owned++
 	}
@@ -191,6 +198,55 @@ func (g listenerGuard) checkTarget(target netip.AddrPort) error {
 		return sessionListenerRefusal("no listener owned by this session on %s", norm)
 	}
 	return nil
+}
+
+// LocalTarget classifies a TCP destination the way the proxy's listener
+// guards do.
+type LocalTarget int
+
+const (
+	// TargetRemote is not on this host.
+	TargetRemote LocalTarget = iota
+	// TargetSupervisor can reach an AgentSH supervisor listener. It is always
+	// refused.
+	TargetSupervisor
+	// TargetExempt is local but reachable without an owned listener: the
+	// session's LLM proxy or a host_service opt-in.
+	TargetExempt
+	// TargetOwned is local, and every listener that could accept it was
+	// created in one of the session's command cgroups.
+	TargetOwned
+	// TargetForeign is local, and some listener belongs to another process or
+	// has an unknown owner, or no listener exists.
+	TargetForeign
+)
+
+// ClassifyLocalTarget applies the proxy's rules to a direct connect: the
+// supervisor listener refusal, local-address detection (loopback, 0.0.0.0, ::
+// and the host's interface addresses), the host_service and LLM proxy
+// exemptions, and the own-listener check. Any doubt classifies a local
+// destination as foreign or supervisor, never as owned.
+func ClassifyLocalTarget(
+	sess *session.Session,
+	engine *policy.Engine,
+	target netip.AddrPort,
+) LocalTarget {
+	ifaces := &interfaceAddrCache{}
+	if refuseSupervisorListenerDial(sess, ifaces, "tcp", target.String()) != nil {
+		return TargetSupervisor
+	}
+	g := listenerGuard{sess: sess, engine: engine, enforce: true, ifaces: ifaces}
+	norm, local := localDialTarget(target, ifaces)
+	switch {
+	case !local:
+		return TargetRemote
+	case g.exempt(norm):
+		return TargetExempt
+	case checkListenersOwned(sess, norm) == nil:
+		return TargetOwned
+	default:
+		return TargetForeign
+	}
 }
 
 // verifyConn checks the owner of the socket that accepted conn.
@@ -220,7 +276,7 @@ func (g listenerGuard) verifyConn(conn net.Conn) error {
 			if g.sess.OwnsCommandCgroup(cgroupID) {
 				return nil
 			}
-			return g.notOwned(norm)
+			return notOwnedRefusal(g.sess, norm)
 		}
 		if !time.Now().Before(deadline) {
 			return sessionListenerRefusal(
@@ -235,8 +291,8 @@ func (g listenerGuard) verifyConn(conn net.Conn) error {
 	}
 }
 
-func (g listenerGuard) notOwned(target netip.AddrPort) error {
-	if !g.sess.HasCommandCgroups() {
+func notOwnedRefusal(sess *session.Session, target netip.AddrPort) error {
+	if !sess.HasCommandCgroups() {
 		return sessionListenerRefusal(
 			"%s: this session runs no command in a cgroup, so no listener is attributable to it",
 			target,

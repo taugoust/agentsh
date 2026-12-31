@@ -60,6 +60,8 @@ type Operation string
 const (
 	OperationRegisterSessionCgroup    Operation = "register_session_cgroup"
 	OperationUpdatePolicyMap          Operation = "update_policy_map"
+	OperationAddPolicyEntry           Operation = "add_policy_entry"
+	OperationRemoveOnceEntry          Operation = "remove_once_entry"
 	OperationCleanupSession           Operation = "cleanup_session"
 	OperationInstanceStatus           Operation = "instance_status"
 	OperationRenewInstance            Operation = "renew_instance"
@@ -73,6 +75,8 @@ func (op Operation) Valid() bool {
 	switch op {
 	case OperationRegisterSessionCgroup,
 		OperationUpdatePolicyMap,
+		OperationAddPolicyEntry,
+		OperationRemoveOnceEntry,
 		OperationCleanupSession,
 		OperationInstanceStatus,
 		OperationRenewInstance,
@@ -161,6 +165,23 @@ type Backend interface {
 		UpdatePolicyMapRequest,
 	) (UpdatePolicyMapResponse, error)
 	CleanupSession(context.Context, PeerInfo, CleanupSessionRequest) (CleanupSessionResponse, error)
+}
+
+// policyEntryAdder is an optional Backend capability. Backends without it fail
+// add_policy_entry requests closed instead of silently dropping them.
+type policyEntryAdder interface {
+	AddPolicyEntry(
+		context.Context,
+		PeerInfo,
+		UpdatePolicyMapRequest,
+	) (UpdatePolicyMapResponse, error)
+	// RemoveOnceEntry drops the request's pending once entry, keeping a
+	// session entry.
+	RemoveOnceEntry(
+		context.Context,
+		PeerInfo,
+		UpdatePolicyMapRequest,
+	) (UpdatePolicyMapResponse, error)
 }
 
 // Authorizer validates that the peer is an AgentSH supervisor allowed to manage
@@ -655,6 +676,46 @@ func (s *Server) dispatch(ctx context.Context, peer PeerInfo, data []byte) any {
 			}
 		}
 		return out
+	case OperationAddPolicyEntry, OperationRemoveOnceEntry:
+		done, err := admitLifecycleOperation(s.Authorizer)
+		if err != nil {
+			return UpdatePolicyMapResponse{
+				ProtocolVersion: CurrentProtocolVersion,
+				OK:              false,
+				Error:           err.Error(),
+			}
+		}
+		defer done()
+		req, err := DecodeAddPolicyEntryRequestJSON(env.Request)
+		if err != nil {
+			return UpdatePolicyMapResponse{
+				ProtocolVersion: CurrentProtocolVersion,
+				OK:              false,
+				Error:           err.Error(),
+			}
+		}
+		if err := s.Authorizer.AuthorizeUpdate(ctx, peer, req); err != nil {
+			return UpdatePolicyMapResponse{
+				ProtocolVersion: CurrentProtocolVersion,
+				RequestID:       req.RequestID,
+				SessionID:       req.SessionID,
+				OK:              false,
+				Error:           err.Error(),
+			}
+		}
+		var resp UpdatePolicyMapResponse
+		if adder, ok := s.Backend.(policyEntryAdder); !ok {
+			err = errors.New("nethelper backend does not support incremental policy entries")
+		} else if env.Operation == OperationRemoveOnceEntry {
+			resp, err = adder.RemoveOnceEntry(ctx, peer, req)
+		} else {
+			resp, err = adder.AddPolicyEntry(ctx, peer, req)
+		}
+		out := ensureUpdateResponse(req, resp, err)
+		if lifecycle, ok := s.Authorizer.(updateLifecycle); ok {
+			lifecycle.CompleteUpdate(req)
+		}
+		return out
 	case OperationUpdatePolicyMap:
 		done, err := admitLifecycleOperation(s.Authorizer)
 		if err != nil {
@@ -1038,6 +1099,52 @@ func shouldRetryLegacyCredential(req RegisterSessionCgroupRequest, responseMessa
 	message := strings.ToLower(responseMessage)
 	return strings.Contains(message, "unknown field") &&
 		strings.Contains(message, "helper_instance_credential")
+}
+
+// AddPolicyEntry adds one exact TCP allow entry to a registered session without
+// replacing the session's policy map or opening a deny-all window.
+func (c *Client) AddPolicyEntry(
+	ctx context.Context,
+	req UpdatePolicyMapRequest,
+) (UpdatePolicyMapResponse, error) {
+	return c.policyEntryRoundTrip(ctx, OperationAddPolicyEntry, req)
+}
+
+// RemoveOnceEntry drops a pending once entry for the request's one allow entry
+// and keeps a session entry.
+func (c *Client) RemoveOnceEntry(
+	ctx context.Context,
+	req UpdatePolicyMapRequest,
+) (UpdatePolicyMapResponse, error) {
+	return c.policyEntryRoundTrip(ctx, OperationRemoveOnceEntry, req)
+}
+
+func (c *Client) policyEntryRoundTrip(
+	ctx context.Context,
+	op Operation,
+	req UpdatePolicyMapRequest,
+) (UpdatePolicyMapResponse, error) {
+	c.fillUpdateRegistration(&req)
+	if err := validateAddPolicyEntry(req); err != nil {
+		return UpdatePolicyMapResponse{}, err
+	}
+	var resp UpdatePolicyMapResponse
+	if err := c.roundTrip(ctx, op, req, &resp); err != nil {
+		return resp, err
+	}
+	if err := validateResponseIdentity(
+		resp.ProtocolVersion,
+		resp.RequestID,
+		resp.SessionID,
+		req.RequestID,
+		req.SessionID,
+	); err != nil {
+		return resp, err
+	}
+	if !resp.OK {
+		return resp, responseError(resp.Error)
+	}
+	return resp, nil
 }
 
 func (c *Client) UpdatePolicyMap(

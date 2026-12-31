@@ -129,6 +129,26 @@ func TestEventMasksEachCredentialForm(t *testing.T) {
 			[]string{"curl", "-skualice:FAKEBUNDLEATTACH", "https://example.test"},
 			"FAKEBUNDLEATTACH",
 		},
+		{
+			"curl bundled -4u split",
+			[]string{"curl", "-4u", "alice:FAKEDIGITPASS", "https://example.test"},
+			"FAKEDIGITPASS",
+		},
+		{
+			"curl bundled -4u attached",
+			[]string{"curl", "-4ualice:FAKEDIGITATTACH", "https://example.test"},
+			"FAKEDIGITATTACH",
+		},
+		{
+			"curl bundled -#u split",
+			[]string{"curl", "-#u", "alice:FAKEHASHPASS", "https://example.test"},
+			"FAKEHASHPASS",
+		},
+		{
+			"curl -u without a user",
+			[]string{"curl", "-u", ":FAKEEMPTYUSER", "https://example.test"},
+			"FAKEEMPTYUSER",
+		},
 		{"--password=", []string{"tool", "--password=FAKEFLAGPASS"}, "FAKEFLAGPASS"},
 		{"slack bot token", []string{"notify", "xoxb-FAKE-FAKE-FAKEFAKEFAKE"}, "FAKE-FAKEFAKEFAKE"},
 		{
@@ -146,6 +166,20 @@ func TestEventMasksEachCredentialForm(t *testing.T) {
 				t.Fatalf("masked event still has %q: %s", tc.secret, got)
 			}
 		})
+	}
+
+	// A quoted argument appears only in the command text.
+	for _, payload := range []string{
+		`curl -u "alice:FAKEQUOTEPASS" https://example.test`,
+		`curl --user ':FAKEQUOTEPASS' https://example.test`,
+		`curl -u alice:'FAKEQUOTEPASS' https://example.test`,
+		`curl -u alice:"sec FAKEQUOTEPASS" https://example.test`,
+		`curl -u "alice:pass FAKEQUOTEPASS" https://example.test`,
+	} {
+		got := eventredact.Event(types.Event{PayloadCommand: payload}).PayloadCommand
+		if strings.Contains(got, "FAKEQUOTEPASS") {
+			t.Fatalf("quoted credential kept: %s", got)
+		}
 	}
 
 	// A -u whose argument is a file name is not a credential and stays as it is.

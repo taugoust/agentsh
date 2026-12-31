@@ -119,6 +119,7 @@ func runLineageMain() error {
 		InterceptMetadata:  cfg.InterceptMetadata,
 		WriteOnlyOpens:     cfg.WriteOnlyOpens,
 		BlockIOUring:       cfg.BlockIOUring,
+		BlockTCPFastOpen:   cfg.BlockTCPFastOpen,
 		BlockedSyscalls:    blockedNumbers,
 		BlockedFamilies:    cfg.BlockedFamilies,
 		SocketRules:        cfg.SocketRules,

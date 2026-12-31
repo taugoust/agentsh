@@ -280,6 +280,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		FileLookupWorkerPath:      fileLookupWorkerPath,
 	})
 	var jailBinding nethelperBindingIdentity
+	var ownSocketRoots []commandOwnSocketRoot
 	if jailRequired {
 		binding := a.nethelperBindingSnapshot()
 		jailBinding = binding.identity()
@@ -308,6 +309,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 			return &wrapperSetupResult{wrappedReq: req, setupErr: privateErr}
 		}
 		seccompCfg.CommandJail.PrivateDirectories = privateDirs
+		ownSocketRoots = commandJailOwnSocketRoots(privateDirs)
 		admitCompositionPrivateDirectories(&seccompCfg)
 		a.noteCommandJailLeaseExposure(s, seccompCfg.CommandJail)
 	}
@@ -370,6 +372,7 @@ func (a *App) setupSeccompWrapperWithPolicyAndState(
 		notifyPolicy:      sessionPolicy,
 		notifyApprovals:   a.approvals,
 		notifySession:     s,
+		ownSocketRoots:    ownSocketRoots,
 		notifyStore:       a.store,
 		notifyBroker:      a.broker,
 		origCommand:       origCommand, // Store original command for signal registry
@@ -3271,6 +3274,7 @@ func (a *App) execInSessionCoreWithOptions(
 		stderrB,
 		stderrTotal,
 	)
+	stderrB, stderrTotal = addConnectDenialHints(blockedOps, stderrB, stderrTotal)
 
 	outcome := normalizeExecOutcome(commandStarted, exitCode, execErr)
 	outcome.QueueDurationMs = int64(queueDuration / time.Millisecond)

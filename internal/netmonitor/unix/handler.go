@@ -219,7 +219,12 @@ func ServeNotifyWithExecve(
 	execveHandler *ExecveHandler,
 	fileHandler *FileHandler,
 	blockList *BlockListConfig,
+	opts ...ServeOption,
 ) {
+	var so serveOptions
+	for _, opt := range opts {
+		opt(&so)
+	}
 	if execveHandler != nil {
 		defer execveHandler.CloseComposition()
 	}
@@ -404,6 +409,17 @@ func ServeNotifyWithExecve(
 			continue
 		}
 
+		// Held inet connect() decisions. A false return leaves the notification
+		// untouched for the unix-socket policy below.
+		if so.connectGate != nil && uint32(syscallNr) == uint32(unix.SYS_CONNECT) &&
+			handleConnectNotification(ctx, scmpFD, req, so.connectGate, pol) {
+			continue
+		}
+		if so.connectGate != nil && uint32(syscallNr) == uint32(unix.SYS_SENDTO) &&
+			handleFastOpenSendto(scmpFD, req, so.connectGate) {
+			continue
+		}
+
 		// Existing unix socket handling
 		ctxReq := ExtractContext(req)
 
@@ -438,7 +454,9 @@ func ServeNotifyWithExecve(
 			if p, abs, perr := ParseSockaddr(raw); perr == nil {
 				path, abstract = p, abs
 				op := syscallName(ctxReq.Syscall)
-				verdict := evaluateUnixSocket(pol, ctxReq.PID, path, abstract, op)
+				verdict := evaluateUnixSocketOwned(
+					pol, ctxReq.PID, path, abstract, op, so.ownSocketRoots,
+				)
 				allow = verdict.Allowed()
 				if !allow {
 					errno = int32(verdict.Errno)

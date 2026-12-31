@@ -357,3 +357,17 @@ func TestCleanupSessionRequestJSONRoundTripDefaults(t *testing.T) {
 		t.Fatalf("round trip mismatch: got %+v want %+v", got, req)
 	}
 }
+
+// A once entry is accepted by add_policy_entry and refused by a full update,
+// which would otherwise install it as a session allow.
+func TestOnceEntryIsAddPolicyEntryOnly(t *testing.T) {
+	body := []byte(`{"session_id":"session-1","cgroup_id":42,"default_deny":true,` +
+		`"allow":[{"ip":"127.0.0.1","port":8080,"protocol":"tcp"}],"once":true}`)
+	got, err := DecodeAddPolicyEntryRequestJSON(body)
+	if err != nil || !got.Once {
+		t.Fatalf("add-entry once: once=%v err=%v", got.Once, err)
+	}
+	if _, err := DecodeUpdatePolicyMapRequestJSON(body); err == nil {
+		t.Fatal("full update accepted a once entry")
+	}
+}

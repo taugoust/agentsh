@@ -39,6 +39,12 @@ const (
 // and kind are refused after one was denied.
 const DefaultOnceOnlyCooldown = 30 * time.Second
 
+// ErrOnceRefused rejects a once resolution of a request that cannot be allowed
+// once. The user can resolve it with session scope.
+var ErrOnceRefused = errors.New(
+	"this connect cannot be allowed once on a nethelper session; choose session scope",
+)
+
 // ErrOnceOnlyCapacity reports that too many once-only approvals are pending.
 var ErrOnceOnlyCapacity = errors.New("too many pending pane/process approvals")
 
@@ -100,11 +106,16 @@ func onceOnlyResolutionError(scope string, target Scope) error {
 	return nil
 }
 
-// CheckResolution reports why resolving the pending approval id with scope and
-// target would be rejected. sessionID restricts the lookup when non-empty. It
+// CheckResolution reports why resolving the pending approval id with approved,
+// scope and target would be rejected. sessionID restricts the lookup when non-empty. It
 // returns nil when the approval is not pending so callers keep their
 // not-found handling.
-func (m *Manager) CheckResolution(sessionID, id, scope string, target Scope) error {
+func (m *Manager) CheckResolution(
+	sessionID, id string,
+	approved bool,
+	scope string,
+	target Scope,
+) error {
 	if m == nil || id == "" {
 		return nil
 	}
@@ -114,7 +125,22 @@ func (m *Manager) CheckResolution(sessionID, id, scope string, target Scope) err
 	if p == nil || sessionID != "" && p.req.SessionID != sessionID {
 		return nil
 	}
-	return CheckResolutionForKind(p.req.Kind, scope, target)
+	return checkResolutionForRequest(p.req, approved, scope, target)
+}
+
+// checkResolutionForRequest applies the request's own once refusal, which
+// refuses only an approval so a once denial still works, then the kind rules.
+func checkResolutionForRequest(req Request, approved bool, scope string, target Scope) error {
+	if req.OnceRefused && approved {
+		normalized, err := NormalizeResolutionScope(scope)
+		if err != nil {
+			return err
+		}
+		if normalized == ScopeOnce {
+			return ErrOnceRefused
+		}
+	}
+	return CheckResolutionForKind(req.Kind, scope, target)
 }
 
 // CheckResolutionForKind is CheckResolution for a request whose kind is known,

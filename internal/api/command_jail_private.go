@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -116,6 +117,33 @@ func sessionPrivateTmp(cfg *config.Config, s *session.Session) (string, []string
 		return "", targets
 	}
 	return existingJailDirectory(tmp), targets
+}
+
+// commandOwnSocketRoot is a jail directory, Path, that is bound from the
+// session's own temporary directory, Source. Only the session's commands
+// create files there, so the unix-socket policy lets them reach the sockets
+// they created in it.
+type commandOwnSocketRoot struct {
+	Path   string
+	Source string
+}
+
+// commandJailOwnSocketRoots returns the private directories bound from the
+// session's temporary directory, and that directory at its own path.
+func commandJailOwnSocketRoots(dirs []commandJailPrivateDirectory) []commandOwnSocketRoot {
+	var roots []commandOwnSocketRoot
+	sources := map[string]bool{}
+	for _, dir := range dirs {
+		if dir.Source == "" || !filepath.IsAbs(dir.Path) || !filepath.IsAbs(dir.Source) {
+			continue
+		}
+		roots = append(roots, commandOwnSocketRoot{Path: dir.Path, Source: dir.Source})
+		sources[dir.Source] = true
+	}
+	for _, source := range slices.Sorted(maps.Keys(sources)) {
+		roots = append(roots, commandOwnSocketRoot{Path: source, Source: source})
+	}
+	return roots
 }
 
 // commandJailPrivateDirectories gives a strict jail its own /tmp, /var/tmp,

@@ -310,8 +310,13 @@ static __always_inline bool allow(struct ctx_info *info, __u8 protocol) {
     }
 
     __u8 *val = bpf_map_lookup_elem(&allowlist, &key);
-    if (val)
+    if (val) {
+        // Value 2 is a once entry: only the connect whose delete succeeds is
+        // allowed, so two racing connects cannot both spend it.
+        if (*val == 2)
+            return bpf_map_delete_elem(&allowlist, &key) == 0;
         return true;
+    }
     if (info->dport != 0) {
         key.dport = 0;
         val = bpf_map_lookup_elem(&allowlist, &key);

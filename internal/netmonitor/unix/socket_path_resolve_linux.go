@@ -175,6 +175,9 @@ type unixSocketPath struct {
 	// Target is the socket file for connect and sendto. It is nil for bind,
 	// whose last component does not exist yet.
 	Target os.FileInfo
+	// Dir is the directory bind creates the socket in. It is nil for
+	// connect and sendto.
+	Dir os.FileInfo
 	// Links holds the owners of the symlinks that were followed.
 	Links []uint32
 }
@@ -247,7 +250,11 @@ func resolveUnixSocketPathIn(
 	if !info.IsDir() {
 		return unixSocketPath{}, unix.ENOTDIR
 	}
-	return unixSocketPath{Path: filepath.Join(walk.process, base), Links: walk.links}, nil
+	return unixSocketPath{
+		Path:  filepath.Join(walk.process, base),
+		Dir:   info,
+		Links: walk.links,
+	}, nil
 }
 
 // sharesSupervisorPIDNamespace reports whether pid runs in this process's

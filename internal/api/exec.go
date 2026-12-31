@@ -47,6 +47,10 @@ type extraProcConfig struct {
 	notifyPolicy           *policy.Engine     // Policy engine for notify handler
 	notifyApprovals        *approvals.Manager // Approval manager for notify handler
 	notifySession          *session.Session   // Session for notify handler context
+	// ownSocketRoots are the jail directories bound from the session's own
+	// temporary directory. The unix-socket policy allows the sockets the
+	// session created there.
+	ownSocketRoots []commandOwnSocketRoot
 	// jailBinding is the nethelper binding instance whose control paths the
 	// command jail hides; jailBindingKnown is set when a jail was built. A
 	// strict network hook refuses a command whose jail was built for a
@@ -1754,6 +1758,7 @@ func startWrapperHandlers(
 			extra.notifyApprovals,
 			extra.notifySession,
 			extra.commandState,
+			extra.ownSocketRoots,
 			pid,
 			extra.compositionControlRoot,
 			compositionSetup,

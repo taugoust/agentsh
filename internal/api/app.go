@@ -1929,6 +1929,38 @@ func addExecveApprovalHints(
 	return stderrB, stderrTotal, suggestions
 }
 
+// addConnectDenialHints appends one line per destination whose TCP connect the
+// connect gate refused, so the command's output says that AgentSH, not the
+// destination, refused it. The command itself only reports a failed connect.
+func addConnectDenialHints(
+	blockedOps []types.Event,
+	stderrB []byte,
+	stderrTotal int64,
+) ([]byte, int64) {
+	seen := map[string]bool{}
+	for _, ev := range blockedOps {
+		if ev.Type != "net_connect" || ev.Remote == "" || ev.Policy == nil ||
+			ev.Policy.EffectiveDecision != types.DecisionDeny || seen[ev.Remote] {
+			continue
+		}
+		seen[ev.Remote] = true
+		detail := "denied by policy"
+		reason, _ := ev.Fields["reason"].(string)
+		switch {
+		case strings.TrimSpace(reason) != "":
+			detail = strings.TrimSpace(reason)
+		case ev.Policy.Decision == types.DecisionApprove:
+			detail = "the approval was denied"
+		case ev.Policy.Rule != "":
+			detail = "denied by policy (rule=" + ev.Policy.Rule + ")"
+		}
+		hint := fmt.Sprintf("agentsh: blocked the connection to %s: %s\n", ev.Remote, detail)
+		stderrB = append(stderrB, []byte(hint)...)
+		stderrTotal += int64(len(hint))
+	}
+	return stderrB, stderrTotal
+}
+
 // addSoftDeleteHints appends restore hints to stderr and returns suggestions for guidance.
 func addSoftDeleteHints(
 	fileOps []types.Event,
@@ -2486,8 +2518,12 @@ func (a *App) resolveApprovalLocal(id string, raw []byte) (int, map[string]any, 
 		Rule:      strings.TrimSpace(req.ScopeRule),
 		Prefix:    req.ScopePrefix,
 	}
-	if err := a.approvals.CheckResolution("", id, scope, target); err != nil {
-		return http.StatusBadRequest, map[string]any{"error": err.Error()}, true
+	if err := a.approvals.CheckResolution("", id, approved, scope, target); err != nil {
+		// The code lets a client show the refusal instead of a generic failure.
+		return http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+			"code":  toolErrorInvalidRequest,
+		}, true
 	}
 	if ok := a.approvals.ResolveWithScopeTarget(id, approved, req.Reason, scope, target); !ok {
 		return 0, nil, false
