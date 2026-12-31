@@ -25,6 +25,7 @@ type WrapperConfig struct {
 	InterceptMetadata    bool   `json:"intercept_metadata,omitempty"`
 	WriteOnlyOpens       bool   `json:"write_only_opens,omitempty"`
 	BlockIOUring         bool   `json:"block_io_uring,omitempty"`
+	BlockTCPFastOpen     bool   `json:"block_tcp_fast_open,omitempty"`
 	FileLookupWorkerPath string `json:"file_lookup_worker_path,omitempty"`
 	LineageHandoff       bool   `json:"lineage_handoff,omitempty"`
 

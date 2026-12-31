@@ -155,6 +155,7 @@ func legacyMain() {
 		InterceptMetadata:  cfg.InterceptMetadata,
 		WriteOnlyOpens:     cfg.WriteOnlyOpens,
 		BlockIOUring:       cfg.BlockIOUring,
+		BlockTCPFastOpen:   cfg.BlockTCPFastOpen,
 		BlockedSyscalls:    blockedNrs,
 		BlockedFamilies:    cfg.BlockedFamilies,
 		SocketRules:        cfg.SocketRules,

@@ -27,6 +27,7 @@ type seccompWrapperConfig struct {
 	InterceptMetadata    bool   `json:"intercept_metadata,omitempty"`
 	WriteOnlyOpens       bool   `json:"write_only_opens,omitempty"`
 	BlockIOUring         bool   `json:"block_io_uring,omitempty"`
+	BlockTCPFastOpen     bool   `json:"block_tcp_fast_open,omitempty"` // implies io_uring block
 	FileLookupWorkerPath string `json:"file_lookup_worker_path,omitempty"`
 	LineageHandoff       bool   `json:"lineage_handoff,omitempty"`
 
@@ -212,6 +213,13 @@ func (a *App) buildSeccompWrapperConfig(
 		a.cfg.Sandbox.Seccomp.FileMonitor.BlockIOUring,
 		fmDefault,
 	)
+	if commandJailRequired(a.cfg) {
+		// A proxy-required command's eBPF setup attaches the connect gate, whose
+		// entries only a connect() it holds may spend. TCP Fast Open and io_uring
+		// connect without one.
+		seccompCfg.BlockTCPFastOpen = true
+		seccompCfg.BlockIOUring = true
+	}
 
 	// Pass the boot-time decision to every wrapper. The pointer is
 	// per-exec; the bool storage is the server-process App field. Issue #369.

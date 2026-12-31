@@ -415,6 +415,10 @@ func ServeNotifyWithExecve(
 			handleConnectNotification(ctx, scmpFD, req, so.connectGate, pol) {
 			continue
 		}
+		if so.connectGate != nil && uint32(syscallNr) == uint32(unix.SYS_SENDTO) &&
+			handleFastOpenSendto(scmpFD, req, so.connectGate) {
+			continue
+		}
 
 		// Existing unix socket handling
 		ctxReq := ExtractContext(req)

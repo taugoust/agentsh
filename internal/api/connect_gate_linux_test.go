@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/nethelper"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 )
@@ -202,5 +203,27 @@ func TestResolveOnceRefusedConnectApproval(t *testing.T) {
 	status, body, _ = app.resolveApprovalLocal(id, []byte(`{"decision":"deny","scope":"once"}`))
 	if status != 200 || <-done {
 		t.Fatalf("once deny: status=%d body=%v", status, body)
+	}
+}
+
+// A proxy-required command, whose eBPF setup attaches the connect gate, gets
+// TCP Fast Open and io_uring blocked, also when the file monitor leaves
+// io_uring open. Without that requirement both stay as configured.
+func TestConnectGateWrapperConfigBlocksFastOpenAndIOUring(t *testing.T) {
+	off := false
+	cfg := &config.Config{}
+	cfg.Sandbox.Seccomp.FileMonitor.BlockIOUring = &off
+	app := newTestAppForSeccomp(t, cfg)
+
+	got := app.buildSeccompWrapperConfig(nil, seccompWrapperParams{})
+	if got.BlockTCPFastOpen || got.BlockIOUring {
+		t.Fatalf("no proxy requirement: fast open %v, io_uring %v",
+			got.BlockTCPFastOpen, got.BlockIOUring)
+	}
+	cfg.Sandbox.Network.EBPF.Required = true
+	got = app.buildSeccompWrapperConfig(nil, seccompWrapperParams{})
+	if !got.BlockTCPFastOpen || !got.BlockIOUring {
+		t.Fatalf("proxy required: fast open %v, io_uring %v",
+			got.BlockTCPFastOpen, got.BlockIOUring)
 	}
 }
