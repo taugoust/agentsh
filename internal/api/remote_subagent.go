@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentsh/agentsh/internal/detachedtransport"
 	"github.com/agentsh/agentsh/internal/session"
+	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -142,8 +143,11 @@ func (a *App) authorizeRemoteSubagentControl(r *http.Request, sessionID string) 
 }
 
 func resolveRemoteSubagentCwd(s *session.Session, cwd string) (string, error) {
-	if s == nil || s.EffectiveVirtualRoot() != "/workspace" {
-		return "", errors.New("remote subagent requires the guest /workspace session")
+	if s == nil {
+		return "", errors.New("remote subagent requires a session")
+	}
+	if s.EffectiveVirtualRoot() != "/workspace" {
+		return resolveRemoteSubagentHostCwd(s, cwd)
 	}
 	if !filepath.IsAbs(cwd) || filepath.Clean(cwd) != cwd ||
 		(cwd != "/workspace" && !strings.HasPrefix(cwd, "/workspace/")) {
@@ -192,4 +196,27 @@ func resolveRemoteSubagentCwd(s *session.Session, cwd string) (string, error) {
 		return "/workspace", nil
 	}
 	return filepath.ToSlash(filepath.Join("/workspace", canonicalRelative)), nil
+}
+
+// resolveRemoteSubagentHostCwd admits a host session in direct workspace mode.
+// Worktrees may live outside the project, so the cwd only has to be an
+// absolute, clean, existing directory. The session's file and command policy
+// still governs what the child can touch.
+func resolveRemoteSubagentHostCwd(s *session.Session, cwd string) (string, error) {
+	if s.WorkspaceMode != string(types.WorkspaceModeDirect) {
+		return "", errors.New(
+			"remote subagent requires the guest /workspace session or a direct workspace session",
+		)
+	}
+	if !filepath.IsAbs(cwd) || filepath.Clean(cwd) != cwd {
+		return "", errors.New("remote subagent host cwd must be an absolute clean path")
+	}
+	info, err := os.Stat(cwd)
+	if err != nil {
+		return "", fmt.Errorf("inspect host subagent cwd: %w", err)
+	}
+	if !info.IsDir() {
+		return "", errors.New("remote subagent cwd is not a directory")
+	}
+	return cwd, nil
 }
