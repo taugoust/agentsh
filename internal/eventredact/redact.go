@@ -25,7 +25,7 @@ var (
 	// The password in URL userinfo, as in https://user:pass@host.
 	urlPassword = regexp.MustCompile(`(://[^\s/:@"']+:)[^\s/@"']+@`)
 	// The user:password argument of curl-style -u and --user, joined or split.
-	basicAuthFlag = regexp.MustCompile(`((?:^|\s)(?:-u\s*|--user[\s=]))[^\s:"']+:[^\s"']+`)
+	basicAuthFlag = regexp.MustCompile(`((?:^|\s)(?:-[a-zA-Z]*u\s*|--user[\s=]))[^\s:"']+:[^\s"']+`)
 	// The value of --password=.
 	passwordFlag = regexp.MustCompile(`(--password=)[^\s"']+`)
 	// Known token formats: GitHub (ghp_, gho_, ghs_, ghu_, github_pat_),
@@ -80,6 +80,15 @@ func maskFields(fields map[string]any) map[string]any {
 	return out
 }
 
+// takesUserArg reports whether arg is a flag whose next argument can be a
+// user:password: --user, or a short option cluster ending in u such as -u or -sku.
+func takesUserArg(arg string) bool {
+	if arg == "--user" {
+		return true
+	}
+	return len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.HasSuffix(arg, "u")
+}
+
 // Event returns a copy of ev with credentials masked in Argv, PayloadCommand
 // and Fields. The caller's slices and maps are not modified.
 func Event(ev types.Event) types.Event {
@@ -90,8 +99,7 @@ func Event(ev types.Event) types.Event {
 			// The argument after a separate -u or --user is the credential when it
 			// has the user:password shape. A file name such as sort -u file.txt is
 			// left alone.
-			if i > 0 && (ev.Argv[i-1] == "-u" || ev.Argv[i-1] == "--user") &&
-				strings.Contains(ev.Argv[i], ":") {
+			if i > 0 && takesUserArg(ev.Argv[i-1]) && strings.Contains(ev.Argv[i], ":") {
 				argv[i] = redacted
 			}
 		}

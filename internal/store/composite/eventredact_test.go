@@ -119,6 +119,16 @@ func TestEventMasksEachCredentialForm(t *testing.T) {
 			[]string{"curl", "--user", "alice:FAKESPLITPASS", "https://example.test"},
 			"FAKESPLITPASS",
 		},
+		{
+			"curl bundled -sku split",
+			[]string{"curl", "-sku", "alice:FAKEBUNDLEPASS", "https://example.test"},
+			"FAKEBUNDLEPASS",
+		},
+		{
+			"curl bundled -sku attached",
+			[]string{"curl", "-skualice:FAKEBUNDLEATTACH", "https://example.test"},
+			"FAKEBUNDLEATTACH",
+		},
 		{"--password=", []string{"tool", "--password=FAKEFLAGPASS"}, "FAKEFLAGPASS"},
 		{"slack bot token", []string{"notify", "xoxb-FAKE-FAKE-FAKEFAKEFAKE"}, "FAKE-FAKEFAKEFAKE"},
 		{
