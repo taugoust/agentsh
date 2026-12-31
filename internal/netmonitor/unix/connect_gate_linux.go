@@ -54,7 +54,7 @@ type ConnectAllowSink interface {
 // onceRefuser is implemented by a sink whose session cannot allow a connect
 // once. The gate then asks for an approval with session scope.
 type onceRefuser interface {
-	RefusesOnce() bool
+	RefusesOnceApprovals() bool
 }
 
 // ConnectGate decides held inet TCP connect() notifications; no sink means continue.
@@ -209,7 +209,7 @@ func handleConnectNotification(
 // refusesOnce reports whether s cannot allow a connect once.
 func refusesOnce(s ConnectAllowSink) bool {
 	r, ok := s.(onceRefuser)
-	return ok && r.RefusesOnce()
+	return ok && r.RefusesOnceApprovals()
 }
 
 // approve asks the approver about one held connect. Any error denies.

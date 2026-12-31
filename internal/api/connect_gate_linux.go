@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"sync"
 
@@ -164,20 +163,14 @@ type helperConnectSink struct {
 	tmpl   nethelper.UpdatePolicyMapRequest
 }
 
-// errNethelperOnce is the visible reason for a once allow. The helper's policy
-// map has no once entries, so the connect is denied instead of left allowed.
-var errNethelperOnce = errors.New("once approval needs nethelper once entries")
-
-// RefusesOnce reports that the helper's policy map has no once entries, so an
-// approval must be session-scoped.
-func (s helperConnectSink) RefusesOnce() bool { return true }
+// RefusesOnceApprovals reports that a nethelper session takes only
+// session-scoped approvals. Its once entries serve owned loopback connects.
+func (s helperConnectSink) RefusesOnceApprovals() bool { return true }
 
 func (s helperConnectSink) AllowConnect(ctx context.Context, dst netip.AddrPort, once bool) error {
-	if once {
-		return errNethelperOnce
-	}
 	req := s.tmpl
 	req.RequestID = uuid.NewString()
+	req.Once = once
 	req.Allow = []nethelper.PolicyMapEntry{{
 		IP:       dst.Addr().String(),
 		Port:     int(dst.Port()),

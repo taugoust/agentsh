@@ -682,7 +682,7 @@ func (b *KernelBackend) AddPolicyEntry(
 	}
 	key := exact[0]
 	key.CgroupID = sess.CgroupID
-	if err := ebpftrace.AddAllowEntry(sess.attachment.Collection, key, false); err != nil {
+	if err := ebpftrace.AddAllowEntry(sess.attachment.Collection, key, req.Once); err != nil {
 		return fail(fmt.Errorf("add allow entry: %w", err))
 	}
 	out.OK = true

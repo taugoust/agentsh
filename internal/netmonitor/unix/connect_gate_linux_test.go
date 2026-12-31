@@ -3,10 +3,18 @@
 package unix
 
 import (
+	"context"
 	"encoding/binary"
+	"net"
 	"net/netip"
+	"os"
+	"strconv"
 	"testing"
+	"unsafe"
 
+	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/agentsh/agentsh/pkg/types"
+	seccomp "github.com/seccomp/libseccomp-golang"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,5 +59,109 @@ func TestParseInetSockaddr(t *testing.T) {
 				t.Fatalf("dst = %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// recordingSink records the once flag of each allow it receives.
+type recordingSink struct{ once []bool }
+
+func (s *recordingSink) AllowConnect(_ context.Context, _ netip.AddrPort, once bool) error {
+	s.once = append(s.once, once)
+	return nil
+}
+
+// refusingApprover counts approval requests and denies each one.
+type refusingApprover struct{ asked int }
+
+func (a *refusingApprover) RequestConnectApproval(
+	context.Context,
+	ConnectApprovalRequest,
+) (bool, bool, error) {
+	a.asked++
+	return false, false, nil
+}
+
+// decisionLog keeps whether each emitted connect was allowed.
+type decisionLog struct{ allowed []bool }
+
+func (d *decisionLog) AppendEvent(context.Context, types.Event) error { return nil }
+
+func (d *decisionLog) Publish(ev types.Event) {
+	d.allowed = append(d.allowed, ev.Policy.EffectiveDecision == types.DecisionAllow)
+}
+
+// A held connect to a loopback listener this session owns is allowed once
+// without approval. When the owner has gone, the same connect is not allowed
+// and goes to approval.
+func TestConnectGateOwnedLoopbackOnceThenOwnerGone(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("loopback listener unavailable: %v", err)
+	}
+	defer ln.Close()
+	dst := netip.MustParseAddrPort(ln.Addr().String())
+	inodes, err := listenerInodes(dst)
+	if err != nil || len(inodes) == 0 {
+		t.Skipf("listener not visible in /proc/net/tcp: %v", err)
+	}
+	if _, err := socketHolders(inodes); err != nil {
+		t.Skipf("cannot read every process fd table: %v", err)
+	}
+
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "loopback",
+		NetworkRules: []policy.NetworkRule{{
+			Name:     "loopback-approve",
+			CIDRs:    []string{"127.0.0.0/8"},
+			Decision: "approve",
+		}},
+	}, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(sock)
+
+	raw := make([]byte, 16)
+	binary.NativeEndian.PutUint16(raw[:2], unix.AF_INET)
+	binary.BigEndian.PutUint16(raw[2:4], dst.Port())
+	a4 := dst.Addr().As4()
+	copy(raw[4:8], a4[:])
+
+	sink := &recordingSink{}
+	approver := &refusingApprover{}
+	log := &decisionLog{}
+	own := t.TempDir()
+	writeProcs(t, own, strconv.Itoa(os.Getpid()))
+	g := NewConnectGate("s1", approver, log)
+	g.Attach(sink, own, nil)
+
+	connect := func() {
+		req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+		req.Data.Args = []uint64{
+			uint64(sock),
+			uint64(uintptr(unsafe.Pointer(&raw[0]))),
+			uint64(len(raw)),
+		}
+		handleConnectNotification(context.Background(), seccomp.ScmpFd(-1), req, g, engine)
+	}
+
+	connect()
+	if len(sink.once) != 1 || !sink.once[0] || approver.asked != 0 ||
+		len(log.allowed) != 1 || !log.allowed[0] {
+		t.Fatalf("owned connect: once=%v asked=%d allowed=%v",
+			sink.once, approver.asked, log.allowed)
+	}
+
+	g.Attach(sink, t.TempDir(), nil)
+	connect()
+	if approver.asked != 1 || len(sink.once) != 1 ||
+		len(log.allowed) != 2 || log.allowed[1] {
+		t.Fatalf("connect after owner gone: once=%v asked=%d allowed=%v",
+			sink.once, approver.asked, log.allowed)
 	}
 }

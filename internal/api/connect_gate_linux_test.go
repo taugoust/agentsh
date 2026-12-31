@@ -4,7 +4,8 @@ package api
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -52,21 +53,53 @@ func TestConnectApproverOnceResolutionIsOnce(t *testing.T) {
 	}
 }
 
-func TestHelperConnectSinkRefusesOnceWithoutAddingEntry(t *testing.T) {
-	dials := 0
-	client := nethelper.NewClient(filepath.Join(t.TempDir(), "helper.sock"))
-	client.Dial = func(context.Context, string, string) (net.Conn, error) {
-		dials++
-		return nil, errors.New("helper dialed for a once allow")
+// A once allow reaches the helper as a once add-entry request and is accepted.
+func TestHelperConnectSinkAddsOnceEntry(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "helper.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
 	}
-	sink := helperConnectSink{client: client}
-	err := sink.AllowConnect(context.Background(), netip.MustParseAddrPort("192.0.2.1:443"), true)
-	if !errors.Is(err, errNethelperOnce) || dials != 0 {
-		t.Fatalf(
-			"once allow: err=%v dials=%d, want errNethelperOnce and no helper request",
-			err,
-			dials,
-		)
+	defer ln.Close()
+	got := make(chan nethelper.UpdatePolicyMapRequest, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		data, _ := io.ReadAll(conn)
+		var env nethelper.RequestEnvelope
+		var req nethelper.UpdatePolicyMapRequest
+		_ = json.Unmarshal(data, &env)
+		_ = json.Unmarshal(env.Request, &req)
+		got <- req
+		_ = json.NewEncoder(conn).Encode(nethelper.UpdatePolicyMapResponse{
+			ProtocolVersion: nethelper.CurrentProtocolVersion,
+			RequestID:       req.RequestID,
+			SessionID:       req.SessionID,
+			OK:              true,
+		})
+	}()
+
+	client := nethelper.NewClient(sock)
+	client.Dial = (&net.Dialer{}).DialContext
+	sink := helperConnectSink{client: client, tmpl: nethelper.UpdatePolicyMapRequest{
+		SessionID:   "s1",
+		CgroupID:    7,
+		DefaultDeny: true,
+	}}
+	if err := sink.AllowConnect(
+		context.Background(),
+		netip.MustParseAddrPort("192.0.2.1:443"),
+		true,
+	); err != nil {
+		t.Fatalf("once allow: %v", err)
+	}
+	req := <-got
+	if !req.Once || len(req.Allow) != 1 || req.Allow[0].IP != "192.0.2.1" ||
+		req.Allow[0].Port != 443 {
+		t.Fatalf("helper request = %+v, want one once entry for 192.0.2.1:443", req)
 	}
 }
 
