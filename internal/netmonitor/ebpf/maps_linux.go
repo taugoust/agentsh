@@ -3,6 +3,7 @@
 package ebpf
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -734,9 +735,14 @@ func AddAllowEntry(coll *ebpf.Collection, key AllowKey, once bool) error {
 	if m == nil {
 		return fmt.Errorf("allowlist map missing")
 	}
-	value := uint8(1)
 	if once {
-		value = 2
+		// A once approval must not downgrade an existing entry, which may be a
+		// session allow. UpdateNoExist keeps the check and insert atomic.
+		err := m.Update(key, uint8(2), ebpf.UpdateNoExist)
+		if errors.Is(err, ebpf.ErrKeyExist) {
+			return nil
+		}
+		return err
 	}
-	return m.Put(key, value)
+	return m.Put(key, uint8(1))
 }
