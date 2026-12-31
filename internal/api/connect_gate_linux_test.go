@@ -4,11 +4,15 @@ package api
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
+	"github.com/agentsh/agentsh/internal/nethelper"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 )
 
@@ -45,6 +49,24 @@ func TestConnectApproverOnceResolutionIsOnce(t *testing.T) {
 			t.Fatalf("%s: allowed=%v once=%v err=%v, want once=%v",
 				tc.scope, res.allowed, res.once, res.err, tc.once)
 		}
+	}
+}
+
+func TestHelperConnectSinkRefusesOnceWithoutAddingEntry(t *testing.T) {
+	dials := 0
+	client := nethelper.NewClient(filepath.Join(t.TempDir(), "helper.sock"))
+	client.Dial = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("helper dialed for a once allow")
+	}
+	sink := helperConnectSink{client: client}
+	err := sink.AllowConnect(context.Background(), netip.MustParseAddrPort("192.0.2.1:443"), true)
+	if !errors.Is(err, errNethelperOnce) || dials != 0 {
+		t.Fatalf(
+			"once allow: err=%v dials=%d, want errNethelperOnce and no helper request",
+			err,
+			dials,
+		)
 	}
 }
 
