@@ -1105,6 +1105,9 @@ func startNativeDetachedSupervisorSession(
 	}
 	serviceEnv := detachedSupervisorServiceEnv(launcherEnv, envInherit)
 	serviceEnvFile := filepath.Join(stateDir, "supervisor.env")
+	// share_tmp promises commands the host /tmp, which a private unit tmp would hide.
+	hostTmp := preflightCfg.Sandbox.CommandJail.ShareTmp ||
+		detachedSupervisorNeedsHostTmp(serviceEnv)
 	launch := buildDetachedSupervisorLaunch(detachedSupervisorLaunchRequest{
 		Exe:            exe,
 		Args:           detachedSupervisorRunArgs(stateDir, sockPath, configPath),
@@ -1114,6 +1117,7 @@ func startNativeDetachedSupervisorSession(
 		ServiceEnv:     serviceEnv,
 		ServiceEnvFile: serviceEnvFile,
 		ServiceLogFile: logPath,
+		HostTmp:        hostTmp,
 	})
 	if err := validateGoalSessionLaunchIdentity(request, stateDir, launch.SystemdUnit); err != nil {
 		return nil, err
@@ -1133,7 +1137,7 @@ func startNativeDetachedSupervisorSession(
 		Executable: exe, ConfigPath: configPath, WorkingDir: realWorkspace,
 		EnvironmentFile: serviceEnvFile, LogFile: logPath,
 		SystemdUnit: launch.SystemdUnit, UsesSystemd: launch.UsesSystemd,
-		PrivateTmp: !detachedSupervisorNeedsHostTmp(serviceEnv),
+		PrivateTmp: !hostTmp,
 	}, createdAt)
 	// The child increments the retained recovery generation before publishing.
 	// Fresh host sessions start at one; recreated MicroVM guests seed the exact
@@ -1675,17 +1679,10 @@ func recoverNativeDetachedSession(
 					lookErr,
 				)
 			}
-			propertyEnv := serviceEnv
-			if !manifest.Launch.PrivateTmp {
-				propertyEnv = append(
-					append([]string(nil), serviceEnv...),
-					"SSH_AUTH_SOCK="+filepath.Join(os.TempDir(), "agentsh-recovery-agent.sock"),
-				)
-			}
 			launchArgs := buildSystemdRunDetachedSupervisorArgs(
 				manifest.Launch.SystemdUnit, manifest.Launch.WorkingDir,
 				manifest.Launch.EnvironmentFile, manifest.Launch.LogFile,
-				propertyEnv, manifest.Launch.Executable, args,
+				serviceEnv, !manifest.Launch.PrivateTmp, manifest.Launch.Executable, args,
 			)
 			launchCmd := exec.CommandContext(ctx, systemdRun, launchArgs...)
 			launchCmd.Env = withoutEnvAssignments(

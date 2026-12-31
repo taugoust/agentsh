@@ -532,6 +532,7 @@ func TestBuildSystemdRunDetachedSupervisorArgsKeepsForwardedAgentSocketVisible(t
 		"/state/supervisor.env",
 		"/state/supervisor.log",
 		[]string{"SSH_AUTH_SOCK=/tmp/ssh-example/agent.123"},
+		false,
 		"agentsh",
 		nil,
 	)
@@ -545,11 +546,27 @@ func TestBuildSystemdRunDetachedSupervisorArgsKeepsForwardedAgentSocketVisible(t
 		"/state/supervisor.env",
 		"/state/supervisor.log",
 		[]string{"SSH_AUTH_SOCK=/run/user/501/agent.sock"},
+		false,
 		"agentsh",
 		nil,
 	)
 	if !slices.Contains(args, "PrivateTmp=yes") {
 		t.Fatalf("args = %#v, want PrivateTmp=yes for a socket outside /tmp", args)
+	}
+
+	// share_tmp keeps the host /tmp even without an agent socket below it.
+	args = buildSystemdRunDetachedSupervisorArgs(
+		"unit",
+		"workspace",
+		"/state/supervisor.env",
+		"/state/supervisor.log",
+		nil,
+		true,
+		"agentsh",
+		nil,
+	)
+	if !slices.Contains(args, "PrivateTmp=no") {
+		t.Fatalf("args = %#v, want PrivateTmp=no for share_tmp", args)
 	}
 }
 

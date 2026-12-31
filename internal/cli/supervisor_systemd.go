@@ -27,8 +27,11 @@ type detachedSupervisorLaunchRequest struct {
 	ServiceEnv     []string
 	ServiceEnvFile string
 	ServiceLogFile string
-	GOOS           string
-	LookPath       func(string) (string, error)
+	// HostTmp keeps the host /tmp visible to the supervisor unit
+	// (sandbox.command_jail.share_tmp, or an agent socket below /tmp).
+	HostTmp  bool
+	GOOS     string
+	LookPath func(string) (string, error)
 }
 
 type detachedSupervisorLaunch struct {
@@ -83,6 +86,7 @@ func buildDetachedSupervisorLaunch(req detachedSupervisorLaunchRequest) detached
 		req.ServiceEnvFile,
 		req.ServiceLogFile,
 		serviceEnv,
+		req.HostTmp,
 		req.Exe,
 		req.Args,
 	)
@@ -131,11 +135,12 @@ func chooseDetachedSupervisorSystemdRun(req detachedSupervisorLaunchRequest) (st
 func buildSystemdRunDetachedSupervisorArgs(
 	unit, workDir, serviceEnvFile, serviceLogFile string,
 	serviceEnv []string,
+	hostTmp bool,
 	exe string,
 	supervisorArgs []string,
 ) []string {
 	privateTmp := "yes"
-	if detachedSupervisorNeedsHostTmp(serviceEnv) {
+	if hostTmp || detachedSupervisorNeedsHostTmp(serviceEnv) {
 		// OpenSSH creates forwarded-agent sockets below the host /tmp. A private
 		// tmp namespace would retain the path in the environment while hiding the
 		// socket itself. Keep host /tmp visible only for this explicit lifecycle;
