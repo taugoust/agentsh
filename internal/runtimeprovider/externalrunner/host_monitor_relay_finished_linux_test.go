@@ -126,6 +126,11 @@ func TestHostMonitorLaunchFailureBeforeReadinessRecordsRelayFinished(t *testing.
 		t.Fatalf("never-ready workspace volume was not removed: %v\n%s", err, output)
 	}
 	// A socket at the relay path disproves that the relay was never published.
+	// A launch that fails before relay setup may leave the shared relay directory
+	// absent, so create it here.
+	if err := prepareHostMonitorRelayPath(layout.RelayPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(layout.RelayPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
