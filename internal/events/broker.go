@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/agentsh/agentsh/internal/eventredact"
 	"github.com/agentsh/agentsh/pkg/types"
 )
 
@@ -47,6 +48,7 @@ func (b *Broker) Unsubscribe(sessionID string, ch chan types.Event) {
 }
 
 func (b *Broker) Publish(ev types.Event) {
+	ev = eventredact.Event(ev)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	m := b.subs[ev.SessionID]
