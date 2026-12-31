@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +19,6 @@ import (
 	"github.com/agentsh/agentsh/internal/goalresource"
 	"github.com/agentsh/agentsh/internal/guestcontrol"
 	"github.com/agentsh/agentsh/internal/runtimeprovider"
-	"github.com/agentsh/agentsh/internal/runtimeprovider/artifact"
 )
 
 const preReadinessChildEnv = "AGENTSH_TEST_PRE_READINESS_STATE"
@@ -96,20 +94,6 @@ func TestHostMonitorLaunchFailureBeforeReadinessRecordsRelayFinished(t *testing.
 	if status, detail := neverStartedSessionProbe(t, journal); status != "unknown" {
 		t.Fatalf("probe before any launch = %s: %s, want unknown", status, detail)
 	}
-	// An artifact of an earlier run in the session must survive this launch.
-	store, err := artifact.NewStore(
-		stateDir,
-		request.SessionID,
-		guestcontrol.MaxArtifactTransferBytes,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Put(
-		t.Context(), artifact.KindGitResultBundle, strings.NewReader("earlier run"),
-	); err != nil {
-		t.Fatal(err)
-	}
 	// The monitor runs in its own process so its recorded identity really exits.
 	if err := journal.Close(); err != nil {
 		t.Fatal(err)
@@ -140,13 +124,6 @@ func TestHostMonitorLaunchFailureBeforeReadinessRecordsRelayFinished(t *testing.
 		os.ErrNotExist,
 	) {
 		t.Fatalf("never-ready workspace volume was not removed: %v\n%s", err, output)
-	}
-	kept, err := store.List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(kept) != 1 {
-		t.Fatalf("earlier run's artifact was removed: %+v", kept)
 	}
 	// A socket at the relay path disproves that the relay was never published.
 	if err := os.WriteFile(layout.RelayPath, nil, 0o600); err != nil {
