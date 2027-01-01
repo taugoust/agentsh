@@ -88,6 +88,13 @@ func UnwrapTransparentCommand(
 			return currentBase, currentArgs, depth
 		}
 
+		// busybox reached through an applet link runs the applet named by argv[0].
+		if currentBase == "busybox" && len(currentArgs) > 0 &&
+			!strings.HasPrefix(filepath.Base(currentArgs[0]), "busybox") {
+			currentBase = filepath.Base(currentArgs[0])
+			continue
+		}
+
 		payloadIdx := -1
 		args := currentArgs
 		if len(args) > 0 {

