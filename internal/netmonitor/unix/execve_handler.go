@@ -1245,7 +1245,7 @@ func (h *ExecveHandler) redirectLoop(ctx ExecveContext, rule string) (ExecveResu
 		Allow:    false,
 		Action:   ActionDeny,
 		Rule:     rule,
-		Reason:   "redirect target is redirected again; allow the target ahead of the redirect rule",
+		Reason:   "redirect target is redirected again; allow it ahead of the redirect rule",
 		Errno:    int32(unix.ELOOP),
 		Decision: "deny",
 	}
