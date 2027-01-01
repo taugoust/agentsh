@@ -533,8 +533,6 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 		exitCode = 124
 		stderr = append(stderr, message...)
 		stderrTotal += int64(len(message))
-		stdoutTrunc = true
-		stderrTrunc = true
 		err = errCommandTimeout
 	}()
 
