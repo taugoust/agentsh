@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,4 +67,21 @@ func TestExecReplacesProcessInPlace(t *testing.T) {
 	require.ErrorAs(t, err, &exit)
 	require.Equal(t, 7, exit.ExitCode())
 	require.Equal(t, dir+" kept set", string(out))
+}
+
+func TestRedirectRequestKeepsArguments(t *testing.T) {
+	argv := []string{"sudo", "-u", "root", "id"}
+	req := RedirectRequest("/run/wrappers/bin/sudo", argv, &types.RedirectInfo{
+		Command:     "/nix/store/x-relay/bin/sudo",
+		Args:        []string{"--first"},
+		ArgsAppend:  []string{"--last"},
+		Environment: map[string]string{"A": "1"},
+	})
+	require.Equal(t, ExecRequest{
+		Path: "/nix/store/x-relay/bin/sudo",
+		Argv: []string{"/nix/store/x-relay/bin/sudo", "--first", "-u", "root", "id", "--last"},
+		Env:  map[string]string{"A": "1"},
+	}, req)
+	require.Equal(t, ExecRequest{Path: "/run/wrappers/bin/sudo", Argv: argv},
+		RedirectRequest("/run/wrappers/bin/sudo", argv, nil))
 }

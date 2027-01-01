@@ -47,7 +47,8 @@ func TestCommandRedirectExecutesTargetAndLogsEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Exec redirect: %v", err)
 	}
-	if resp.Result.ExitCode != 0 || resp.Result.Stdout != "redirected\n" {
+	// The original arguments follow the redirect's own.
+	if resp.Result.ExitCode != 0 || resp.Result.Stdout != "redirected /workspace\n" {
 		t.Fatalf("redirect result unexpected: %+v", resp.Result)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agentsh/agentsh/internal/approvals"
@@ -168,6 +169,11 @@ type ExecveEmitter interface {
 
 // ExecveHandler handles execve/execveat notifications.
 type ExecveHandler struct {
+	// redirected holds processes whose last execve was redirected, so a redirect target
+	// that is redirected again is refused instead of looping.
+	redirectedMu sync.Mutex
+	redirected   map[[2]int]struct{}
+
 	cfg                    ExecveHandlerConfig
 	policy                 PolicyChecker
 	depthTracker           *DepthTracker
@@ -363,6 +369,7 @@ func (h *ExecveHandler) Handle(
 	if goCtx == nil {
 		goCtx = context.Background()
 	}
+	redirectTarget := h.takeRedirected(ctx)
 	// Get depth from tracker first - needed even for internal bypass
 	// so that children of bypassed binaries inherit correct depth
 	if h.depthTracker != nil {
@@ -610,10 +617,26 @@ func (h *ExecveHandler) Handle(
 			}
 			return h.handlePolicyApproval(goCtx, ctx, chosenDecision)
 		case "redirect":
+			if payloadChosen {
+				// The wrapper runs, and the payload's own execve is redirected with its
+				// own arguments.
+				h.recordAllowedExecve(ctx)
+				result := ExecveResult{
+					Allow:    true,
+					Action:   ActionContinue,
+					Rule:     wrapperDecision.Rule,
+					Decision: wrapperDecision.Decision,
+				}
+				return result, h.buildEvent(ctx, result, wrapperDecision.Rule)
+			}
+			if redirectTarget {
+				return h.redirectLoop(ctx, chosenDecision.Rule)
+			}
 			// The process will run the redirect target, not ctx.Filename.
 			if h.depthTracker != nil {
 				h.depthTracker.RecordExecveImage(ctx.PID, ctx.ParentPID, ctx.SessionID, "")
 			}
+			h.markRedirected(ctx)
 			result := ExecveResult{
 				Allow:    false,
 				Action:   ActionRedirect,
@@ -683,11 +706,15 @@ func (h *ExecveHandler) Handle(
 		return h.handlePolicyApproval(goCtx, ctx, decision)
 
 	case "redirect":
+		if redirectTarget {
+			return h.redirectLoop(ctx, decision.Rule)
+		}
 		// Redirect execve to agentsh-stub. The process no longer runs the image
 		// recorded for it, if any.
 		if h.depthTracker != nil {
 			h.depthTracker.ClearImage(ctx.PID)
 		}
+		h.markRedirected(ctx)
 		result := ExecveResult{
 			Allow:    false,
 			Action:   ActionRedirect,
@@ -1192,4 +1219,35 @@ func (h *ExecveHandler) isInternalBypass(filename string) bool {
 func isMoreRestrictive(a, b string) bool {
 	order := map[string]int{"deny": 5, "approve": 4, "redirect": 3, "audit": 2, "allow": 1}
 	return order[a] > order[b]
+}
+
+func (h *ExecveHandler) markRedirected(ctx ExecveContext) {
+	h.redirectedMu.Lock()
+	defer h.redirectedMu.Unlock()
+	if h.redirected == nil {
+		h.redirected = make(map[[2]int]struct{})
+	}
+	h.redirected[[2]int{ctx.PID, ctx.ParentPID}] = struct{}{}
+}
+
+// takeRedirected reports whether this execve is the target of the process's last redirect.
+func (h *ExecveHandler) takeRedirected(ctx ExecveContext) bool {
+	h.redirectedMu.Lock()
+	defer h.redirectedMu.Unlock()
+	key := [2]int{ctx.PID, ctx.ParentPID}
+	_, ok := h.redirected[key]
+	delete(h.redirected, key)
+	return ok
+}
+
+func (h *ExecveHandler) redirectLoop(ctx ExecveContext, rule string) (ExecveResult, *types.Event) {
+	result := ExecveResult{
+		Allow:    false,
+		Action:   ActionDeny,
+		Rule:     rule,
+		Reason:   "redirect target is redirected again; allow the target ahead of the redirect rule",
+		Errno:    int32(unix.ELOOP),
+		Decision: "deny",
+	}
+	return result, h.buildEvent(ctx, result, rule)
 }

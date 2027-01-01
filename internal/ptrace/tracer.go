@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/agentsh/agentsh/internal/stub"
 	"log/slog"
 	"os"
 	"runtime"
@@ -49,6 +50,8 @@ type ExecResult struct {
 	Rule     string
 	Reason   string
 	StubPath string // for redirect: path to stub binary
+	// Exec is what the stub execs in the tracee's place, for redirect.
+	Exec *stub.ExecRequest
 }
 
 // FileHandler evaluates file syscall policy.

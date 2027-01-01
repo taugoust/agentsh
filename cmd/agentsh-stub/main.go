@@ -14,7 +14,7 @@ import (
 	"github.com/agentsh/agentsh/internal/stub"
 )
 
-// wellKnownStubFD is the socket the seccomp redirect handler injects. stubExecFD holds this
+// wellKnownStubFD is the socket a redirect injects. Under seccomp, stubExecFD holds this
 // binary while it is exec'd through /proc/self/fd. Both are closed before the target runs.
 const (
 	wellKnownStubFD = 100
@@ -25,7 +25,7 @@ func main() {
 	f := os.NewFile(wellKnownStubFD, "agentsh-stub-socket")
 	req, err := stub.ReadExec(f)
 	_ = f.Close()
-	_ = syscall.Close(stubExecFD)
+	closeOwnExecFD()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentsh-stub: %v\n", err)
 		os.Exit(126)
@@ -36,4 +36,16 @@ func main() {
 		os.Exit(127)
 	}
 	os.Exit(126)
+}
+
+// closeOwnExecFD closes stubExecFD if it holds this binary, and leaves the tracee's own fd
+// there alone otherwise.
+func closeOwnExecFD() {
+	var fd, self syscall.Stat_t
+	if syscall.Fstat(stubExecFD, &fd) != nil || syscall.Stat("/proc/self/exe", &self) != nil {
+		return
+	}
+	if fd.Dev == self.Dev && fd.Ino == self.Ino {
+		_ = syscall.Close(stubExecFD)
+	}
 }

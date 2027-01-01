@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/agentsh/agentsh/pkg/types"
@@ -653,6 +654,7 @@ func TestEngine_CheckCommand_ShellCDerive_RedirectDeferredToExecve(t *testing.T)
 				Commands:   []string{"rm"},
 				Decision:   "redirect",
 				RedirectTo: &CommandRedirect{Command: "trash"},
+				Context:    DefaultContext(),
 			},
 			{Name: "allow-shells", Commands: []string{"sh", "bash"}, Decision: "allow"},
 		},
@@ -1409,5 +1411,49 @@ func TestEngine_CheckCommand_RealSuffix_PolicyOmitsRealVariant(t *testing.T) {
 				t.Errorf("rule: got %q, want %q", dec.Rule, tc.rule)
 			}
 		})
+	}
+}
+
+// Without runtime execve enforcement the pre-check replaces the shell command, and the
+// target gets the inner command's arguments. A rule the runtime check can't match (here,
+// depth 0 only) also stays with the pre-check when enforcement is active.
+func TestEngine_CheckCommand_ShellCDerive_RedirectArgs(t *testing.T) {
+	rules := func(ctx ContextConfig) *Policy {
+		return &Policy{
+			Version: 1,
+			Name:    "test",
+			CommandRules: []CommandRule{
+				{
+					Name:       "redirect-rm",
+					Commands:   []string{"rm"},
+					Decision:   "redirect",
+					RedirectTo: &CommandRedirect{Command: "trash"},
+					Context:    ctx,
+				},
+				{Name: "allow-shells", Commands: []string{"sh", "bash"}, Decision: "allow"},
+			},
+		}
+	}
+	e, err := NewEngine(rules(DefaultContext()), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := e.CheckCommand("/bin/sh", []string{"-c", "rm foo"})
+	if dec.PolicyDecision != types.DecisionRedirect ||
+		strings.Join(dec.RedirectArgs, " ") != "foo" {
+		t.Fatalf(
+			"got %s with args %q, want redirect with [foo]",
+			dec.PolicyDecision,
+			dec.RedirectArgs,
+		)
+	}
+
+	e, err = NewEngine(rules(ContextConfig{MinDepth: 0, MaxDepth: 0}), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec = e.CheckCommandWithExecve("/bin/sh", []string{"-c", "rm foo"}, true, ShellCOpaqueEnforce)
+	if dec.PolicyDecision != types.DecisionRedirect || dec.Rule != "redirect-rm" {
+		t.Fatalf("got %s by %q, want redirect by redirect-rm", dec.PolicyDecision, dec.Rule)
 	}
 }

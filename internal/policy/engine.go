@@ -190,12 +190,15 @@ type compiledConnectRedirectRule struct {
 }
 
 type Decision struct {
-	PolicyDecision     types.Decision
-	EffectiveDecision  types.Decision
-	Rule               string
-	Message            string
-	Approval           *types.ApprovalInfo
-	Redirect           *types.RedirectInfo
+	PolicyDecision    types.Decision
+	EffectiveDecision types.Decision
+	Rule              string
+	Message           string
+	Approval          *types.ApprovalInfo
+	Redirect          *types.RedirectInfo
+	// RedirectArgs, when set, are the original arguments for Redirect: those of the
+	// command inside a shell -c that the redirect matched, not the shell's.
+	RedirectArgs       []string
 	FileRedirect       *types.FileRedirectInfo
 	EnvPolicy          ResolvedEnvPolicy
 	ThreatFeed         string
@@ -1006,7 +1009,7 @@ func (e *Engine) checkCommand(
 		}
 		if execveEnforcementActive &&
 			(dec.PolicyDecision == types.DecisionApprove ||
-				dec.PolicyDecision == types.DecisionRedirect) {
+				dec.PolicyDecision == types.DecisionRedirect && e.matchesAtExecve(dec.Rule)) {
 			// With runtime execve enforcement the inner executable is gated by
 			// CheckExecve when it runs, so asking here too would prompt twice for
 			// one command, and a redirect there replaces only that executable with
@@ -1029,6 +1032,11 @@ func (e *Engine) checkCommand(
 			if dec.PolicyDecision == types.DecisionAudit ||
 				dec.PolicyDecision == types.DecisionApprove {
 				dec.EnvPolicy = result.EnvPolicy
+			}
+			if dec.PolicyDecision == types.DecisionRedirect {
+				// The shell command is replaced by the target, which gets the inner
+				// command's arguments, not the shell's.
+				dec.RedirectArgs = append([]string{}, curArgs...)
 			}
 			result = dec
 			resultStrictness = s
@@ -1053,6 +1061,18 @@ func (e *Engine) checkCommand(
 		}
 	}
 	return result
+}
+
+// matchesAtExecve reports whether the named command rule can match when CheckExecve runs
+// for a command inside a shell. It skips rules limited to working directories or to
+// depth 0, so those stay with the pre-check.
+func (e *Engine) matchesAtExecve(rule string) bool {
+	for _, r := range e.compiledCommandRules {
+		if r.rule.Name == rule {
+			return len(r.workingDirectoryRoots) == 0 && r.rule.Context.MatchesDepth(1)
+		}
+	}
+	return false
 }
 
 // decisionStrictness ranks PolicyDecision values by how much they restrict or

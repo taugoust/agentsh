@@ -1096,6 +1096,55 @@ func TestExecveHandler_TransparentUnwrap_RedirectWrapper(t *testing.T) {
 	assert.Equal(t, redirect, result.Redirect)
 }
 
+// A payload redirect lets the wrapper run, so the payload's own execve is redirected with
+// its own arguments.
+func TestExecveHandler_TransparentUnwrap_RedirectPayload(t *testing.T) {
+	pol := &mockPolicyWithUnwrap{decisions: map[string]PolicyDecision{
+		"/usr/bin/env": {Decision: "allow", EffectiveDecision: "allow", Rule: "allow-env"},
+		"rm": {
+			Decision:          "redirect",
+			EffectiveDecision: "redirect",
+			Rule:              "redirect-rm",
+			Redirect:          &types.RedirectInfo{Command: "trash"},
+		},
+	}}
+	dt := NewDepthTracker()
+	dt.RegisterSession(1000, "sess-1")
+	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
+
+	result, _ := h.Handle(context.Background(), ExecveContext{
+		PID:       1001,
+		ParentPID: 1000,
+		Filename:  "/usr/bin/env",
+		Argv:      []string{"env", "rm", "-rf", "x"},
+	})
+	assert.Equal(t, ActionContinue, result.Action)
+}
+
+// A redirect target that is redirected again is refused instead of looping.
+func TestExecveHandler_RedirectLoopDenied(t *testing.T) {
+	redirect := PolicyDecision{
+		Decision:          "redirect",
+		EffectiveDecision: "redirect",
+		Rule:              "redirect-a",
+		Redirect:          &types.RedirectInfo{Command: "/usr/bin/a"},
+	}
+	pol := &mockPolicyWithUnwrap{decisions: map[string]PolicyDecision{"/usr/bin/a": redirect}}
+	dt := NewDepthTracker()
+	dt.RegisterSession(1000, "sess-1")
+	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
+	exec := ExecveContext{PID: 1001, ParentPID: 1000, Filename: "/usr/bin/a", Argv: []string{"a"}}
+
+	first, _ := h.Handle(context.Background(), exec)
+	assert.Equal(t, ActionRedirect, first.Action)
+	again, _ := h.Handle(context.Background(), exec)
+	assert.Equal(t, ActionDeny, again.Action)
+	assert.Equal(t, int32(unix.ELOOP), again.Errno)
+	// The loop is broken; the process's next execve is judged afresh.
+	next, _ := h.Handle(context.Background(), exec)
+	assert.Equal(t, ActionRedirect, next.Action)
+}
+
 func TestExecveHandler_TransparentUnwrap_NonTransparent(t *testing.T) {
 	pol := &mockPolicyWithUnwrap{decisions: map[string]PolicyDecision{
 		"/usr/bin/git": {Decision: "allow", EffectiveDecision: "allow", Rule: "allow-git"},

@@ -158,7 +158,7 @@ func handleRedirect(
 
 	// The stub execs the target in the tracee. The write ends when the stub reads it, or
 	// when the tracee, the only holder of the other end, exits.
-	req := redirectExecRequest(ctx, redirect)
+	req := stub.RedirectRequest(ctx.Filename, ctx.Argv, redirect)
 	go func() {
 		defer srvConn.Close()
 		if err := stub.SendExec(srvConn, req); err != nil {
@@ -168,22 +168,4 @@ func handleRedirect(
 	}()
 
 	return nil
-}
-
-// redirectExecRequest is what the stub execs for a redirected execve: the redirect
-// target, with the original arguments between the prepended and appended ones, or the
-// original command when there is no target.
-func redirectExecRequest(ctx ExecveContext, redirect *types.RedirectInfo) stub.ExecRequest {
-	if redirect == nil || redirect.Command == "" {
-		return stub.ExecRequest{Path: ctx.Filename, Argv: ctx.Argv}
-	}
-	argv := append([]string{redirect.Command}, redirect.Args...)
-	if len(ctx.Argv) > 1 {
-		argv = append(argv, ctx.Argv[1:]...)
-	}
-	return stub.ExecRequest{
-		Path: redirect.Command,
-		Argv: append(argv, redirect.ArgsAppend...),
-		Env:  redirect.Environment,
-	}
 }

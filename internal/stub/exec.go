@@ -8,7 +8,27 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+
+	"github.com/agentsh/agentsh/pkg/types"
 )
+
+// RedirectRequest is what the stub execs for a redirected execve of filename with argv:
+// the redirect target, with the original arguments between the prepended and appended
+// ones, or the original command when there is no target.
+func RedirectRequest(filename string, argv []string, redirect *types.RedirectInfo) ExecRequest {
+	if redirect == nil || redirect.Command == "" {
+		return ExecRequest{Path: filename, Argv: argv}
+	}
+	out := append([]string{redirect.Command}, redirect.Args...)
+	if len(argv) > 1 {
+		out = append(out, argv[1:]...)
+	}
+	return ExecRequest{
+		Path: redirect.Command,
+		Argv: append(out, redirect.ArgsAppend...),
+		Env:  redirect.Environment,
+	}
+}
 
 // SendExec tells the stub what to exec.
 func SendExec(w io.Writer, req ExecRequest) error {

@@ -25,8 +25,9 @@ command_rules:
       - "push.*((^|\\s)--force(\\s|$)|(^|\\s)-f(\\s|$))"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Force push blocked. Use --force-with-lease."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Force push blocked. Use --force-with-lease."]
     message: "Force push blocked."
 
   - name: redirect-git-hard-reset
@@ -36,8 +37,9 @@ command_rules:
       - "reset.*(--hard)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Hard reset blocked. Use git stash."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Hard reset blocked. Use git stash."]
     message: "Hard reset blocked."
 
   - name: redirect-git-clean
@@ -47,8 +49,9 @@ command_rules:
       - "clean.*(-f|--force)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["git clean blocked."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "git clean blocked."]
     message: "git clean blocked."
 
   - name: redirect-destructive-rm
@@ -62,8 +65,9 @@ command_rules:
       - "--no-preserve-root"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Destructive delete blocked."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Destructive delete blocked."]
     message: "Catastrophic rm blocked."
 
   # ---------------------------------------------------------------------------

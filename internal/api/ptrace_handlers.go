@@ -5,7 +5,10 @@ package api
 import (
 	"context"
 	"log/slog"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/agentsh/agentsh/internal/ptrace"
 	"github.com/agentsh/agentsh/internal/session"
 	"github.com/agentsh/agentsh/internal/store/composite"
+	"github.com/agentsh/agentsh/internal/stub"
 	"github.com/agentsh/agentsh/internal/tor"
 	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/google/uuid"
@@ -186,9 +190,20 @@ func (r *ptraceHandlerRouter) HandleExecve(
 		}
 	case types.DecisionRedirect:
 		if decision.Redirect != nil && decision.Redirect.Command != "" {
+			stubPath, err := ptraceStubPath()
+			if err != nil {
+				return ptrace.ExecResult{
+					Action: "deny",
+					Allow:  false,
+					Errno:  int32(syscall.EACCES),
+					Rule:   decision.Rule + " (agentsh-stub not found, denied)",
+				}
+			}
+			req := stub.RedirectRequest(ec.Filename, ec.Argv, decision.Redirect)
 			return ptrace.ExecResult{
 				Action:   "redirect",
-				StubPath: decision.Redirect.Command,
+				StubPath: stubPath,
+				Exec:     &req,
 				Rule:     decision.Rule,
 			}
 		}
@@ -422,3 +437,12 @@ func (r *ptraceHandlerRouter) HandleSignal(
 	// Per-signal policy requires signal engine integration (future work).
 	return ptrace.SignalResult{Allow: true}
 }
+
+// ptraceStubPath is agentsh-stub, which a ptrace-redirected execve runs in the tracee.
+var ptraceStubPath = sync.OnceValues(func() (string, error) {
+	path, err := exec.LookPath("agentsh-stub")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(path)
+})
