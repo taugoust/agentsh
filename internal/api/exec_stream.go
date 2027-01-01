@@ -981,7 +981,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 						stderr,
 						[]byte("command timed out\n")...), stdoutTotal, stderrTotal + int64(
 						len("command timed out\n"),
-					), true, true, resources, errCommandTimeout
+					), stdoutTrunc, stderrTrunc, resources, errCommandTimeout
 			}
 			if commandContextError(ctx) != nil {
 				return 127, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc,
@@ -1080,7 +1080,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 						stderr,
 						[]byte("command timed out\n")...), stdoutTotal, stderrTotal + int64(
 						len("command timed out\n"),
-					), true, true, resources, errCommandTimeout
+					), stdoutTrunc, stderrTrunc, resources, errCommandTimeout
 			}
 			if commandContextError(ctx) != nil {
 				return 127, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc,
@@ -1160,7 +1160,7 @@ func runCommandWithResourcesStreamingEmitResolvedTimeout(
 				stderr,
 				[]byte("command timed out\n")...), stdoutTotal, stderrTotal + int64(
 				len("command timed out\n"),
-			), true, true, resources, errCommandTimeout
+			), stdoutTrunc, stderrTrunc, resources, errCommandTimeout
 	}
 	if commandContextError(ctx) != nil {
 		return 127, stdout, stderr, stdoutTotal, stderrTotal, stdoutTrunc, stderrTrunc, resources,

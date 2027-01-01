@@ -51,7 +51,7 @@ func TestCommandTimeoutKillsProcessGroup(t *testing.T) {
 	childFile := filepath.Join(s.Workspace, "child.txt")
 	req := processTreeRequest(childFile, "50ms")
 
-	exitCode, _, _, _, _, _, _, _, err := runCommandWithResources(
+	exitCode, _, _, _, _, stdoutTrunc, stderrTrunc, _, err := runCommandWithResources(
 		context.Background(),
 		s,
 		"cmd-timeout",
@@ -68,6 +68,14 @@ func TestCommandTimeoutKillsProcessGroup(t *testing.T) {
 	if exitCode != 124 || !errors.Is(err, errCommandTimeout) {
 		t.Fatalf("timeout result = exit %d err %v", exitCode, err)
 	}
+	// A timeout cuts the command short, not its captured output.
+	if stdoutTrunc || stderrTrunc {
+		t.Fatalf(
+			"timeout result reported truncated output: stdout %v stderr %v",
+			stdoutTrunc,
+			stderrTrunc,
+		)
+	}
 	assertChildDidNotSurvive(t, childFile)
 }
 
@@ -79,7 +87,7 @@ func TestCommandTimeoutKillsProcessGroupStreaming(t *testing.T) {
 	childFile := filepath.Join(s.Workspace, "child-stream.txt")
 	req := processTreeRequest(childFile, "50ms")
 
-	exitCode, _, _, _, _, _, _, _, err := runCommandWithResourcesStreamingEmit(
+	exitCode, _, _, _, _, stdoutTrunc, stderrTrunc, _, err := runCommandWithResourcesStreamingEmit(
 		context.Background(),
 		s,
 		"cmd-timeout-stream",
@@ -96,6 +104,14 @@ func TestCommandTimeoutKillsProcessGroupStreaming(t *testing.T) {
 	)
 	if exitCode != 124 || !errors.Is(err, errCommandTimeout) {
 		t.Fatalf("stream timeout result = exit %d err %v", exitCode, err)
+	}
+	// A timeout cuts the command short, not its captured output.
+	if stdoutTrunc || stderrTrunc {
+		t.Fatalf(
+			"stream timeout result reported truncated output: stdout %v stderr %v",
+			stdoutTrunc,
+			stderrTrunc,
+		)
 	}
 	assertChildDidNotSurvive(t, childFile)
 }
