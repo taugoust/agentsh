@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/agentsh/agentsh/pkg/types"
 	"github.com/stretchr/testify/require"
 	sysunix "golang.org/x/sys/unix"
 )
@@ -76,4 +77,25 @@ func TestStubExecPathNeedsNoVisibleFile(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, status.Exited())
 	require.Equal(t, 0, status.ExitStatus())
+}
+
+func TestRedirectExecRequestKeepsArguments(t *testing.T) {
+	ctx := ExecveContext{
+		Filename: "/run/wrappers/bin/sudo",
+		Argv:     []string{"sudo", "-u", "root", "id"},
+	}
+	req := redirectExecRequest(ctx, &types.RedirectInfo{
+		Command:     "/nix/store/x-relay/bin/sudo",
+		Args:        []string{"--first"},
+		ArgsAppend:  []string{"--last"},
+		Environment: map[string]string{"A": "1"},
+	})
+	require.Equal(t, "/nix/store/x-relay/bin/sudo", req.Path)
+	require.Equal(t,
+		[]string{"/nix/store/x-relay/bin/sudo", "--first", "-u", "root", "id", "--last"}, req.Argv)
+	require.Equal(t, map[string]string{"A": "1"}, req.Env)
+
+	plain := redirectExecRequest(ctx, nil)
+	require.Equal(t, ctx.Filename, plain.Path)
+	require.Equal(t, ctx.Argv, plain.Argv)
 }

@@ -1830,7 +1830,7 @@ Phase 4 brings ptrace mode to full feature parity with seccomp+FUSE for redirect
 
 ### 15.1 The Problem
 
-The seccomp redirect path (Phases 1-3) uses `SECCOMP_IOCTL_NOTIF_ADDFD` to inject a socketpair fd into the tracee, then injects the agentsh-stub binary at fd 103 and overwrites the filename pointer with `/proc/self/fd/103`, which resolves in any mount namespace, including a strict command jail with a private `/tmp`. The tracee executes agentsh-stub, which discovers the injected fd at well-known fd 100 and connects back to the server.
+The seccomp redirect path (Phases 1-3) uses `SECCOMP_IOCTL_NOTIF_ADDFD` to inject a socketpair fd into the tracee, then injects the agentsh-stub binary at fd 103 and overwrites the filename pointer with `/proc/self/fd/103`, which resolves in any mount namespace, including a strict command jail with a private `/tmp`. (`/dev/fd/103` when the filename is too short and the tracee's `/dev/fd` leads to `/proc/self/fd`.) The tracee executes agentsh-stub, which reads the redirect target from the injected socket at well-known fd 100 and execs it in place: the redirect command, then the rule's `args`, the original arguments and `args_append`, with `environment` applied to the tracee's environment. The target runs in the tracee's jail, directory and environment, with its stdio, and its exit status is the command's.
 
 ptrace has no equivalent of `SECCOMP_ADDFD`. We need a different mechanism to inject the socketpair fd and redirect the exec.
 

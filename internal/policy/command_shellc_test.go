@@ -640,6 +640,33 @@ func TestEngine_CheckCommand_ShellCDerive_RedirectEscalates(t *testing.T) {
 	}
 }
 
+// With runtime execve enforcement the redirect applies when the inner binary execs, with
+// that binary's own arguments, so the pre-check keeps the shell's decision instead of
+// replacing the whole shell command.
+func TestEngine_CheckCommand_ShellCDerive_RedirectDeferredToExecve(t *testing.T) {
+	p := &Policy{
+		Version: 1,
+		Name:    "test",
+		CommandRules: []CommandRule{
+			{
+				Name:       "redirect-rm",
+				Commands:   []string{"rm"},
+				Decision:   "redirect",
+				RedirectTo: &CommandRedirect{Command: "trash"},
+			},
+			{Name: "allow-shells", Commands: []string{"sh", "bash"}, Decision: "allow"},
+		},
+	}
+	e, err := NewEngine(p, false, true /*enforceRedirects*/)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := e.CheckCommandWithExecve("/bin/sh", []string{"-c", "rm foo"}, true, ShellCOpaqueEnforce)
+	if dec.PolicyDecision != types.DecisionAllow || dec.Rule != "allow-shells" {
+		t.Fatalf("got %s by %q, want allow by allow-shells", dec.PolicyDecision, dec.Rule)
+	}
+}
+
 // TestEngine_CheckCommand_ShellCDerive_AuditEscalates verifies that an
 // explicit `audit` rule on the inner binary is honored when invoked via
 // `<shell> -c`. The effective decision stays allow, but PolicyDecision is

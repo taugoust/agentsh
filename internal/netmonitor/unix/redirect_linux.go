@@ -3,7 +3,6 @@
 package unix
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"time"
 
 	"github.com/agentsh/agentsh/internal/stub"
 	"github.com/agentsh/agentsh/pkg/types"
@@ -40,6 +38,16 @@ func stubExecPath() string {
 	return filepath.Join(string(filepath.Separator), "proc", "self", "fd", strconv.Itoa(stubExecFD))
 }
 
+// shortStubExecPath names the same fd through /dev/fd, for filenames too short for
+// stubExecPath, when /dev/fd in the tracee's mount namespace leads to /proc/self/fd.
+func shortStubExecPath(pid int) string {
+	target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "root", "dev", "fd"))
+	if err != nil || target != "/proc/self/fd" {
+		return stubExecPath()
+	}
+	return filepath.Join(string(filepath.Separator), "dev", "fd", strconv.Itoa(stubExecFD))
+}
+
 // SetStubBinaryPath sets the path to the agentsh-stub binary.
 func SetStubBinaryPath(path string) {
 	stubBinaryPath = path
@@ -48,7 +56,7 @@ func SetStubBinaryPath(path string) {
 // createStubSocketPair creates a Unix socketpair for stub <-> server communication.
 // Returns (stub-side-fd, server-side-conn, error).
 // The stub-side fd is a raw fd (for injection via SECCOMP_ADDFD).
-// The server-side conn is a net.Conn ready for ServeStubConnection.
+// The server-side conn is a net.Conn for sending the stub its ExecRequest.
 func createStubSocketPair() (stubRawFD int, srvConn net.Conn, err error) {
 	fds, err := sysunix.Socketpair(sysunix.AF_UNIX, sysunix.SOCK_STREAM|sysunix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -66,7 +74,8 @@ func createStubSocketPair() (stubRawFD int, srvConn net.Conn, err error) {
 	return fds[0], srvConn, nil
 }
 
-// handleRedirect implements the redirect path for an intercepted execve.
+// handleRedirect implements the redirect path for an intercepted execve. The tracee
+// execs agentsh-stub, which execs the redirect target in the tracee's place.
 //
 // Three-phase approach:
 //  1. Inject stub socket fd into tracee via SECCOMP_ADDFD (without SEND — notification stays
@@ -95,6 +104,9 @@ func handleRedirect(
 	// The original string at filenamePtr has originalFilenameLen+1 bytes (including null).
 	// We need len(execPath)+1 bytes for the replacement.
 	execPath := stubExecPath()
+	if len(execPath) > originalFilenameLen {
+		execPath = shortStubExecPath(ctx.PID)
+	}
 	if len(execPath) > originalFilenameLen {
 		return ErrRedirectPathTooLong
 	}
@@ -144,26 +156,34 @@ func handleRedirect(
 
 	// Phase 3 (CONTINUE response) is handled by the caller after we return nil.
 
-	// Start server handler in background to run the original command
-	// and proxy I/O to the stub.
-	serveCfg := stub.ServeConfig{
-		Command: ctx.Filename,
-		Args:    ctx.Argv,
-	}
-	if redirect != nil && redirect.Command != "" {
-		serveCfg.Command = redirect.Command
-		serveCfg.Args = append(redirect.Args, redirect.ArgsAppend...)
-	}
-
-	stubCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The stub execs the target in the tracee. The write ends when the stub reads it, or
+	// when the tracee, the only holder of the other end, exits.
+	req := redirectExecRequest(ctx, redirect)
 	go func() {
-		defer cancel()
 		defer srvConn.Close()
-		sErr := stub.ServeStubConnection(stubCtx, srvConn, serveCfg)
-		if sErr != nil {
-			slog.Error("stub serve error", "pid", ctx.PID, "cmd", serveCfg.Command, "error", sErr)
+		if err := stub.SendExec(srvConn, req); err != nil {
+			slog.Warn("redirect: sending the target to agentsh-stub failed",
+				"pid", ctx.PID, "cmd", req.Path, "error", err)
 		}
 	}()
 
 	return nil
+}
+
+// redirectExecRequest is what the stub execs for a redirected execve: the redirect
+// target, with the original arguments between the prepended and appended ones, or the
+// original command when there is no target.
+func redirectExecRequest(ctx ExecveContext, redirect *types.RedirectInfo) stub.ExecRequest {
+	if redirect == nil || redirect.Command == "" {
+		return stub.ExecRequest{Path: ctx.Filename, Argv: ctx.Argv}
+	}
+	argv := append([]string{redirect.Command}, redirect.Args...)
+	if len(ctx.Argv) > 1 {
+		argv = append(argv, ctx.Argv[1:]...)
+	}
+	return stub.ExecRequest{
+		Path: redirect.Command,
+		Argv: append(argv, redirect.ArgsAppend...),
+		Env:  redirect.Environment,
+	}
 }

@@ -1004,10 +1004,14 @@ func (e *Engine) checkCommand(
 		if !matched {
 			continue
 		}
-		if execveEnforcementActive && dec.PolicyDecision == types.DecisionApprove {
+		if execveEnforcementActive &&
+			(dec.PolicyDecision == types.DecisionApprove ||
+				dec.PolicyDecision == types.DecisionRedirect) {
 			// With runtime execve enforcement the inner executable is gated by
 			// CheckExecve when it runs, so asking here too would prompt twice for
-			// one command. The outer shell keeps its own decision.
+			// one command, and a redirect there replaces only that executable with
+			// its own arguments, not the whole shell command. The outer shell keeps
+			// its own decision.
 			continue
 		}
 		if s := decisionStrictness(dec.PolicyDecision); s > resultStrictness {
