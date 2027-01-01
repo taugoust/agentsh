@@ -67,6 +67,9 @@ type ExecveResult struct {
 	Errno    int32
 	Decision string // The actual policy decision (allow, deny, audit, redirect, approve)
 	Redirect *types.RedirectInfo
+	// RedirectArgv, when set, is the argv for the redirect target instead of the execve's:
+	// the payload's, when the redirect is a transparent wrapper's payload's.
+	RedirectArgv []string
 }
 
 // PolicyChecker interface for policy evaluation
@@ -617,7 +620,7 @@ func (h *ExecveHandler) Handle(
 			}
 			return h.handlePolicyApproval(goCtx, ctx, chosenDecision)
 		case "redirect":
-			if payloadChosen {
+			if payloadChosen && !netmonitor.RunsPayloadInProcess(filepath.Base(ctx.Filename)) {
 				// The wrapper runs, and the payload's own execve is redirected with its
 				// own arguments.
 				h.recordAllowedExecve(ctx)
@@ -644,6 +647,11 @@ func (h *ExecveHandler) Handle(
 				Reason:   chosenDecision.Message,
 				Decision: chosenDecision.Decision,
 				Redirect: chosenDecision.Redirect,
+			}
+			if payloadChosen {
+				// A wrapper that runs its payload in-process has no payload execve to
+				// redirect, so the target replaces the wrapper with the payload's arguments.
+				result.RedirectArgv = payloadArgs
 			}
 			return result, h.buildEvent(ctx, result, chosenDecision.Rule)
 		default:

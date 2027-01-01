@@ -34,6 +34,28 @@ type ptraceHandlerRouter struct {
 	staticAllowFile    bool
 	staticAllowNetwork bool
 	trashPath          string // raw trash path from config (may be relative)
+
+	// redirected holds processes whose last execve was redirected, so a redirect target
+	// that is redirected again is refused instead of looping.
+	redirectedMu sync.Mutex
+	redirected   map[[2]int]struct{}
+}
+
+// takeRedirected reports whether this execve is the target of the process's last
+// redirect, and marks it when next is true.
+func (r *ptraceHandlerRouter) takeRedirected(ec ptrace.ExecContext, next bool) bool {
+	r.redirectedMu.Lock()
+	defer r.redirectedMu.Unlock()
+	key := [2]int{ec.PID, ec.ParentPID}
+	_, was := r.redirected[key]
+	delete(r.redirected, key)
+	if next {
+		if r.redirected == nil {
+			r.redirected = make(map[[2]int]struct{})
+		}
+		r.redirected[key] = struct{}{}
+	}
+	return was
 }
 
 var _ ptrace.ExecHandler = (*ptraceHandlerRouter)(nil)
@@ -179,6 +201,9 @@ func (r *ptraceHandlerRouter) HandleExecve(
 		r.broker.Publish(tev)
 	}
 
+	if decision.EffectiveDecision != types.DecisionRedirect {
+		r.takeRedirected(ec, false)
+	}
 	switch decision.EffectiveDecision {
 	case types.DecisionDeny:
 		r.emitDBBypassAttempt(ctx, pe, ec.SessionID, "", ec.PID, decision.Rule, decision.Message)
@@ -190,6 +215,15 @@ func (r *ptraceHandlerRouter) HandleExecve(
 		}
 	case types.DecisionRedirect:
 		if decision.Redirect != nil && decision.Redirect.Command != "" {
+			if r.takeRedirected(ec, true) {
+				r.takeRedirected(ec, false)
+				return ptrace.ExecResult{
+					Action: "deny",
+					Allow:  false,
+					Errno:  int32(syscall.ELOOP),
+					Rule:   decision.Rule + " (redirect target is redirected again, denied)",
+				}
+			}
 			stubPath, err := ptraceStubPath()
 			if err != nil {
 				return ptrace.ExecResult{

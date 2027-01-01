@@ -1121,6 +1121,32 @@ func TestExecveHandler_TransparentUnwrap_RedirectPayload(t *testing.T) {
 	assert.Equal(t, ActionContinue, result.Action)
 }
 
+// busybox runs its applet in-process, with no payload execve to redirect, so the target
+// replaces busybox and gets the applet's arguments.
+func TestExecveHandler_TransparentUnwrap_RedirectInProcessPayload(t *testing.T) {
+	pol := &mockPolicyWithUnwrap{decisions: map[string]PolicyDecision{
+		"/bin/busybox": {Decision: "allow", EffectiveDecision: "allow", Rule: "allow-busybox"},
+		"rm": {
+			Decision:          "redirect",
+			EffectiveDecision: "redirect",
+			Rule:              "redirect-rm",
+			Redirect:          &types.RedirectInfo{Command: "trash"},
+		},
+	}}
+	dt := NewDepthTracker()
+	dt.RegisterSession(1000, "sess-1")
+	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
+
+	result, _ := h.Handle(context.Background(), ExecveContext{
+		PID:       1001,
+		ParentPID: 1000,
+		Filename:  "/bin/busybox",
+		Argv:      []string{"busybox", "rm", "-rf", "x"},
+	})
+	assert.Equal(t, ActionRedirect, result.Action)
+	assert.Equal(t, []string{"rm", "-rf", "x"}, result.RedirectArgv)
+}
+
 // A redirect target that is redirected again is refused instead of looping.
 func TestExecveHandler_RedirectLoopDenied(t *testing.T) {
 	redirect := PolicyDecision{

@@ -99,6 +99,7 @@ func handleRedirect(
 	stubPath string,
 	originalFilenameLen int,
 	redirect *types.RedirectInfo,
+	redirectArgv []string,
 ) error {
 	// Validate the stub path fits within the original filename's memory.
 	// The original string at filenamePtr has originalFilenameLen+1 bytes (including null).
@@ -158,7 +159,11 @@ func handleRedirect(
 
 	// The stub execs the target in the tracee. The write ends when the stub reads it, or
 	// when the tracee, the only holder of the other end, exits.
-	req := stub.RedirectRequest(ctx.Filename, ctx.Argv, redirect)
+	argv := ctx.Argv
+	if redirectArgv != nil {
+		argv = redirectArgv
+	}
+	req := stub.RedirectRequest(ctx.Filename, argv, redirect)
 	go func() {
 		defer srvConn.Close()
 		if err := stub.SendExec(srvConn, req); err != nil {
