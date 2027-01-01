@@ -6,17 +6,24 @@ import (
 	"io"
 )
 
-// Wire protocol message types for the agentsh stub <-> server communication.
-// Frame format: [1 byte type][4 bytes length big-endian][payload]
+// Wire protocol between the supervisor and agentsh-stub, which a redirected execve runs in
+// the tracee. Frame format: [1 byte type][4 bytes length big-endian][payload]
 const (
-	MsgReady      = byte(0x01) // stub -> server: ready to receive
-	MsgStdout     = byte(0x02) // server -> stub: stdout data
-	MsgStderr     = byte(0x03) // server -> stub: stderr data
-	MsgStdin      = byte(0x04) // stub -> server: stdin data
-	MsgExit       = byte(0x05) // server -> stub: exit code (4 bytes big-endian int32)
-	MsgError      = byte(0x06) // server -> stub: error message
-	MsgStdinClose = byte(0x07) // stub -> server: stdin EOF (no payload)
+	// MsgExec (server -> stub) carries an ExecRequest as JSON. The stub execs it in the
+	// tracee, so the redirect target runs where the original command would have: in the
+	// same jail, directory and environment.
+	MsgExec = byte(0x08)
 )
+
+// ExecRequest is what a redirected execve runs instead.
+type ExecRequest struct {
+	// Path is the program. Without a slash it is looked up on the tracee's PATH.
+	Path string `json:"path"`
+	// Argv is the full argument vector, argv[0] included.
+	Argv []string `json:"argv"`
+	// Env overrides variables of the tracee's environment.
+	Env map[string]string `json:"env,omitempty"`
+}
 
 // headerSize is the size of the frame header: 1 byte type + 4 bytes length.
 const headerSize = 5

@@ -705,6 +705,7 @@ func handleExecveNotification(
 			h.stubPath,
 			originalFilenameLen,
 			result.Redirect,
+			result.RedirectArgv,
 		); err != nil {
 			slog.Error("redirect failed, denying", "pid", pid, "error", err)
 			if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EPERM)); err != nil {

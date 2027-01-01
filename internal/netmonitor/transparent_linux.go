@@ -20,3 +20,9 @@ func isPlatformTransparentCommand(basename string) bool {
 	}
 	return false
 }
+
+// RunsPayloadInProcess reports whether a transparent wrapper runs its payload in its own
+// process, without another execve: busybox applets and the dynamic loader.
+func RunsPayloadInProcess(basename string) bool {
+	return basename == "busybox" || strings.HasPrefix(basename, "ld-linux")
+}

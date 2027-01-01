@@ -1,73 +1,51 @@
+// agentsh-stub runs in place of a redirected execve, inside the tracee. It reads what to
+// run from the socket the supervisor injected and execs it there, so the redirect target
+// keeps the original command's jail, directory, environment, stdio and exit status.
 package main
 
 import (
+	"errors"
 	"fmt"
-	"net"
+	"io/fs"
 	"os"
-	"strconv"
+	"os/exec"
+	"syscall"
 
 	"github.com/agentsh/agentsh/internal/stub"
 )
 
-// wellKnownStubFD is the fd number injected by the seccomp redirect handler.
-// When agentsh-stub is exec'd via memory rewrite redirect, AGENTSH_STUB_FD
-// is not in the environment — the stub must discover the socket by probing
-// this well-known fd number.
-const wellKnownStubFD = 100
+// wellKnownStubFD is the socket a redirect injects. Under seccomp, stubExecFD holds this
+// binary while it is exec'd through /proc/self/fd. Both are closed before the target runs.
+const (
+	wellKnownStubFD = 100
+	stubExecFD      = 103
+)
 
 func main() {
-	os.Exit(run())
+	f := os.NewFile(wellKnownStubFD, "agentsh-stub-socket")
+	req, err := stub.ReadExec(f)
+	_ = f.Close()
+	closeOwnExecFD()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agentsh-stub: %v\n", err)
+		os.Exit(126)
+	}
+	err = stub.Exec(req)
+	fmt.Fprintf(os.Stderr, "agentsh-stub: exec %s: %v\n", req.Path, err)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+		os.Exit(127)
+	}
+	os.Exit(126)
 }
 
-func run() int {
-	// Check for explicit fd env var
-	fdStr := os.Getenv("AGENTSH_STUB_FD")
-	if fdStr != "" {
-		return runWithFD(fdStr)
+// closeOwnExecFD closes stubExecFD if it holds this binary, and leaves the tracee's own fd
+// there alone otherwise.
+func closeOwnExecFD() {
+	var fd, self syscall.Stat_t
+	if syscall.Fstat(stubExecFD, &fd) != nil || syscall.Stat("/proc/self/exe", &self) != nil {
+		return
 	}
-
-	// Try well-known fd 100 (redirect-injected socket)
-	if probeSocket(wellKnownStubFD) {
-		return runWithFD(strconv.Itoa(wellKnownStubFD))
+	if fd.Dev == self.Dev && fd.Ino == self.Ino {
+		_ = syscall.Close(stubExecFD)
 	}
-
-	// Nothing worked — report error
-	fmt.Fprintf(os.Stderr, "agentsh-stub: AGENTSH_STUB_FD not set\n")
-	return 126
-}
-
-// runWithFD converts a string fd number to a net.Conn and runs the stub proxy.
-func runWithFD(fdStr string) int {
-	fd, err := strconv.Atoi(fdStr)
-	if err != nil || fd < 0 {
-		fmt.Fprintf(os.Stderr, "agentsh-stub: invalid fd: %s\n", fdStr)
-		return 126
-	}
-
-	f := os.NewFile(uintptr(fd), "agentsh-stub-socket")
-	if f == nil {
-		fmt.Fprintf(os.Stderr, "agentsh-stub: failed to open fd %d\n", fd)
-		return 126
-	}
-
-	conn, err := net.FileConn(f)
-	f.Close()
-	if err != nil {
-		fmt.Fprintf(
-			os.Stderr,
-			"agentsh-stub: failed to create connection from fd %d: %v\n",
-			fd,
-			err,
-		)
-		return 126
-	}
-	defer conn.Close()
-
-	exitCode, err := stub.RunProxy(conn, os.Stdin, os.Stdout, os.Stderr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "agentsh-stub: proxy error: %v\n", err)
-		return 126
-	}
-
-	return exitCode
 }

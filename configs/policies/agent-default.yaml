@@ -31,8 +31,9 @@ command_rules:
       - "push.*((^|\\s)--force(\\s|$)|(^|\\s)-f(\\s|$))"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Force push blocked. Use --force-with-lease or resolve conflicts."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Force push blocked. Use --force-with-lease or resolve conflicts."]
     message: "Force pushing is not allowed — use --force-with-lease for safer updates."
 
   - name: redirect-git-hard-reset
@@ -42,8 +43,9 @@ command_rules:
       - "reset.*(--hard)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Hard reset blocked. Use git stash to preserve changes."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Hard reset blocked. Use git stash to preserve changes."]
     message: "git reset --hard discards uncommitted work. Use git stash instead."
 
   - name: redirect-git-clean
@@ -53,8 +55,9 @@ command_rules:
       - "clean.*(-f|--force)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["git clean blocked. Review untracked files before deleting."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "git clean blocked. Review untracked files before deleting."]
     message: "git clean -f permanently deletes untracked files. Review them first."
 
   - name: redirect-git-push-main
@@ -64,8 +67,9 @@ command_rules:
       - "push.*(origin\\s+)?(main|master)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Push to main/master declined. Create a branch and open a pull request."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Push to main/master declined. Create a branch and open a pull request."]
     message: "Direct pushes to main/master are not allowed. Use feature branches."
 
   # ---------------------------------------------------------------------------
@@ -83,8 +87,9 @@ command_rules:
       - "--no-preserve-root"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Destructive delete blocked. This would remove critical files."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Destructive delete blocked. This would remove critical files."]
     message: "Catastrophic rm command blocked."
 
   # ---------------------------------------------------------------------------

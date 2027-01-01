@@ -2266,7 +2266,13 @@ func applyCommandRedirect(
 	if pre.PolicyDecision == types.DecisionRedirect && pre.Redirect != nil &&
 		strings.TrimSpace(pre.Redirect.Command) != "" {
 		*command = pre.Redirect.Command
-		*args = append([]string{}, pre.Redirect.Args...)
+		// The original arguments go between the prepended and appended ones.
+		kept := originalArgs
+		if pre.RedirectArgs != nil {
+			kept = pre.RedirectArgs
+		}
+		*args = append(append(append([]string{}, pre.Redirect.Args...), kept...),
+			pre.Redirect.ArgsAppend...)
 		return true, originalCmd, originalArgs
 	}
 	return false, originalCmd, originalArgs

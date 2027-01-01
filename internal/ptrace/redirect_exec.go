@@ -10,6 +10,7 @@ import (
 	"os"
 	"syscall"
 
+	"github.com/agentsh/agentsh/internal/stub"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,8 +27,8 @@ const stubFDNum = 100 // Well-known fd number for stub communication
 //  5. Re-inject execve via gadget, advance to its ENTRY stop, and resume —
 //     the main tracer loop handles the exec event from there.
 func (t *Tracer) redirectExec(ctx context.Context, tid int, regs Regs, result ExecResult) {
-	if result.StubPath == "" {
-		slog.Warn("redirectExec: no stub path, denying", "tid", tid)
+	if result.StubPath == "" || result.Exec == nil {
+		slog.Warn("redirectExec: no stub path or target, denying", "tid", tid)
 		t.denySyscall(tid, int(unix.EACCES))
 		return
 	}
@@ -53,13 +54,15 @@ func (t *Tracer) redirectExec(ctx context.Context, tid int, regs Regs, result Ex
 	}
 	tracerFD := fds[0]
 	injectFD := fds[1]
-	// TODO: tracerFD should be kept alive in tracer state until the stub
-	// handshake/IPC is complete. Currently closed immediately because the
-	// stub communication protocol is not yet implemented. Once implemented,
-	// tracerFD must be stored in session/tracee state and closed during
-	// explicit cleanup.
-	defer syscall.Close(tracerFD)
 	defer syscall.Close(injectFD)
+	// The stub reads what to exec from the injected end. The write ends when it has read
+	// it, or when the tracee, the only other holder, exits.
+	sent := false
+	defer func() {
+		if !sent {
+			syscall.Close(tracerFD)
+		}
+	}()
 
 	// Step 2: Inject fd into tracee via pidfd_getfd.
 	savedFD, err := t.injectFDIntoTracee(tid, savedRegs, injectFD, stubFDNum)
@@ -189,6 +192,16 @@ func (t *Tracer) redirectExec(ctx context.Context, tid int, regs Regs, result Ex
 		}
 		return
 	}
+
+	sent = true
+	go func(req stub.ExecRequest) {
+		conn := os.NewFile(uintptr(tracerFD), "agentsh-stub-request")
+		defer conn.Close()
+		if err := stub.SendExec(conn, req); err != nil {
+			slog.Warn("redirectExec: sending the target to agentsh-stub failed",
+				"tid", tid, "cmd", req.Path, "error", err)
+		}
+	}(*result.Exec)
 
 	// Now at the injected execve ENTRY. Update tracking and let the
 	// main tracer loop handle the exec event and exit stop.

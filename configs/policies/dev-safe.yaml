@@ -345,8 +345,9 @@ command_rules:
       - "push.*(origin\\s+)?(main|master)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Push declined. Create a branch and open a pull request instead."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Push declined. Create a branch and open a pull request instead."]
     message: "Direct pushes to main/master are not allowed. Use feature branches and pull requests."
 
   - name: no-force-push
@@ -355,8 +356,9 @@ command_rules:
       - "push.*(--force|-f)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Force push blocked. Resolve conflicts through proper merge."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Force push blocked. Resolve conflicts through proper merge."]
     message: "Force pushing is not allowed—merge changes through the standard workflow."
 
   - name: no-hard-reset
@@ -365,8 +367,9 @@ command_rules:
       - "reset.*(--hard)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["Hard reset blocked. Use git stash or git checkout to preserve changes."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "Hard reset blocked. Use git stash or git checkout to preserve changes."]
     message: "git reset --hard discards uncommitted work. Use non-destructive alternatives."
 
   - name: no-git-clean
@@ -375,8 +378,9 @@ command_rules:
       - "clean.*(-f|--force)"
     decision: redirect
     redirect_to:
-      command: echo
-      args: ["git clean blocked. Untracked files may be needed—review before deleting."]
+      command: sh
+      # The original arguments follow; sh prints only its $0, the message.
+      args: ["-c", "printf '%s\\n' \"$0\"", "git clean blocked. Untracked files may be needed—review before deleting."]
     message: "git clean -fd permanently deletes untracked files. Review them manually first."
 
   - name: allow-dev-tools
