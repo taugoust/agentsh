@@ -1067,6 +1067,35 @@ func TestExecveHandler_TransparentUnwrap_DenyWrapper(t *testing.T) {
 	assert.Equal(t, "block-sudo", result.Rule)
 }
 
+// A redirected wrapper never runs its payload, so an approval the payload alone would need
+// doesn't replace the redirect.
+func TestExecveHandler_TransparentUnwrap_RedirectWrapper(t *testing.T) {
+	redirect := &types.RedirectInfo{Command: "/nix/store/x-relay/bin/sudo"}
+	pol := &mockPolicyWithUnwrap{decisions: map[string]PolicyDecision{
+		"/usr/bin/sudo": {
+			Decision:          "redirect",
+			EffectiveDecision: "redirect",
+			Rule:              "redirect-sudo",
+			Redirect:          redirect,
+		},
+		"make": {Decision: "approve", EffectiveDecision: "approve", Rule: "approve-unknown"},
+	}}
+	dt := NewDepthTracker()
+	dt.RegisterSession(1000, "sess-1")
+	h := NewExecveHandler(ExecveHandlerConfig{}, pol, dt, nil)
+
+	result, _ := h.Handle(context.Background(), ExecveContext{
+		PID:       1001,
+		ParentPID: 1000,
+		Filename:  "/usr/bin/sudo",
+		Argv:      []string{"sudo", "make", "install"},
+	})
+
+	assert.Equal(t, ActionRedirect, result.Action)
+	assert.Equal(t, "redirect-sudo", result.Rule)
+	assert.Equal(t, redirect, result.Redirect)
+}
+
 func TestExecveHandler_TransparentUnwrap_NonTransparent(t *testing.T) {
 	pol := &mockPolicyWithUnwrap{decisions: map[string]PolicyDecision{
 		"/usr/bin/git": {Decision: "allow", EffectiveDecision: "allow", Rule: "allow-git"},

@@ -569,10 +569,11 @@ func (h *ExecveHandler) Handle(
 			return result, h.buildEvent(ctx, result, wrapperDecision.Rule)
 		}
 
-		// Both allowed — use the more restrictive decision.
+		// Both allowed — use the more restrictive decision. A redirected wrapper never runs
+		// its payload; the redirect target gets it as arguments, so the redirect stands.
 		chosenDecision := wrapperDecision
 		payloadChosen := false
-		if isMoreRestrictive(payloadEffective, wrapperEffective) {
+		if wrapperEffective != "redirect" && isMoreRestrictive(payloadEffective, wrapperEffective) {
 			chosenDecision = payloadDecision
 			payloadChosen = true
 		}
