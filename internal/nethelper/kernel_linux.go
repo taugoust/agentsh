@@ -598,6 +598,20 @@ func (b *KernelBackend) UpdatePolicyMap(
 			Error:           err.Error(),
 		}, err
 	}
+	if err := ebpftrace.SetHostNetns(
+		sess.attachment.Collection,
+		sess.CgroupID,
+		req.HostNetnsCookie,
+	); err != nil {
+		err = fmt.Errorf("set gated network namespace: %w", err)
+		return UpdatePolicyMapResponse{
+			ProtocolVersion: CurrentProtocolVersion,
+			RequestID:       req.RequestID,
+			SessionID:       req.SessionID,
+			OK:              false,
+			Error:           err.Error(),
+		}, err
+	}
 	if err := ebpftrace.PopulateAllowlist(
 		sess.attachment.Collection,
 		sess.CgroupID,
@@ -1088,6 +1102,7 @@ func expectedPinnedMapSchemas() (map[string]pinnedMapSchema, error) {
 		"allowlist":    true,
 		"denylist":     true,
 		"default_deny": true,
+		"host_netns":   true,
 		"lpm4_allow":   true,
 		"lpm6_allow":   true,
 		"lpm4_deny":    true,

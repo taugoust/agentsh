@@ -11,6 +11,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // tcpListenState is TCP_LISTEN in /proc/net/tcp.
@@ -96,4 +98,25 @@ func parseProcNetAddr(value string) (netip.AddrPort, error) {
 	}
 	addr, _ := netip.AddrFromSlice(raw)
 	return netip.AddrPortFrom(addr, uint16(port)), nil
+}
+
+// helperNetnsCookie returns the cookie of the helper's network namespace, where
+// the proxy and the host's services are. The daemon is gated there. Its
+// wrapper is released only over an abstract socket, which is per namespace, so
+// a daemon started elsewhere never runs. A kernel without SO_NETNS_COOKIE
+// yields 0, which keeps every namespace gated.
+func helperNetnsCookie() (uint64, error) {
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open socket for network namespace cookie: %w", err)
+	}
+	defer unix.Close(fd)
+	cookie, err := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
+	if err == unix.ENOPROTOOPT {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read network namespace cookie: %w", err)
+	}
+	return cookie, nil
 }

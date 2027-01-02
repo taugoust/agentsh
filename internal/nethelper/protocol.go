@@ -403,6 +403,11 @@ type UpdatePolicyMapRequest struct {
 	// Once is valid only for add_policy_entry. The allow entry is spent by the
 	// first connect it matches.
 	Once bool `json:"once,omitempty"`
+	// HostNetnsCookie, when non-zero, gates the cgroup only in that network
+	// namespace and lets its sockets in other namespaces reach their own
+	// loopback. Only the helper's nix daemon manager sets it; it is never
+	// decoded from a peer.
+	HostNetnsCookie uint64 `json:"-"`
 }
 
 // Validate rejects malformed or unsafe map-update requests.

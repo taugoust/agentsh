@@ -34,4 +34,5 @@ func TestLoadConnectProgram_MapOverrides(t *testing.T) {
 	check("lpm4_deny", 8)
 	check("lpm6_deny", 8)
 	check("default_deny", 12)
+	check("host_netns", 12)
 }

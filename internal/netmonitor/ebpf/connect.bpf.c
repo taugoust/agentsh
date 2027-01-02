@@ -112,6 +112,16 @@ struct {
     __type(value, __u8);
 } default_deny SEC(".maps");
 
+// A cgroup with an entry here is gated only in the network namespace whose
+// cookie is the value. Its sockets in any other namespace may reach that
+// namespace's own loopback, e.g. a sandboxed Nix build's private lo.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, DEFAULT_DENY_MAX_ENTRIES);
+    __type(key, __u64); // cgroup id
+    __type(value, __u64); // netns cookie
+} host_netns SEC(".maps");
+
 // LPM selectors precede the address so a CIDR prefix can still be bound to an
 // exact protocol and port. Protocol 0 and dport 0 are represented by explicit
 // fallback lookups; they are never implicit byte-prefix wildcards.
@@ -413,6 +423,26 @@ static __always_inline __u8 policy_state(void) {
     return *v > 2 ? 2 : *v;
 }
 
+static __always_inline bool is_loopback(struct ctx_info *info) {
+    if (info->family == AF_INET)
+        return (bpf_ntohl(info->ipv4) >> 24) == 127;
+    if (info->family == AF_INET6) {
+        const __u32 *a = (const __u32 *)info->ipv6;
+        return a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == bpf_htonl(1);
+    }
+    return false;
+}
+
+// local_loopback reports a connect to loopback from a socket outside the
+// cgroup's gated network namespace. Such a loopback reaches only its own
+// namespace.
+static __always_inline bool local_loopback(struct bpf_sock_addr *ctx, struct ctx_info *info) {
+    __u64 *host = bpf_map_lookup_elem(&host_netns, &info->cgroup_id);
+    if (!host || *host == 0)
+        return false;
+    return bpf_get_netns_cookie(ctx) != *host && is_loopback(info);
+}
+
 // The connect hooks are reached by more than TCP. Preserve the socket's actual
 // protocol in map lookups so an exact TCP proxy rule cannot authorize UDP or a
 // different transport merely because its address and port happen to match.
@@ -451,7 +481,7 @@ int handle_connect4(struct bpf_sock_addr *ctx) {
         denied = true;
     } else if (is_denied(&info, protocol)) {
         denied = true;
-    } else if (state == 1 && !allow(&info, protocol)) {
+    } else if (state == 1 && !allow(&info, protocol) && !local_loopback(ctx, &info)) {
         denied = true;
     }
     emit_event(&info, protocol, denied);
@@ -484,7 +514,7 @@ int handle_connect6(struct bpf_sock_addr *ctx) {
         denied = true;
     } else if (is_denied(&info, protocol)) {
         denied = true;
-    } else if (state == 1 && !allow(&info, protocol)) {
+    } else if (state == 1 && !allow(&info, protocol) && !local_loopback(ctx, &info)) {
         denied = true;
     }
     emit_event(&info, protocol, denied);
@@ -510,7 +540,7 @@ int handle_sendmsg4(struct bpf_sock_addr *ctx) {
         denied = true;
     } else if (is_denied(&info, protocol)) {
         denied = true;
-    } else if (state == 1 && !allow(&info, protocol)) {
+    } else if (state == 1 && !allow(&info, protocol) && !local_loopback(ctx, &info)) {
         denied = true;
     }
     emit_event(&info, protocol, denied);
@@ -542,7 +572,7 @@ int handle_sendmsg6(struct bpf_sock_addr *ctx) {
         denied = true;
     } else if (is_denied(&info, protocol)) {
         denied = true;
-    } else if (state == 1 && !allow(&info, protocol)) {
+    } else if (state == 1 && !allow(&info, protocol) && !local_loopback(ctx, &info)) {
         denied = true;
     }
     emit_event(&info, protocol, denied);

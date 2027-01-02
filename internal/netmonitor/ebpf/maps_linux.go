@@ -478,6 +478,29 @@ func zeroBytes(value []byte) bool {
 	return true
 }
 
+// SetHostNetns gates cgroupID only in the network namespace with the given
+// cookie: its sockets in other namespaces may reach their own loopback. A zero
+// cookie removes the entry, which gates every namespace.
+func SetHostNetns(coll *ebpf.Collection, cgroupID, cookie uint64) error {
+	if coll == nil || cgroupID == 0 {
+		return fmt.Errorf("collection and cgroup id are required")
+	}
+	m := coll.Maps["host_netns"]
+	if m == nil {
+		return fmt.Errorf("host_netns map missing")
+	}
+	if cookie == 0 {
+		if err := m.Delete(cgroupID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("delete host_netns: %w", err)
+		}
+		return nil
+	}
+	if err := m.Put(cgroupID, cookie); err != nil {
+		return fmt.Errorf("set host_netns: %w", err)
+	}
+	return nil
+}
+
 // ValidatePinnedPolicyState verifies the contents of a per-registration map set
 // before pinned links are reused. Every entry must belong to cgroupID, values
 // must use the fixed schema, and the policy state must already be default-deny
@@ -508,6 +531,20 @@ func ValidatePinnedPolicyState(coll *ebpf.Collection, cgroupID uint64) error {
 	}
 	if defaultEntries != 1 {
 		return fmt.Errorf("default_deny contains %d entries, want exactly one", defaultEntries)
+	}
+	if hostMap := coll.Maps["host_netns"]; hostMap == nil {
+		return fmt.Errorf("host_netns map missing")
+	} else {
+		var hostCgroup, cookie uint64
+		hostIter := hostMap.Iterate()
+		for hostIter.Next(&hostCgroup, &cookie) {
+			if hostCgroup != cgroupID || cookie == 0 {
+				return fmt.Errorf("host_netns has an unexpected entry for cgroup %d", hostCgroup)
+			}
+		}
+		if err := hostIter.Err(); err != nil {
+			return fmt.Errorf("iterate host_netns: %w", err)
+		}
 	}
 	for _, item := range []struct {
 		name string
@@ -632,6 +669,11 @@ func CleanupAllowlist(coll *ebpf.Collection, cgroupID uint64) error {
 	}
 	if err := LockPolicy(coll, cgroupID); err != nil {
 		return err
+	}
+	if coll.Maps["host_netns"] != nil {
+		if err := SetHostNetns(coll, cgroupID, 0); err != nil {
+			return err
+		}
 	}
 	if err := clearExactEntries(coll.Maps["allowlist"], cgroupID, "allowlist"); err != nil {
 		return err

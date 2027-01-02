@@ -16,6 +16,41 @@ let
   secret = "TOP-SECRET-agentsh6";
   localSecret = "LOCAL-SECRET-agentsh6";
 
+  # Listens on loopback and connects to itself over TCP (IPv4 and IPv6) and
+  # UDP. A sandboxed build has its own network namespace, so this reaches
+  # nothing outside the build (agentsh#194).
+  loopbackProbe = pkgs.writeText "loopback-probe.py" ''
+    import os, socket, sys
+    ok = True
+    for name, fam, typ, host in (
+        ("tcp4", socket.AF_INET, socket.SOCK_STREAM, "127.0.0.1"),
+        ("tcp6", socket.AF_INET6, socket.SOCK_STREAM, "::1"),
+        ("udp4", socket.AF_INET, socket.SOCK_DGRAM, "127.0.0.1"),
+    ):
+        try:
+            srv = socket.socket(fam, typ)
+            srv.bind((host, 0))
+            srv.settimeout(10)
+            port = srv.getsockname()[1]
+            if typ == socket.SOCK_STREAM:
+                srv.listen(1)
+                cli = socket.create_connection((host, port), timeout=10)
+                cli.sendall(b"ping")
+                data = srv.accept()[0].recv(4)
+            else:
+                cli = socket.socket(fam, typ)
+                cli.sendto(b"ping", (host, port))
+                data = srv.recv(4)
+            print("LOOPBACK", name, "ok" if data == b"ping" else "bad", flush=True)
+            ok = ok and data == b"ping"
+        except OSError as e:
+            print("LOOPBACK", name, "errno", e.errno, flush=True)
+            ok = False
+    with open(os.environ["out"], "w") as f:
+        f.write("ok\n" if ok else "failed\n")
+    sys.exit(0 if ok else 1)
+  '';
+
   policyDir = pkgs.writeTextDir "nixtest.yaml" ''
     version: 1
     name: nixtest
@@ -136,6 +171,21 @@ let
           pass_fds=(fd,), capture_output=True, text=True)
       print("NIX-RC", r.returncode, r.stdout, r.stderr)
     '';
+    # The loopback probe as a sandboxed build, or with a hash as a FOD, which
+    # runs in the host network namespace.
+    "nixtest/loopback.nix".text = ''
+      { name, hash ? null }:
+      derivation ({
+        inherit name;
+        system = "${system}";
+        builder = "''${builtins.storePath "${pkgs.python3}"}/bin/python3";
+        args = [ "''${builtins.storePath "${loopbackProbe}"}" ];
+      } // (if hash == null then { } else {
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = hash;
+      }))
+    '';
     # Sandboxed (non-FOD) build.
     "nixtest/trivial.nix".text = ''
       { seed, cmd ? "echo $seed > $out" }:
@@ -191,6 +241,7 @@ pkgs.testers.runNixOSTest {
         cores = 4;
         writableStore = true;
         additionalPaths = [
+          loopbackProbe
           bb
           curl
           curl.bin
@@ -482,6 +533,12 @@ pkgs.testers.runNixOSTest {
         dump = json.loads(agent.succeed(f"bpftool -j map dump pinned {pins[0]}/maps/default_deny"))
         states = [map_field(e, "value") for e in dump if map_field(e, "key") == cgid]
         assert states == [1], dump
+        # Gated in the host network namespace; builds keep their own loopback.
+        host = int(agent.succeed("python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); "
+                                 "print(int.from_bytes(s.getsockopt(socket.SOL_SOCKET, 0x47, 8), sys.byteorder))'").strip())
+        dump = json.loads(agent.succeed(f"bpftool -j map dump pinned {pins[0]}/maps/host_netns"))
+        cookies = [map_field(e, "value") for e in dump if map_field(e, "key") == cgid]
+        assert len(dump) == 1 and cookies == [host] and host != 0, (host, dump)
 
     def direct_fod_as_alice(sock, url, good, name, extra="--noproxy *"):
         """Fixed-output fetch straight through the session daemon, outside agentsh."""
@@ -604,6 +661,20 @@ pkgs.testers.runNixOSTest {
         rc, out = sx(s1, nb(f"-f /etc/nixtest/fod-curl.nix --argstr name fod-local6-denied --argstr extra '--noproxy * -g' --argstr url {L6URL} --argstr hash {LGOOD}"))
         print(f"direct FOD to an IPv6 loopback service: rc={rc}\n{out}")
         assert rc != 0 and "FETCHED-BODY: ${localSecret}" not in out, out
+
+    with subtest("a sandboxed build can use its own loopback, a FOD cannot"):
+        rc, out = sx(s1, nb("-f /etc/nixtest/loopback.nix --argstr name loopback-sandboxed"))
+        print(f"sandboxed loopback build: rc={rc}\n{out}")
+        assert rc == 0, out
+        for probe in ("tcp4", "tcp6", "udp4"):
+            assert f"LOOPBACK {probe} ok" in out, out
+        assert agent.succeed(f"cat {storepath(out)}").strip() == "ok"
+        # The same probe in the host network namespace stays proxy-only.
+        rc, out = sx(s1, nb(f"-f /etc/nixtest/loopback.nix --argstr name loopback-fod --argstr hash {BAD}"))
+        print(f"FOD loopback build: rc={rc}\n{out}")
+        assert rc != 0, out
+        for probe in ("tcp4", "tcp6", "udp4"):
+            assert f"LOOPBACK {probe} errno 1" in out, out
 
     with subtest("UDP and DNS from the daemon are blocked"):
         agent.succeed("busybox nslookup control-probe.test 127.0.0.1 >/dev/null 2>&1 || true")

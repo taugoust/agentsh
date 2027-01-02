@@ -90,4 +90,5 @@ func applyMapOverrides(spec *ebpf.CollectionSpec) {
 	override("lpm4_deny", mapLPMDenyOverride)
 	override("lpm6_deny", mapLPMDenyOverride)
 	override("default_deny", mapDefaultOverride)
+	override("host_netns", mapDefaultOverride)
 }

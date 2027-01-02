@@ -306,6 +306,7 @@ func newNixDaemonFixture(t *testing.T) *nixDaemonFixture {
 	}, auth, f.kernel, f.units, f.gate, cgroups)
 	f.manager.helperPID = 7
 	f.manager.proxyOwner = func(netip.AddrPort, uint32) error { return nil }
+	f.manager.hostNetns = func() (uint64, error) { return 77, nil }
 	f.manager.ownerAlive = func(owner *nixDaemonOwner) bool {
 		return owner != nil && f.alive[owner.PID]
 	}
@@ -357,6 +358,10 @@ func TestNixDaemonStartAttachesGateBeforeRelease(t *testing.T) {
 		upd.Allow[0].Port != 41000 || upd.Allow[0].Protocol != TransportProtocolTCP {
 		t.Fatalf("policy must allow only the session proxy: %+v", upd)
 	}
+	// Gated in the daemon's own namespace; builds keep their private loopback.
+	if upd.HostNetnsCookie != 77 {
+		t.Fatalf("gate scoped to netns %d, want the daemon's (77)", upd.HostNetnsCookie)
+	}
 	spec := f.units.lastSpec
 	if spec.SocketUID != 1000 || spec.SocketGID != 100 || spec.SocketPath != wantSocket ||
 		spec.PartOf != "agentsh-nethelper-alice.service" {
@@ -391,6 +396,14 @@ func TestNixDaemonStartFailsClosed(t *testing.T) {
 		{
 			name:  "register",
 			setup: func(f *nixDaemonFixture) { f.kernel.registerErr = errors.New("no bpf") },
+		},
+		{
+			name: "network namespace",
+			setup: func(f *nixDaemonFixture) {
+				f.manager.hostNetns = func() (uint64, error) {
+					return 0, errors.New("no cookie")
+				}
+			},
 		},
 		{
 			name:        "policy update",
@@ -1199,5 +1212,19 @@ func TestNixDaemonStopRetriedByReaper(t *testing.T) {
 	if f.manager.activeDaemonCount() != 0 || len(f.units.running) != 0 ||
 		len(f.kernel.registered) != 0 {
 		t.Fatalf("reaper did not retry the stop: %v", f.trace.list())
+	}
+}
+
+func TestHelperNetnsCookie(t *testing.T) {
+	cookie, err := helperNetnsCookie()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cookie == 0 {
+		t.Skip("kernel has no SO_NETNS_COOKIE")
+	}
+	again, err := helperNetnsCookie()
+	if err != nil || again != cookie {
+		t.Fatalf("cookie changed: %d then %d, %v", cookie, again, err)
 	}
 }

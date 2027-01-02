@@ -371,3 +371,16 @@ func TestOnceEntryIsAddPolicyEntryOnly(t *testing.T) {
 		t.Fatal("full update accepted a once entry")
 	}
 }
+
+// Only the helper's nix daemon manager scopes a gate to one network namespace.
+// A peer's map update cannot carry the cookie.
+func TestUpdatePolicyMapRejectsPeerHostNetns(t *testing.T) {
+	for _, field := range []string{"HostNetnsCookie", "host_netns_cookie"} {
+		body := []byte(`{"session_id":"session-1","cgroup_id":42,"default_deny":true,"` +
+			field + `":7}`)
+		if got, err := DecodeUpdatePolicyMapRequestJSON(body); err == nil ||
+			got.HostNetnsCookie != 0 {
+			t.Fatalf("%s decoded: cookie=%d err=%v", field, got.HostNetnsCookie, err)
+		}
+	}
+}

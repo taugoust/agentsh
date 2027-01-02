@@ -49,7 +49,7 @@ sandbox:
       map_deny_entries: 2048       # denylist map size
       map_lpm_entries: 2048        # CIDR LPM map size
       map_lpm_deny_entries: 2048   # deny CIDR LPM map size
-      map_default_entries: 1024    # default_deny map size
+      map_default_entries: 1024    # default_deny and host_netns map size
       # Map overrides apply at startup (process-wide); restart to change.
 ```
 
