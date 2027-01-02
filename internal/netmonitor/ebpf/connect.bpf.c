@@ -428,7 +428,12 @@ static __always_inline bool is_loopback(struct ctx_info *info) {
         return (bpf_ntohl(info->ipv4) >> 24) == 127;
     if (info->family == AF_INET6) {
         const __u32 *a = (const __u32 *)info->ipv6;
-        return a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == bpf_htonl(1);
+        if (a[0] != 0 || a[1] != 0)
+            return false;
+        // ::1, or ::ffff:127.0.0.0/104 from a dual-stack socket.
+        if (a[2] == 0)
+            return a[3] == bpf_htonl(1);
+        return a[2] == bpf_htonl(0xffff) && (bpf_ntohl(a[3]) >> 24) == 127;
     }
     return false;
 }

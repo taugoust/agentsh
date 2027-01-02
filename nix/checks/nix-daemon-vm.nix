@@ -16,30 +16,38 @@ let
   secret = "TOP-SECRET-agentsh6";
   localSecret = "LOCAL-SECRET-agentsh6";
 
-  # Listens on loopback and connects to itself over TCP (IPv4 and IPv6) and
-  # UDP. A sandboxed build has its own network namespace, so this reaches
-  # nothing outside the build (agentsh#194).
+  # Listens on loopback and connects to itself over TCP and UDP, on IPv4, IPv6
+  # and a v4-mapped address on a dual-stack socket. A sandboxed build has its
+  # own network namespace, so this reaches nothing outside the build
+  # (agentsh#194).
   loopbackProbe = pkgs.writeText "loopback-probe.py" ''
     import os, socket, sys
     ok = True
     for name, fam, typ, host in (
         ("tcp4", socket.AF_INET, socket.SOCK_STREAM, "127.0.0.1"),
         ("tcp6", socket.AF_INET6, socket.SOCK_STREAM, "::1"),
+        ("tcp6mapped", socket.AF_INET6, socket.SOCK_STREAM, "::ffff:127.0.0.1"),
         ("udp4", socket.AF_INET, socket.SOCK_DGRAM, "127.0.0.1"),
+        ("udp6", socket.AF_INET6, socket.SOCK_DGRAM, "::1"),
     ):
+        def sock():
+            s = socket.socket(fam, typ)
+            if fam == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.settimeout(10)
+            return s
         try:
-            srv = socket.socket(fam, typ)
+            srv = sock()
             srv.bind((host, 0))
-            srv.settimeout(10)
-            port = srv.getsockname()[1]
+            addr = (host, srv.getsockname()[1])
+            cli = sock()
             if typ == socket.SOCK_STREAM:
                 srv.listen(1)
-                cli = socket.create_connection((host, port), timeout=10)
+                cli.connect(addr)
                 cli.sendall(b"ping")
                 data = srv.accept()[0].recv(4)
             else:
-                cli = socket.socket(fam, typ)
-                cli.sendto(b"ping", (host, port))
+                cli.sendto(b"ping", addr)
                 data = srv.recv(4)
             print("LOOPBACK", name, "ok" if data == b"ping" else "bad", flush=True)
             ok = ok and data == b"ping"
@@ -666,14 +674,14 @@ pkgs.testers.runNixOSTest {
         rc, out = sx(s1, nb("-f /etc/nixtest/loopback.nix --argstr name loopback-sandboxed"))
         print(f"sandboxed loopback build: rc={rc}\n{out}")
         assert rc == 0, out
-        for probe in ("tcp4", "tcp6", "udp4"):
+        for probe in ("tcp4", "tcp6", "tcp6mapped", "udp4", "udp6"):
             assert f"LOOPBACK {probe} ok" in out, out
         assert agent.succeed(f"cat {storepath(out)}").strip() == "ok"
         # The same probe in the host network namespace stays proxy-only.
         rc, out = sx(s1, nb(f"-f /etc/nixtest/loopback.nix --argstr name loopback-fod --argstr hash {BAD}"))
         print(f"FOD loopback build: rc={rc}\n{out}")
         assert rc != 0, out
-        for probe in ("tcp4", "tcp6", "udp4"):
+        for probe in ("tcp4", "tcp6", "tcp6mapped", "udp4", "udp6"):
             assert f"LOOPBACK {probe} errno 1" in out, out
 
     with subtest("UDP and DNS from the daemon are blocked"):

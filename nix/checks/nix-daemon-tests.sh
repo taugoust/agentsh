@@ -8,4 +8,5 @@ go test -v -count=1 ./internal/cli -run 'Test(EphemeralSystemdRunArgs|EnableNeth
 go test -count=1 ./internal/api -run 'Test(SessionNixDaemonSocket|NixDaemonPolicyVar|BuildCommandEnvironmentForcesSessionNixRemote|StartSessionNixDaemon|GuardNixDaemonSockets|StopNixDaemonWithRetry|RequireNixDaemonGuard|SeccompWrapperRefusesUnmonitoredCommandsWithNixDaemon)'
 go test -count=1 ./internal/policy -run 'Test(UnixSocketGuard|CheckUnixSocketTarget)'
 go test -count=1 ./internal/netmonitor/unix -run 'TestResolveUnixSocketTarget'
+go test -v -count=1 ./internal/netmonitor/ebpf -run 'TestSetHostNetns'
 go test -count=1 ./internal/config -run 'TestNixDaemon'

@@ -363,15 +363,21 @@ func (b *KernelBackend) RegisterSessionCgroup(
 				"helper attachment has no eBPF collection",
 			)
 	}
-	if err := ebpftrace.PopulateAllowlist(
-		attachment.Collection,
-		cgroupID,
-		nil,
-		nil,
-		nil,
-		nil,
-		true,
-	); err != nil {
+	// Reused pins may keep the gated namespace of an earlier registration.
+	// Clear it so the reset gate applies in every namespace.
+	err = ebpftrace.SetHostNetns(attachment.Collection, cgroupID, 0)
+	if err == nil {
+		err = ebpftrace.PopulateAllowlist(
+			attachment.Collection,
+			cgroupID,
+			nil,
+			nil,
+			nil,
+			nil,
+			true,
+		)
+	}
+	if err != nil {
 		if reloadedPins {
 			closeAttachmentRefs(attachment)
 		} else {
