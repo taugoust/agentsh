@@ -363,15 +363,21 @@ func (b *KernelBackend) RegisterSessionCgroup(
 				"helper attachment has no eBPF collection",
 			)
 	}
-	if err := ebpftrace.PopulateAllowlist(
-		attachment.Collection,
-		cgroupID,
-		nil,
-		nil,
-		nil,
-		nil,
-		true,
-	); err != nil {
+	// Reused pins may keep the gated namespace of an earlier registration.
+	// Clear it so the reset gate applies in every namespace.
+	err = ebpftrace.SetHostNetns(attachment.Collection, cgroupID, 0)
+	if err == nil {
+		err = ebpftrace.PopulateAllowlist(
+			attachment.Collection,
+			cgroupID,
+			nil,
+			nil,
+			nil,
+			nil,
+			true,
+		)
+	}
+	if err != nil {
 		if reloadedPins {
 			closeAttachmentRefs(attachment)
 		} else {
@@ -590,6 +596,20 @@ func (b *KernelBackend) UpdatePolicyMap(
 	denyExact, denyCIDR, err := policyEntriesToEBPF(req.Deny)
 	if err != nil {
 		err = fmt.Errorf("deny entries: %w", err)
+		return UpdatePolicyMapResponse{
+			ProtocolVersion: CurrentProtocolVersion,
+			RequestID:       req.RequestID,
+			SessionID:       req.SessionID,
+			OK:              false,
+			Error:           err.Error(),
+		}, err
+	}
+	if err := ebpftrace.SetHostNetns(
+		sess.attachment.Collection,
+		sess.CgroupID,
+		req.HostNetnsCookie,
+	); err != nil {
+		err = fmt.Errorf("set gated network namespace: %w", err)
 		return UpdatePolicyMapResponse{
 			ProtocolVersion: CurrentProtocolVersion,
 			RequestID:       req.RequestID,
@@ -1088,6 +1108,7 @@ func expectedPinnedMapSchemas() (map[string]pinnedMapSchema, error) {
 		"allowlist":    true,
 		"denylist":     true,
 		"default_deny": true,
+		"host_netns":   true,
 		"lpm4_allow":   true,
 		"lpm6_allow":   true,
 		"lpm4_deny":    true,

@@ -164,6 +164,9 @@ type NixDaemonManager struct {
 	helperPID  int
 	// proxyOwner checks that the proxy endpoint belongs to the session user.
 	proxyOwner func(netip.AddrPort, uint32) error
+	// hostNetns returns the cookie of the network namespace the daemon is
+	// gated in. Sandboxed builds in other namespaces keep their loopback.
+	hostNetns func() (uint64, error)
 
 	// mu guards only the slot map. Each session's lifecycle is serialized by
 	// its slot, so a slow systemd call for one session does not block others.
@@ -270,6 +273,7 @@ func newNixDaemonManager(
 		ownerAlive: defaultNixDaemonOwnerAlive,
 		helperPID:  os.Getpid(),
 		proxyOwner: verifyProxyListener,
+		hostNetns:  helperNetnsCookie,
 		slots:      make(map[string]*nixDaemonSlot),
 	}
 }
@@ -529,6 +533,10 @@ func (m *NixDaemonManager) launchLocked(
 	}
 	rec.CgroupPath = cgroupPath
 	rec.CgroupID = cgroupID
+	hostNetns, err := m.hostNetns()
+	if err != nil {
+		return m.abortLocked(ctx, rec, err)
+	}
 
 	endpoint := &ProxyEndpoint{Host: proxy.Addr().String(), Port: int(proxy.Port())}
 	regResp, err := m.kernel.RegisterSessionCgroup(ctx, peer, RegisterSessionCgroupRequest{
@@ -565,7 +573,8 @@ func (m *NixDaemonManager) launchLocked(
 			Port:     endpoint.Port,
 			Protocol: TransportProtocolTCP,
 		}},
-		Proxy: endpoint,
+		Proxy:           endpoint,
+		HostNetnsCookie: hostNetns,
 	})
 	if err == nil && !updResp.OK {
 		err = responseError(updResp.Error)

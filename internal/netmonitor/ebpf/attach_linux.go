@@ -25,6 +25,7 @@ var fixedConnectMapRoles = map[string]struct{}{
 	"allowlist":    {},
 	"denylist":     {},
 	"default_deny": {},
+	"host_netns":   {},
 	"lpm4_allow":   {},
 	"lpm6_allow":   {},
 	"lpm4_deny":    {},

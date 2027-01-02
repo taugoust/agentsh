@@ -3,7 +3,10 @@
 package ebpf
 
 import (
+	"errors"
 	"testing"
+
+	"github.com/cilium/ebpf"
 )
 
 // Ensure PopulateAllowlist inserts CIDR entries into LPM maps.
@@ -126,5 +129,60 @@ func TestRemoveOnceEntryKeepsSessionEntry(t *testing.T) {
 	}
 	if err := coll.Maps["allowlist"].Lookup(session, &val); err != nil || val != 1 {
 		t.Fatalf("session entry: val=%d err=%v", val, err)
+	}
+}
+
+// SetHostNetns sets and deletes a cgroup's gated namespace, and
+// CleanupAllowlist deletes it.
+func TestSetHostNetns(t *testing.T) {
+	if err := SetHostNetns(nil, 1234, 1); err == nil {
+		t.Fatal("nil collection accepted")
+	}
+	coll, err := LoadConnectProgram()
+	if err != nil {
+		t.Skipf("load bpf object: %v", err)
+	}
+	defer coll.Close()
+	if err := SetHostNetns(coll, 0, 1); err == nil {
+		t.Fatal("zero cgroup id accepted")
+	}
+
+	const cgid = uint64(1234)
+	m := coll.Maps["host_netns"]
+	lookup := func() (uint64, error) {
+		var cookie uint64
+		err := m.Lookup(cgid, &cookie)
+		return cookie, err
+	}
+	if err := SetHostNetns(coll, cgid, 42); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	if cookie, err := lookup(); err != nil || cookie != 42 {
+		t.Fatalf("after set: cookie=%d err=%v", cookie, err)
+	}
+	if err := SetHostNetns(coll, cgid, 43); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	if cookie, err := lookup(); err != nil || cookie != 43 {
+		t.Fatalf("after replace: cookie=%d err=%v", cookie, err)
+	}
+	// Zero deletes, and deleting a missing entry is not an error.
+	for i := 0; i < 2; i++ {
+		if err := SetHostNetns(coll, cgid, 0); err != nil {
+			t.Fatalf("delete %d: %v", i, err)
+		}
+		if _, err := lookup(); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatalf("after delete %d: err=%v", i, err)
+		}
+	}
+
+	if err := SetHostNetns(coll, cgid, 44); err != nil {
+		t.Fatalf("set before cleanup: %v", err)
+	}
+	if err := CleanupAllowlist(coll, cgid); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if _, err := lookup(); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("after cleanup: err=%v", err)
 	}
 }
